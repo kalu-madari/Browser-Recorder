@@ -1,7 +1,6 @@
 import threading
 import logging
 import queue
-from playwright.sync_api import sync_playwright
 from network_recorder import NetworkRecorder
 from config import config
 
@@ -33,10 +32,18 @@ class BrowserManager(threading.Thread):
         self.latest_dom_id = {}
         self.interaction_counter = 0
         self.primary_page = None
+        self.pages_by_id = {}
         
     def run(self):
         print("DEBUG: BROWSER MANAGER RUN THREAD STARTED")
         self.gui_msg_queue.put({"type": "STATE", "state": "STARTING"})
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as e:
+            logger.error(f"Playwright import failed: {e}")
+            self.gui_msg_queue.put({"type": "STATE", "state": "ERROR"})
+            self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
+            return
         with sync_playwright() as p:
             self.playwright = p
             try:
@@ -59,14 +66,14 @@ class BrowserManager(threading.Thread):
                     self.browser = None
                     self.context = p.chromium.launch_persistent_context(
                         config.user_data_dir or "./user_data",
-                        headless=True,
+                        headless=config.headless,
                         args=args,
                         ignore_default_args=ignore_default_args,
                         ignore_https_errors=False, accept_downloads=True
                     )
                 else:
                     self.browser = p.chromium.launch(
-                        headless=True,
+                        headless=config.headless,
                         args=args,
                         ignore_default_args=ignore_default_args
                     )
@@ -286,12 +293,20 @@ class BrowserManager(threading.Thread):
                 
                 self.context.on("page", self.on_page)
                 
-                page = self.context.new_page()
+                if self.context.pages:
+                    page = self.context.pages[0]
+                    self.on_page(page)
+                else:
+                    page = self.context.new_page()
+
+                # Attach CDP session(s) outside the context.on("page") callback
+                # so Playwright delivers all CDP Network/Page events reliably.
+                self._drain_commands()
+
                 self.gui_msg_queue.put({"type": "STATE", "state": "READY"})
                 
-                # Give UI test a bit of time to start recording before navigating
-                import time
-                time.sleep(1)
+                # Give callers/tests a short window after READY to start recording before initial navigation
+                page.wait_for_timeout(1000)
                 
                 if self.start_url:
                     print("DEBUG: Navigating to", self.start_url)
@@ -307,83 +322,7 @@ class BrowserManager(threading.Thread):
                     if not self.context.pages:
                         break
                     
-                    try:
-                        cmd = self.command_queue.get_nowait()
-                        if cmd.get("action") == "capture_dom":
-                            reason = cmd.get("reason", "manual")
-                            nav_id = cmd.get("nav_id")
-                            nav_frame_id = cmd.get("nav_frame_id")
-                            dom_snapshot_id = cmd.get("dom_snapshot_id")
-                            nav_page_id = cmd.get("page_id")
-                            if self.context.pages:
-                                for page in self.context.pages:
-                                    page_id = getattr(page, '_page_id', 'unknown')
-                                    p_dom_snapshot_id = dom_snapshot_id if (nav_page_id == page_id or not nav_page_id) else None
-                                    self.capture_all_frames(page, page_id, reason, nav_frame_id=nav_frame_id, dom_snapshot_id=p_dom_snapshot_id)
-                        elif cmd.get("action") == "navigation":
-                            self._handle_navigation_event(cmd.get("page_id"), cmd.get("event"), is_within_document=False)
-                        elif cmd.get("action") == "navigatedWithinDocument":
-                            self._handle_navigation_event(cmd.get("page_id"), cmd.get("event"), is_within_document=True)
-                        elif cmd.get("action") == "navigation_failed":
-                            self._handle_navigation_failed(cmd.get("page_id"), cmd.get("event"))
-                        elif cmd.get("action") == "evaluate":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try:
-                                    f_url = cmd.get("frame_url")
-                                    if f_url:
-                                        target_frame = next((f for f in pg.frames if f_url in f.url), None)
-                                        if target_frame:
-                                            target_frame.evaluate(cmd.get("js"))
-                                        else:
-                                            logger.error("Evaluate frame not found")
-                                    else:
-                                        pg.evaluate(cmd.get("js"))
-                                except Exception as e:
-                                    logger.error(f"Evaluate error: {e}")
-                        elif cmd.get("action") == "goto":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try: pg.goto(cmd.get("url"))
-                                except Exception as e: logger.error(f"goto error: {e}")
-                        elif cmd.get("action") == "go_back":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try: pg.go_back()
-                                except Exception as e: logger.error(f"go_back error: {e}")
-                        elif cmd.get("action") == "go_forward":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try: pg.go_forward()
-                                except Exception as e: logger.error(f"go_forward error: {e}")
-                        elif cmd.get("action") == "reload":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try: pg.reload()
-                                except Exception as e: logger.error(f"reload error: {e}")
-                        elif cmd.get("action") == "iframe_eval":
-                            pg = self.primary_page
-                            if pg and not pg.is_closed():
-                                try: pg.frame_locator("#ifr").evaluate(cmd.get("js"))
-                                except Exception as e: logger.error(f"iframe_eval error: {e}")
-                        elif cmd.get("action") == "new_page":
-                            try:
-                                new_pg = self.context.new_page()
-                                new_pg.wait_for_timeout(1000)
-                                new_pg.goto(cmd.get("url"))
-                            except Exception as e: logger.error(f"new_page error: {e}")
-                        elif cmd.get("action") == "close_page":
-                            if len(self.context.pages) > 1:
-                                try: self.context.pages[-1].close()
-                                except Exception as e: logger.error(f"close_page error: {e}")
-                        elif cmd.get("action") == "record_interaction":
-                            self._handle_interaction(cmd.get("source"), cmd.get("payload"))
-                        elif cmd.get("action") == "record_mutation":
-                            self._handle_mutation(cmd.get("source"), cmd.get("payload"))
-                        elif cmd.get("action") == "record_download":
-                            self._handle_download(cmd.get("page_id"), cmd.get("download"))
-                    except queue.Empty:
-                        pass
+                    self._drain_commands()
                         
                     try:
                         pg = self.primary_page
@@ -394,6 +333,8 @@ class BrowserManager(threading.Thread):
                     except Exception:
                         if not self.context.pages:
                             break
+                # Flush any remaining queued events (e.g. final navigation/mutation) before teardown
+                self._drain_commands()
             except Exception as e:
                 logger.error(f"Browser thread error: {e}")
                 self.gui_msg_queue.put({"type": "STATE", "state": "ERROR"})
@@ -417,10 +358,142 @@ class BrowserManager(threading.Thread):
                     pass
                 self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
                 
+    def _drain_commands(self):
+        while True:
+            try:
+                cmd = self.command_queue.get_nowait()
+            except queue.Empty:
+                break
+            action = cmd.get("action")
+            if action == "attach_cdp":
+                self._attach_cdp_session(cmd.get("page"), cmd.get("page_id"))
+            elif action == "capture_dom":
+                reason = cmd.get("reason", "manual")
+                nav_frame_id = cmd.get("nav_frame_id")
+                dom_snapshot_id = cmd.get("dom_snapshot_id")
+                nav_page_id = cmd.get("page_id")
+                if self.context and self.context.pages:
+                    for page in list(self.context.pages):
+                        if page.is_closed():
+                            continue
+                        page_id = getattr(page, '_page_id', 'unknown')
+                        if nav_page_id and nav_page_id != page_id:
+                            continue
+                        self.capture_all_frames(page, page_id, reason, nav_frame_id=nav_frame_id, dom_snapshot_id=dom_snapshot_id)
+            elif action == "navigation":
+                self._handle_navigation_event(cmd.get("page_id"), cmd.get("event"), is_within_document=False)
+            elif action == "navigatedWithinDocument":
+                self._handle_navigation_event(cmd.get("page_id"), cmd.get("event"), is_within_document=True)
+            elif action == "navigation_failed":
+                self._handle_navigation_failed(cmd.get("page_id"), cmd.get("event"))
+            elif action == "evaluate":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        f_url = cmd.get("frame_url")
+                        if f_url:
+                            target_frame = next((f for f in pg.frames if f_url in f.url), None)
+                            if target_frame:
+                                target_frame.evaluate(cmd.get("js"))
+                            else:
+                                logger.error("Evaluate frame not found")
+                        else:
+                            pg.evaluate(cmd.get("js"))
+                    except Exception as e:
+                        logger.error(f"Evaluate error: {e}")
+            elif action == "goto":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        pg.goto(cmd.get("url"))
+                    except Exception as e:
+                        logger.error(f"goto error: {e}")
+            elif action == "go_back":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        pg.go_back()
+                    except Exception as e:
+                        logger.error(f"go_back error: {e}")
+            elif action == "go_forward":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        pg.go_forward()
+                    except Exception as e:
+                        logger.error(f"go_forward error: {e}")
+            elif action == "reload":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        pg.reload()
+                    except Exception as e:
+                        logger.error(f"reload error: {e}")
+            elif action == "iframe_eval":
+                pg = self.primary_page
+                if pg and not pg.is_closed():
+                    try:
+                        pg.frame_locator("#ifr").evaluate(cmd.get("js"))
+                    except Exception as e:
+                        logger.error(f"iframe_eval error: {e}")
+            elif action == "new_page":
+                try:
+                    new_pg = self.context.new_page()
+                    new_pg_id = getattr(new_pg, '_page_id', None)
+                    if new_pg_id and config.enable_cdp:
+                        self._attach_cdp_session(new_pg, new_pg_id)
+                    new_pg.wait_for_timeout(1000)
+                    new_pg.goto(cmd.get("url"))
+                except Exception as e:
+                    logger.error(f"new_page error: {e}")
+            elif action == "close_page":
+                if len(self.context.pages) > 1:
+                    try:
+                        self.context.pages[-1].close()
+                    except Exception as e:
+                        logger.error(f"close_page error: {e}")
+            elif action == "record_interaction":
+                self._handle_interaction(cmd.get("source"), cmd.get("payload"))
+            elif action == "record_mutation":
+                self._handle_mutation(cmd.get("source"), cmd.get("payload"))
+            elif action == "record_download":
+                self._handle_download(cmd.get("page_id"), cmd.get("download"))
+
+    def _attach_cdp_session(self, page, page_id):
+        if not config.enable_cdp or not page or not page_id:
+            return
+        if page_id in self.cdp_sessions or page.is_closed():
+            return
+        try:
+            import datetime
+            cdp = self.context.new_cdp_session(page)
+            self.cdp_sessions[page_id] = cdp
+            cdp.on("Network.requestWillBeSent", lambda event: self._on_cdp_request(event, page_id))
+            cdp.on("Network.responseReceived", lambda event: self.recorder.attach_cdp_response(event))
+            cdp.on("Network.loadingFinished", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId")))
+            cdp.on("Network.loadingFailed", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId"), event.get("errorText")))
+            cdp.on("Network.webSocketCreated", lambda event: self.recorder.attach_cdp_websocket(event.get("url"), event.get("requestId"), page_id, event))
+            cdp.on("Network.webSocketWillSendHandshakeRequest", lambda event: self.recorder.attach_cdp_websocket_handshake(event.get("requestId"), True, event.get("request", {}).get("headers", {})))
+            cdp.on("Network.webSocketHandshakeResponseReceived", lambda event: self.recorder.attach_cdp_websocket_handshake(event.get("requestId"), False, event.get("response", {}).get("headers", {}), event.get("response", {}).get("status"), event.get("response", {}).get("statusText")))
+            cdp.on("Network.webSocketClosed", lambda event: self.recorder.attach_cdp_websocket_close(event.get("requestId"), datetime.datetime.now().isoformat(), event.get("reason"), event.get("code")))
+            cdp.on("Network.webSocketFrameSent", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "SENT", event.get("response", {})))
+            cdp.on("Network.webSocketFrameReceived", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "RECEIVED", event.get("response", {})))
+            cdp.on("Page.frameNavigated", lambda event: self.command_queue.put({"action": "navigation", "page_id": page_id, "event": event}))
+            cdp.on("Page.navigatedWithinDocument", lambda event: self.command_queue.put({"action": "navigatedWithinDocument", "page_id": page_id, "event": event}))
+            cdp.send("Network.enable")
+            cdp.send("Page.enable")
+        except Exception as e:
+            logger.warning(f"Could not attach CDP session to {page_id}: {e}")
+
     def on_page(self, page):
+        if getattr(page, '_page_id', None):
+            return
         self.page_counter += 1
         page_id = f"page-{self.page_counter:03d}"
         page._page_id = page_id
+        self.pages_by_id[page_id] = page
+        if self.primary_page is None:
+            self.primary_page = page
         
         # Playwright Events
         page.on("request", lambda r: self.recorder.handle_request(r, page_id))
@@ -428,42 +501,23 @@ class BrowserManager(threading.Thread):
         page.on("requestfinished", lambda r: self.recorder.handle_request_finished(r))
         page.on("requestfailed", lambda r: self.recorder.handle_request_failed(r))
         page.on("close", lambda p: self._on_page_close(page_id))
-        page.on("load", lambda p: self.command_queue.put({"action": "capture_dom", "reason": "initial_load"}))
+        page.on("load", lambda p: self.command_queue.put({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}))
         page.on("framedetached", lambda f: self.recorder.frame_registry.remove_frame(f))
         page.on("download", lambda d: self._on_download(page_id, d))
         
-        # CDP Integration for Initiator
+        # Schedule CDP attachment outside the on("page") callback
         if config.enable_cdp:
-            try:
-                cdp = self.context.new_cdp_session(page)
-                self.cdp_sessions[page_id] = cdp
-                cdp.send("Network.enable")
-                cdp.send("Page.enable")
-                import datetime
-                cdp.on("Network.requestWillBeSent", lambda event: self._on_cdp_request(event, page_id))
-                cdp.on("Network.responseReceived", lambda event: self.recorder.attach_cdp_response(event))
-                cdp.on("Network.loadingFinished", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId")))
-                cdp.on("Network.loadingFailed", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId"), event.get("errorText")))
-                cdp.on("Network.webSocketCreated", lambda event: self.recorder.attach_cdp_websocket(event.get("url"), event.get("requestId"), page_id, event))
-                cdp.on("Network.webSocketWillSendHandshakeRequest", lambda event: self.recorder.attach_cdp_websocket_handshake(event.get("requestId"), True, event.get("request", {}).get("headers", {})))
-                cdp.on("Network.webSocketHandshakeResponseReceived", lambda event: self.recorder.attach_cdp_websocket_handshake(event.get("requestId"), False, event.get("response", {}).get("headers", {}), event.get("response", {}).get("status"), event.get("response", {}).get("statusText")))
-                cdp.on("Network.webSocketClosed", lambda event: self.recorder.attach_cdp_websocket_close(event.get("requestId"), datetime.datetime.now().isoformat(), event.get("reason"), event.get("code")))
-                cdp.on("Network.webSocketFrameSent", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "SENT", event.get("response", {})))
-                cdp.on("Network.webSocketFrameReceived", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "RECEIVED", event.get("response", {})))
-                
-                cdp.on("Page.frameNavigated", lambda event: self.command_queue.put({"action": "navigation", "page_id": page_id, "event": event}))
-                cdp.on("Page.navigatedWithinDocument", lambda event: self.command_queue.put({"action": "navigatedWithinDocument", "page_id": page_id, "event": event}))
-            except Exception as e:
-                logger.warning(f"Could not attach CDP session to {page_id}: {e}")
+            self.command_queue.put({"action": "attach_cdp", "page": page, "page_id": page_id})
 
     def _handle_navigation_event(self, page_id, event, is_within_document):
         frame = event.get("frame", {}) if not is_within_document else event
         is_main = frame.get("parentId") is None
         frame_id = frame.get("id") or frame.get("frameId") or "unknown"
         
-        # Proactively map main frame
-        if is_main and self.primary_page and not self.primary_page.is_closed():
-            self.recorder.frame_registry.map_frame(self.primary_page.main_frame, frame_id)
+        # Proactively map main frame for the navigating page
+        target_page = self.pages_by_id.get(page_id) or self.primary_page
+        if is_main and target_page and not target_page.is_closed():
+            self.recorder.frame_registry.map_frame(target_page.main_frame, frame_id)
         to_url = frame.get("url", "")
         
         nav_type_cdp = event.get("type", "unknown") if not is_within_document else "navigatedWithinDocument"
@@ -517,14 +571,18 @@ class BrowserManager(threading.Thread):
         pass
 
     def _on_page_close(self, page_id):
+        self.pages_by_id.pop(page_id, None)
         if page_id in self.cdp_sessions:
             try:
                 # Playwright automatically detaches CDP on page close, 
                 # we just need to clean up our reference.
                 del self.cdp_sessions[page_id]
-                self.recorder.handle_page_close(page_id)
             except Exception as e:
                 logger.error(f"Error cleaning up CDP session for {page_id}: {e}")
+        try:
+            self.recorder.handle_page_close(page_id)
+        except Exception as e:
+            logger.error(f"Error handling page close in recorder for {page_id}: {e}")
 
     def capture_frame_dom(self, frame, page_id, reason, nav_frame_id=None, dom_snapshot_id=None):
         if not config.enable_dom_snapshots:

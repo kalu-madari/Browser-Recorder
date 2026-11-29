@@ -265,7 +265,7 @@ class TestRequestMatcher(unittest.TestCase):
     def test_simple_get_match(self):
         txn = _make_txn(1, url="http://example.com/", method="GET", body=b"response")
         m = self._make_pool([txn])
-        result = m.match("http://example.com/", "GET")
+        result = m.match("http://example.com/", "GET", page_id="page-001")
         self.assertEqual(result["sequence"], 1)
         self.assertEqual(m.pending_count(), 0)
 
@@ -273,13 +273,13 @@ class TestRequestMatcher(unittest.TestCase):
         txn = _make_txn(1, url="http://example.com/", method="POST", body=b"r")
         m = self._make_pool([txn])
         with self.assertRaises(UnexpectedRequest):
-            m.match("http://example.com/", "GET")
+            m.match("http://example.com/", "GET", page_id="page-001")
 
     def test_unexpected_url_raises(self):
         txn = _make_txn(1, url="http://example.com/a", method="GET", body=b"r")
         m = self._make_pool([txn])
         with self.assertRaises(UnexpectedRequest):
-            m.match("http://example.com/b", "GET")
+            m.match("http://example.com/b", "GET", page_id="page-001")
 
     def test_concurrent_identical_interchangeable(self):
         """Two identical GET requests with identical responses → FIFO is safe."""
@@ -287,8 +287,8 @@ class TestRequestMatcher(unittest.TestCase):
         t1 = _make_txn(1, url="http://ex.com/api", method="GET", body=body)
         t2 = _make_txn(2, url="http://ex.com/api", method="GET", body=body)
         m = self._make_pool([t1, t2])
-        r1 = m.match("http://ex.com/api", "GET")
-        r2 = m.match("http://ex.com/api", "GET")
+        r1 = m.match("http://ex.com/api", "GET", page_id="page-001")
+        r2 = m.match("http://ex.com/api", "GET", page_id="page-001")
         self.assertEqual(sorted([r1["sequence"], r2["sequence"]]), [1, 2])
         self.assertEqual(m.pending_count(), 0)
 
@@ -301,10 +301,10 @@ class TestRequestMatcher(unittest.TestCase):
         m = self._make_pool([t1, t2])
         # Match by body
         r = m.match("http://ex.com/submit", "POST",
-                    body="payload-b".encode("utf-8"))
+                    body="payload-b".encode("utf-8"), page_id="page-001")
         self.assertEqual(r["sequence"], 2)
         r2 = m.match("http://ex.com/submit", "POST",
-                     body="payload-a".encode("utf-8"))
+                     body="payload-a".encode("utf-8"), page_id="page-001")
         self.assertEqual(r2["sequence"], 1)
 
     def test_body_mismatch_raises(self):
@@ -312,7 +312,7 @@ class TestRequestMatcher(unittest.TestCase):
                       body=b"resp", post_data="expected")
         m = self._make_pool([t])
         with self.assertRaises(RequestMismatch):
-            m.match("http://ex.com/", "POST", body=b"wrong payload")
+            m.match("http://ex.com/", "POST", body=b"wrong payload", page_id="page-001")
 
     def test_failure_transactions_routed_separately(self):
         """Failure transactions do not appear as normal matches."""
@@ -321,13 +321,13 @@ class TestRequestMatcher(unittest.TestCase):
         t_fail["error"] = "net::ERR_FAILED"
         m = self._make_pool([t_fail])
         with self.assertRaises(UnexpectedRequest):
-            m.match("http://ex.com/fail", "GET")  # not in normal pool
+            m.match("http://ex.com/fail", "GET", page_id="page-001")  # not in normal pool
 
     def test_match_failure_explicit(self):
         t_fail = _make_txn(1, url="http://ex.com/fail", method="GET",
                            body=b"", corr="CDP_ONLY_FAILED")
         m = self._make_pool([t_fail])
-        result = m.match_failure("http://ex.com/fail", "GET")
+        result = m.match_failure("http://ex.com/fail", "GET", page_id="page-001")
         self.assertIsNotNone(result)
         self.assertEqual(result["sequence"], 1)
 
@@ -337,7 +337,7 @@ class TestRequestMatcher(unittest.TestCase):
         t2 = _make_txn(2, url="http://ex.com/", method="GET", body=b"response-B")
         m = self._make_pool([t1, t2])
         with self.assertRaises(RequestMismatch):
-            m.match("http://ex.com/", "GET", body=None)
+            m.match("http://ex.com/", "GET", body=None, page_id="page-001")
 
     def test_candidates_interchangeable_helper(self):
         t1 = _make_txn(1, body=b"same")
@@ -454,17 +454,25 @@ class _FakeRoute:
         self.continued = True
 
 
+class _FakeFrame:
+    def __init__(self, page):
+        self.page = page
+
+
 class _FakeRequest:
-    def __init__(self, url, method, body=None):
+    def __init__(self, url, method, body=None, page=None):
         self.url = url
         self.method = method
         self.post_data_buffer = body
+        if page is not None:
+            self.frame = _FakeFrame(page)
 
 
 class TestNetworkInterceptor(unittest.TestCase):
 
     def setUp(self):
         self.d = _make_capture_dir()
+        self.fake_page = object()
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -482,6 +490,7 @@ class TestNetworkInterceptor(unittest.TestCase):
         matcher.load_transactions(iter(txns))
         mismatches = []
         page_manager = PageManager()
+        page_manager.register_page("page-001", self.fake_page)
         interceptor = NetworkInterceptor(
             loader=loader,
             matcher=matcher,
@@ -499,18 +508,44 @@ class TestNetworkInterceptor(unittest.TestCase):
 
         interceptor, mismatches = self._make_interceptor([txn])
         route = _FakeRoute("http://example.com/", "GET")
-        request = _FakeRequest("http://example.com/", "GET")
+        request = _FakeRequest("http://example.com/", "GET", page=self.fake_page)
         interceptor.handle_route(route, request)
 
         self.assertIsNotNone(route.fulfilled)
         self.assertEqual(route.fulfilled["status"], 200)
         self.assertEqual(len(mismatches), 0)
 
+    def test_decoded_body_strips_encoding_and_length_headers(self):
+        """Recorded decoded bodies must not replay stale Content-Encoding or Content-Length."""
+        body = b"hello world"
+        txn = _make_txn(1, url="http://example.com/compressed", method="GET", body=body)
+        txn["response_headers"] = {
+            "content-type": "text/html",
+            "Content-Encoding": "gzip",
+            "Content-Length": "9999",
+            "Transfer-Encoding": "chunked",
+        }
+        _write_txn(self.d, txn)
+        _save_body(self.d, "resources/000001.html", body)
+
+        interceptor, mismatches = self._make_interceptor([txn])
+        route = _FakeRoute("http://example.com/compressed", "GET")
+        request = _FakeRequest("http://example.com/compressed", "GET", page=self.fake_page)
+        interceptor.handle_route(route, request)
+
+        self.assertEqual(len(mismatches), 0)
+        self.assertIsNotNone(route.fulfilled)
+        lowered = {k.lower() for k in route.fulfilled["headers"]}
+        self.assertNotIn("content-encoding", lowered)
+        self.assertNotIn("content-length", lowered)
+        self.assertNotIn("transfer-encoding", lowered)
+        self.assertIn("content-type", lowered)
+
     def test_unexpected_request_strict_mode_blocked(self):
         """In strict mode unexpected requests must NOT be forwarded."""
         interceptor, mismatches = self._make_interceptor([], strict=True)
         route = _FakeRoute("http://unexpected.example.com/", "GET")
-        request = _FakeRequest("http://unexpected.example.com/", "GET")
+        request = _FakeRequest("http://unexpected.example.com/", "GET", page=self.fake_page)
         interceptor.handle_route(route, request)
 
         self.assertEqual(len(mismatches), 1)
@@ -527,7 +562,7 @@ class TestNetworkInterceptor(unittest.TestCase):
         """In non-strict mode unexpected requests continue to real network."""
         interceptor, mismatches = self._make_interceptor([], strict=False)
         route = _FakeRoute("http://unexpected.example.com/", "GET")
-        request = _FakeRequest("http://unexpected.example.com/", "GET")
+        request = _FakeRequest("http://unexpected.example.com/", "GET", page=self.fake_page)
         interceptor.handle_route(route, request)
 
         self.assertEqual(len(mismatches), 1)
@@ -554,7 +589,7 @@ class TestNetworkInterceptor(unittest.TestCase):
 
         interceptor, mismatches = self._make_interceptor([txn])
         route = _FakeRoute("http://example.com/fail", "GET")
-        request = _FakeRequest("http://example.com/fail", "GET")
+        request = _FakeRequest("http://example.com/fail", "GET", page=self.fake_page)
         interceptor.handle_route(route, request)
 
         self.assertIsNotNone(route.aborted)
@@ -680,7 +715,7 @@ class TestReplayIntegration(unittest.TestCase):
 
         # The replay must serve at least one recorded response
         self.assertGreaterEqual(
-            result.fulfilled_count + result.aborted_count, 0,
+            result.fulfilled_count + result.aborted_count, 1,
             "Replay must have processed at least one transaction",
         )
 

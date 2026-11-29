@@ -217,10 +217,17 @@ class NetworkInterceptor:
                     pass
                 return
 
-        # Remove hop-by-hop headers that Playwright manages itself
-        for hop in ("transfer-encoding", "connection", "keep-alive", "upgrade"):
-            headers.pop(hop, None)
-            headers.pop(hop.title(), None)
+        # Remove hop-by-hop headers and encoding/length headers since stored
+        # bodies are already decoded and Playwright computes length itself.
+        strip_headers = {
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "upgrade",
+            "content-encoding",
+            "content-length",
+        }
+        headers = {k: v for k, v in headers.items() if k.lower() not in strip_headers}
 
         # Ensure content-type is set if recorded
         content_type = txn.get("content_type") or ""

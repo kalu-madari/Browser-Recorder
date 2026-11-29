@@ -23,6 +23,9 @@ class AppGUI:
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
             
+        # GUI requires a visible browser
+        config.headless = False
+            
         self.bg_color = "#f5f5f5"
         self.root.configure(background=self.bg_color)
         
@@ -135,15 +138,19 @@ class AppGUI:
             self.btn_stop.config(state=tk.NORMAL)
             
     def stop_recording(self):
-        if self.recorder:
+        if self.recorder and self.recorder.recording:
             self.recorder.stop_recording()
-            self.btn_start.config(state=tk.NORMAL)
-            self.btn_stop.config(state=tk.DISABLED)
+        is_alive = bool(self.browser_manager and self.browser_manager.is_alive())
+        self.btn_start.config(state=tk.NORMAL if is_alive else tk.DISABLED)
+        self.btn_stop.config(state=tk.DISABLED)
             
     def new_session(self):
-        self.stop_recording()
+        self.btn_start.config(state=tk.DISABLED)
+        self.btn_stop.config(state=tk.DISABLED)
         
         def wait_and_restart():
+            if self.recorder and self.recorder.recording:
+                self.recorder.stop_recording()
             if self.browser_manager and self.browser_manager.is_alive():
                 self.browser_manager.stop()
                 self.browser_manager.join(timeout=3)
@@ -177,17 +184,17 @@ class AppGUI:
             pass
 
         # Poll Network events
+        updates = 0
         try:
-            updates = 0
             while updates < 100:
                 event: GUIEvent = self.gui_queue.get_nowait()
                 self.handle_gui_event(event)
                 updates += 1
-            if updates > 0 and self.storage:
-                self.update_stats()
         except queue.Empty:
             pass
         finally:
+            if updates > 0 and self.storage:
+                self.update_stats()
             self.root.after(50, self.poll_queues)
             
     def handle_gui_event(self, event):

@@ -35,6 +35,7 @@ class AppConfig:
     enable_interactions: bool = True
     record_text_input_values: bool = False
     enable_stealth_mode: bool = True
+    headless: bool = True
     extension_path: str = field(default_factory=_default_extension_path)
     user_data_dir: str = field(default_factory=_default_user_data_dir)
 

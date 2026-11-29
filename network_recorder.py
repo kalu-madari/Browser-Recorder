@@ -241,12 +241,33 @@ class NetworkRecorder:
                             self.cdp_timing_fps[rec.fp].remove(req_id)
                         if not self.cdp_timing_fps[rec.fp]:
                             del self.cdp_timing_fps[rec.fp]
+
+            # Clean up active correlated transactions belonging to the closed page
+            for cdp_id, txn in list(self.active_transactions.items()):
+                if txn.page_id == page_id:
+                    del self.active_transactions[cdp_id]
+                    for mapped_pw_id, mapped_cdp_id in list(self.pw_to_active.items()):
+                        if mapped_cdp_id == cdp_id:
+                            del self.pw_to_active[mapped_pw_id]
+                    if not txn.finalized:
+                        txn.error = "INCOMPLETE (Page Closed)"
+                        txn.completed = True
+                        txn.completion_time = datetime.now().isoformat()
+                        txn.finalized = True
+                        if self.storage:
+                            self.storage.finalize_transaction(txn)
+
+            # Clean up pending Playwright requests belonging to the closed page
+            for pw_id, pw_rec in list(self.pending_pw.items()):
+                if pw_rec.page_id == page_id:
+                    del self.pending_pw[pw_id]
+                    self.pw_to_active.pop(pw_id, None)
                     
             # Clean up active websockets
             for ws_id, ws_state in list(self.active_websockets.items()):
                 if ws_state.page_id == page_id:
                     ws_state.status = "CLOSED"
-                    ws_state.closed_time = __import__('datetime').datetime.now().isoformat()
+                    ws_state.closed_time = datetime.now().isoformat()
                     ws_state.close_reason = "Page Closed"
                     if self.storage:
                         self.storage.write_websocket_state(ws_state)
@@ -255,7 +276,6 @@ class NetworkRecorder:
 
     def stop_recording(self):
         self.recording = False
-        self.frame_registry = FrameRegistry()
         logger.info("Stopping recording. Flushing pending records...")
 
         # Give in-flight requests up to 5 s to complete
@@ -331,8 +351,9 @@ class NetworkRecorder:
                     self.storage.finalize_transaction(txn)
             self.pending_pw.clear()
 
-            # Clear timing fingerprints dictionary to prevent stale leaks
+            # Clear timing fingerprints dictionary and frame registry after flushing
             self.cdp_timing_fps.clear()
+            self.frame_registry = FrameRegistry()
 
             # Finalize open websockets
             for ws_id, ws_state in list(self.active_websockets.items()):
@@ -555,6 +576,8 @@ class NetworkRecorder:
 
                     cdp_rec = self.pending_cdp.pop(cdp_id, None)
                     pw_rec = self.pending_pw.pop(pw_id, None)
+                    if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
+                        self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
 
                     if cdp_rec:
                         # Merge: Playwright headers supplement CDP headers
@@ -738,8 +761,8 @@ class NetworkRecorder:
                     request_headers=req_headers,
                     request_time=req_time,
                     resource_type=resource_type,
-                    page_id=pw_rec.page_id if pw_rec else "",
-                    frame_id=self.frame_registry.get_cdp_frame_id(pw_rec.pw_frame) if (pw_rec and getattr(pw_rec, "pw_frame", None)) else "unknown",
+                    page_id=pw_rec.page_id if pw_rec else self._resolve_page_id(request),
+                    frame_id=self.frame_registry.get_cdp_frame_id(pw_rec.pw_frame) if (pw_rec and getattr(pw_rec, "pw_frame", None)) else (self.frame_registry.get_cdp_frame_id(getattr(request, "frame", None)) if getattr(request, "frame", None) else "unknown"),
                     frame_url=frame_url,
                     post_data=post_data,
                     post_data_file=post_data_file,
@@ -902,11 +925,11 @@ class NetworkRecorder:
 
                         resource_type=request.resource_type,
 
-                        page_id="",
+                        page_id=self._resolve_page_id(request),
 
-                        frame_id=self.frame_registry.get_cdp_frame_id(request.frame) if getattr(request, "frame", None) else "unknown",
+                        frame_id=self.frame_registry.get_cdp_frame_id(getattr(request, "frame", None)) if getattr(request, "frame", None) else "unknown",
 
-                        frame_url=request.frame.url if request.frame else "",
+                        frame_url=request.frame.url if getattr(request, "frame", None) else "",
                         correlation_state="PLAYWRIGHT_ONLY_FAILED",
                     )
 
@@ -924,14 +947,21 @@ class NetworkRecorder:
 
         self._finalize_txn(txn)
 
-        # Navigation failure bookkeeping (unchanged from original)
+        # Navigation failure bookkeeping
         if request.is_navigation_request():
             from models import NavigationRecord
-            frame_id = (
-                "main"
-                if request.frame == request.frame.page.main_frame
-                else (request.frame.name or f"frame-{id(request.frame)}")
-            )
+            req_frame = getattr(request, "frame", None)
+            frame_id = "unknown"
+            if req_frame is not None:
+                try:
+                    main_frame = req_frame.page.main_frame if req_frame.page else None
+                except Exception:
+                    main_frame = None
+                frame_id = (
+                    "main"
+                    if req_frame == main_frame
+                    else (req_frame.name or f"frame-{id(req_frame)}")
+                )
             nav_id = f"nav_fail_{txn.sequence:06d}"
             nav_record = NavigationRecord(
                 navigation_id=nav_id,
@@ -948,7 +978,18 @@ class NetworkRecorder:
                 dom_snapshot_id=None,
                 error=request.failure,
             )
-            self.storage.save_navigation_record(nav_record)
+            if self.storage:
+                self.storage.save_navigation_record(nav_record)
+
+    @staticmethod
+    def _resolve_page_id(request) -> str:
+        try:
+            frame = getattr(request, "frame", None)
+            if frame and frame.page:
+                return getattr(frame.page, "_page_id", "") or ""
+        except Exception:
+            pass
+        return ""
 
     # -----------------------------------------------------------------------
     # Finalization (idempotent)
@@ -967,7 +1008,8 @@ class NetworkRecorder:
             txn.finalized = True
             
 
-        self.storage.finalize_transaction(txn)
+        if self.storage:
+            self.storage.finalize_transaction(txn)
         self.gui_queue.put(GUIEvent(type="COMPLETED", transaction=txn))
 
     # -----------------------------------------------------------------------
