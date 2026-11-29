@@ -20,7 +20,7 @@ This application launches a visible Chromium browser and records the browser's n
 
 1. **Install Python Requirements:**
    ```bash
-   pip install playwright
+   pip install -r requirements.txt
    ```
 
 2. **Install Playwright Browsers:**
@@ -30,7 +30,9 @@ This application launches a visible Chromium browser and records the browser's n
 
 ## Usage
 
-Run the main file:
+### Record a Session (GUI)
+
+Run the main desktop application:
 ```bash
 python main.py
 ```
@@ -39,6 +41,14 @@ python main.py
 2. **Start Recording:** Click "Start Recording" to begin logging network activity.
 3. **Browse Normally:** Use the Chromium browser to navigate to websites. The application will track the activity in real-time.
 4. **Stop Recording:** Click "Stop Recording" to finalize the log.
+
+### Replay a Recorded Session (CLI)
+
+Replay a capture directory deterministically in Strict Mock Mode:
+```bash
+python replay_cli.py captures/<session_folder>
+```
+Pass `--headed` to run with a visible browser window.
 
 ## Directory Structure
 
@@ -58,3 +68,9 @@ When a recording is stopped, the data is saved in a session folder (e.g., `captu
 ## Security Warning
 
 **Network captures may contain passwords, cookies, authentication tokens, personal data, and other highly sensitive information.** Be careful when sharing capture directories. Only record traffic from websites or accounts you are authorized to inspect.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+The bundled `extensions/cookie-editor` directory contains third-party software ([Cookie-Editor](https://github.com/Moustachauve/cookie-editor) by Moustachauve) and remains subject to its own license terms.
