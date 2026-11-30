@@ -42,13 +42,31 @@ python main.py
 3. **Browse Normally:** Use the Chromium browser to navigate to websites. The application will track the activity in real-time.
 4. **Stop Recording:** Click "Stop Recording" to finalize the log.
 
+### Headless CLI — Record (for AI Agents / CI)
+
+Record any URL without the GUI:
+```bash
+python record_cli.py --url https://example.com --output-dir captures --duration 15
+# Prints the capture directory path on success, e.g.: captures/2026-11-30_14-05-22
+```
+
+Options: `--headed`, `--no-cdp`, `--no-dom`, `--no-interactions`, `--duration <seconds>`.
+
 ### Replay a Recorded Session (CLI)
 
 Replay a capture directory deterministically in Strict Mock Mode:
 ```bash
 python replay_cli.py captures/<session_folder>
+# ReplayResult: PASS  Fulfilled: 42  Pending: 0  Fatals: 0
 ```
-Pass `--headed` to run with a visible browser window.
+Pass `--headed` to run with a visible browser window, `--no-strict` to allow live network pass-through.
+
+### Agent usage pattern
+
+```bash
+CAPTURE=$(python record_cli.py --url "$TARGET_URL" --duration 20)
+python replay_cli.py "$CAPTURE"
+```
 
 ## Directory Structure
 
