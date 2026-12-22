@@ -85,53 +85,53 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 
 ## Traceability
 
-Populated during roadmap creation.
-
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| REC-01 | Pending | Pending |
-| REC-02 | Pending | Pending |
-| REC-03 | Pending | Pending |
-| REC-04 | Pending | Pending |
-| REC-05 | Pending | Pending |
-| REC-06 | Pending | Pending |
-| REC-07 | Pending | Pending |
-| REC-08 | Pending | Pending |
-| REC-09 | Pending | Pending |
-| REC-10 | Pending | Pending |
-| REC-11 | Pending | Pending |
-| REC-12 | Pending | Pending |
-| REC-13 | Pending | Pending |
-| REC-14 | Pending | Pending |
-| SAF-01 | Pending | Pending |
-| SAF-02 | Pending | Pending |
-| SAF-03 | Pending | Pending |
-| SAF-04 | Pending | Pending |
-| SAF-05 | Pending | Pending |
-| SAF-06 | Pending | Pending |
-| SAF-07 | Pending | Pending |
-| SAF-08 | Pending | Pending |
-| SAF-09 | Pending | Pending |
-| SAF-10 | Pending | Pending |
-| SAF-11 | Pending | Pending |
-| RPL-01 | Pending | Pending |
-| RPL-02 | Pending | Pending |
-| RPL-03 | Pending | Pending |
-| RPL-04 | Pending | Pending |
-| RPL-05 | Pending | Pending |
-| RPL-06 | Pending | Pending |
-| RPL-07 | Pending | Pending |
-| TST-01 | Pending | Pending |
-| DOC-01 | Pending | Pending |
-| DOC-02 | Pending | Pending |
-| DOC-03 | Pending | Pending |
-| DOC-04 | Pending | Pending |
+| REC-01 | Phase 1 | Pending |
+| REC-02 | Phase 1 | Pending |
+| REC-03 | Phase 1 | Pending |
+| REC-04 | Phase 1 | Pending |
+| REC-05 | Phase 1 | Pending |
+| REC-06 | Phase 3 | Pending |
+| REC-07 | Phase 4 | Pending |
+| REC-08 | Phase 4 | Pending |
+| REC-09 | Phase 4 | Pending |
+| REC-10 | Phase 4 | Pending |
+| REC-11 | Phase 4 | Pending |
+| REC-12 | Phase 1 | Pending |
+| REC-13 | Phase 4 | Pending |
+| REC-14 | Phase 1 | Pending |
+| SAF-01 | Phase 1 | Pending |
+| SAF-02 | Phase 3 | Pending |
+| SAF-03 | Phase 3 | Pending |
+| SAF-04 | Phase 3 | Pending |
+| SAF-05 | Phase 1 | Pending |
+| SAF-06 | Phase 2 | Pending |
+| SAF-07 | Phase 1 | Pending |
+| SAF-08 | Phase 3 | Pending |
+| SAF-09 | Phase 1 | Pending |
+| SAF-10 | Phase 5 | Pending |
+| SAF-11 | Phase 5 | Pending |
+| RPL-01 | Phase 2 | Pending |
+| RPL-02 | Phase 2 | Pending |
+| RPL-03 | Phase 2 | Pending |
+| RPL-04 | Phase 2 | Pending |
+| RPL-05 | Phase 2 | Pending |
+| RPL-06 | Phase 2 | Pending |
+| RPL-07 | Phase 2 | Pending |
+| TST-01 | Phase 5 | Pending |
+| DOC-01 | Phase 5 | Pending |
+| DOC-02 | Phase 5 | Pending |
+| DOC-03 | Phase 5 | Pending |
+| DOC-04 | Phase 5 | Pending |
 
 **Coverage:**
 - v1 requirements: 37 total
-- Mapped to phases: 0 (pending roadmap)
-- Unmapped: 37
+- Mapped to phases: 37
+- Unmapped: 0
+
+*Note: `TST-01` test harness bootstrap (`requirements-dev.txt`, `pytest-recorder.ini`, `recorder_tests/`) begins incrementally in Phase 1 and completes in Phase 5; it is mapped solely to Phase 5 above so every requirement ID maps to exactly one phase.*
 
 ---
 *Requirements defined: 2026-12-22*
-*Last updated: 2026-12-22 after initial definition*
+*Last updated: 2026-12-22 after roadmap creation*
