@@ -251,6 +251,28 @@ class TestConfigInjectionAndSanitization:
         assert (Path(mgr.capture_dir) / rec1.html_path).read_bytes() == b"<html>one</html>"
         assert (Path(mgr.capture_dir) / rec2.html_path).read_bytes() == b"<html>two</html>"
 
+    def test_save_dom_snapshot_rejects_non_numeric_snapshot_id_as_write_failure(
+        self, isolated_capture_dir: str
+    ) -> None:
+        mgr = StorageManager(isolated_capture_dir)
+        rec = DOMSnapshotRecord(
+            snapshot_id="not-a-number",
+            page_id="page-1",
+            frame_id="frame-1",
+            url="http://example.com/",
+            timestamp="2026-01-01T00:00:00Z",
+            reason="load",
+            title="Bad",
+            html_path="",
+            html_sha256="",
+            html_size=0,
+        )
+        res = mgr.save_dom_snapshot(rec, b"<html>bad</html>")
+        assert res.ok is False
+        assert res.required is True
+        assert mgr.has_required_write_failure is True
+        assert "not-a-number" in (res.error or "")
+
 
 class TestStickyErrorsAndFinalize:
     def test_required_manifest_write_failure_is_sticky_and_fails_finalize(

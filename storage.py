@@ -218,7 +218,18 @@ class StorageManager:
         with self.lock:
             if not record.snapshot_id:
                 record.snapshot_id = self.get_next_dom_snapshot_id(record.page_id, record.frame_id)
-            seq = int(record.snapshot_id)
+            try:
+                seq = int(record.snapshot_id)
+            except (TypeError, ValueError) as e:
+                logger.error(f"Invalid DOM snapshot_id {record.snapshot_id!r}: {e}")
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path="dom.jsonl",
+                        error=f"Invalid DOM snapshot_id {record.snapshot_id!r}: {e}",
+                        required=True,
+                    )
+                )
 
             if len(html_bytes) > self.cfg.max_dom_snapshot_size:
                 logger.warning(f"DOM snapshot exceeded max size: {len(html_bytes)} bytes")
