@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 01
 current_phase_name: Capture Contract, Lifecycle & Test Bootstrap
 status: executing
-stopped_at: Completed 01-02-PLAN.md
-last_updated: "2026-12-23T05:42:50.270Z"
+stopped_at: Completed 01-03-PLAN.md
+last_updated: "2026-12-23T05:48:20.687Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 01 execution started
-state_head: 6cd0103d31614b6a16c6c1bf8a26767fbbe614d8
+state_head: ef3df4af342c41bb7d9f50dcde9ec7533b1943b3
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 4
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -28,7 +28,7 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 ## Current Position
 
 Phase: 01 (Capture Contract, Lifecycle & Test Bootstrap) — EXECUTING
-Plan: 3 of 4
+Plan: 4 of 4
 Status: Ready to execute
 Last activity: 2026-12-23 — Phase 01 execution started
 
@@ -56,6 +56,7 @@ Progress: [░░░░░░░░░░] 0%
 |------|----------|-------|-------|
 | Phase 01 P01 | 1min | 2 tasks | 4 files |
 | Phase 01 P02 | 3min | 3 tasks | 5 files |
+| Phase 01 P03 | 4min | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -75,6 +76,8 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Phase 01]: Stripped leading/trailing spaces and dots before and after regex substitution in sanitize_filename_component() so trailing spaces do not shield dots
 - [Phase 01]: Kept max_resource_size policy skips out of _record_write_result() so oversized payloads do not pollute storage_errors or flip has_required_write_failure
 - [Phase 01]: Returned fresh SessionFinalizeResult copies on both initial and repeat finalize() calls to prevent callers mutating cached idempotent state
+- [Phase 01]: Preserved self.recorded_hosts WIP tracking; cleared only on start_recording(), seal_and_flush(), and prepare_next_session() (never in begin_drain()) so finalize_capture_session() stops/joins BrowserManager while recorded_hosts is still intact
+- [Phase 01]: Guarded txn.error = 'Body unavailable' strictly by txn.body_status == BodyStatus.UNAVAILABLE.value and unified Path 1/2/3 off-lock via _finalize_response_body()
 
 ### Pending Todos
 
@@ -93,6 +96,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-23T05:42:50.215Z
-Stopped at: Completed 01-02-PLAN.md
+Last session: 2026-12-23T05:48:20.631Z
+Stopped at: Completed 01-03-PLAN.md
 Resume file: None

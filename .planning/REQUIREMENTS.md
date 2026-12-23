@@ -10,19 +10,19 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 ### Recording & Data Integrity (`REC`)
 
 - [ ] **REC-01** *(R1)*: Enforce `IDLE -> RECORDING -> DRAINING -> SEALED` capture state machine across all browser, DOM, interaction, navigation, mutation, download, and network entry points; during `DRAINING` accept only already-tracked in-flight completions and reject new initiations.
-- [ ] **REC-02** *(R2)*: Eliminate blind `pop(0)` correlation on fingerprint collisions; require `(url, method, page_id)` identity match and mark unresolvable collisions `AMBIGUOUS_COLLISION` without cross-wiring headers, bodies, page/frame IDs, or responses.
-- [ ] **REC-03** *(R3)*: Route every completed transaction with a response and no saved resource through one shared response-body finalization routine so Path-2 (and Path-1/Path-3) correlations preserve bodies.
-- [ ] **REC-04** *(R4)*: Track `body_status` separately from body length so valid empty `200`, `HEAD`, `204`, and `304` responses are recorded explicitly as `EMPTY` rather than flagged as `Body unavailable`.
-- [ ] **REC-05** *(R5)*: Assign deterministic `failure_group_id` / ambiguity links connecting uncorrelatable duplicate CDP + Playwright failures within `(page_id, method, normalised_url, failure_time_window)` so strict replay consumes one physical failure per group without collapsing distinct retries.
+- [x] **REC-02** *(R2)*: Eliminate blind `pop(0)` correlation on fingerprint collisions; require `(url, method, page_id)` identity match and mark unresolvable collisions `AMBIGUOUS_COLLISION` without cross-wiring headers, bodies, page/frame IDs, or responses.
+- [x] **REC-03** *(R3)*: Route every completed transaction with a response and no saved resource through one shared response-body finalization routine so Path-2 (and Path-1/Path-3) correlations preserve bodies.
+- [x] **REC-04** *(R4)*: Track `body_status` separately from body length so valid empty `200`, `HEAD`, `204`, and `304` responses are recorded explicitly as `EMPTY` rather than flagged as `Body unavailable`.
+- [x] **REC-05** *(R5)*: Assign deterministic `failure_group_id` / ambiguity links connecting uncorrelatable duplicate CDP + Playwright failures within `(page_id, method, normalised_url, failure_time_window)` so strict replay consumes one physical failure per group without collapsing distinct retries.
 - [ ] **REC-06** *(R6)*: Move blocking disk I/O off `NetworkRecorder.lock` and Playwright event callbacks onto a bounded single-consumer `PersistenceWorker` while keeping Playwright Sync API reads strictly on the Playwright thread (off-lock).
 - [ ] **REC-07** *(R7)*: Invoke fixed `__recorder_serializeDOM` with correct HTML escaping and void-element handling so DOM snapshots capture open shadow roots (documenting closed shadow roots as unavailable).
 - [ ] **REC-08** *(R8)*: Persist downloads to disk via `download.save_as()` into synthetic `downloads/<dl_id><safe_ext>` paths with real SHA-256 hash, byte size, and `download.failure()` / completion status (never fake `success=True`), handling `isolated` vs `main_chrome` remote CDP modes honestly.
 - [ ] **REC-09** *(R9)*: Fix `FrameRegistry.remove_frame` leak by discarding GUIDs from `_page_frames` and deleting empty sets.
 - [ ] **REC-10** *(R10)*: Remove write-only `recent_navs` and purge `frame_urls`, `latest_nav_id`, and `latest_dom_id` entries on frame detach and page close.
 - [ ] **REC-11** *(R11)*: Add bounded grace-window reconciliation and finalization for successful CDP-only pending records (`CDP_ONLY_UNCORRELATED`).
-- [ ] **REC-12** *(R12)*: Reset `loader_to_seq` and `recorded_hosts` at session start/end while preserving live `FrameRegistry` across GUI Stop/Start, replacing private `_impl_obj._guid` (and unsafe `id()` fallback) with `weakref.WeakKeyDictionary` + CDP `frameId`.
+- [x] **REC-12** *(R12)*: Reset `loader_to_seq` and `recorded_hosts` at session start/end while preserving live `FrameRegistry` across GUI Stop/Start, replacing private `_impl_obj._guid` (and unsafe `id()` fallback) with `weakref.WeakKeyDictionary` + CDP `frameId`.
 - [ ] **REC-13** *(R13)*: Wire practical `AppConfig` flags, remove or document dead/misleading ones (including `record_text_input_values=False`, `save_headers`, `save_initiators`, `save_images`, `save_fonts`, `save_media`, `enable_har`, `enable_screenshots`), add optional `cfg: Optional[AppConfig] = None` constructor injection, and explicitly document full unredacted capture.
-- [ ] **REC-14** *(R14)*: Emit and validate `SCHEMA_VERSION = 2` in `session.json` and manifests (missing = legacy `v1` compat + warning; future/invalid versions rejected), landing `body_status`, `failure_group_id`, and `post_data_sha256` together before replay consumes them.
+- [x] **REC-14** *(R14)*: Emit and validate `SCHEMA_VERSION = 2` in `session.json` and manifests (missing = legacy `v1` compat + warning; future/invalid versions rejected), landing `body_status`, `failure_group_id`, and `post_data_sha256` together before replay consumes them.
 
 ### Capture Safety, Storage, CLI & GUI (`SAF`)
 
@@ -88,19 +88,19 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | REC-01 | Phase 1 | Pending |
-| REC-02 | Phase 1 | Pending |
-| REC-03 | Phase 1 | Pending |
-| REC-04 | Phase 1 | Pending |
-| REC-05 | Phase 1 | Pending |
+| REC-02 | Phase 1 | Complete |
+| REC-03 | Phase 1 | Complete |
+| REC-04 | Phase 1 | Complete |
+| REC-05 | Phase 1 | Complete |
 | REC-06 | Phase 3 | Pending |
 | REC-07 | Phase 4 | Pending |
 | REC-08 | Phase 4 | Pending |
 | REC-09 | Phase 4 | Pending |
 | REC-10 | Phase 4 | Pending |
 | REC-11 | Phase 4 | Pending |
-| REC-12 | Phase 1 | Pending |
+| REC-12 | Phase 1 | Complete |
 | REC-13 | Phase 4 | Pending |
-| REC-14 | Phase 1 | Pending |
+| REC-14 | Phase 1 | Complete |
 | SAF-01 | Phase 1 | Complete |
 | SAF-02 | Phase 3 | Pending |
 | SAF-03 | Phase 3 | Pending |
