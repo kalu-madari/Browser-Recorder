@@ -30,8 +30,8 @@ import sys
 import time
 
 # ---------------------------------------------------------------------------
-# Config must be patched before any other local imports that read it at import
-# time.  We import config first, mutate it, then import the rest.
+# Import config module for AppConfig construction (injected explicitly; global
+# singleton is never mutated).
 # ---------------------------------------------------------------------------
 import config  # noqa: E402
 
@@ -79,9 +79,7 @@ def main(argv=None) -> int:
         )
         return 2
 
-    # --- Build explicit AppConfig and mirror onto global singleton ----------
-    # Phase 4 (REC-13) will remove remaining singleton reads in browser_manager.py;
-    # until then, mirror unconditionally so all CLI flags govern runtime behavior.
+    # --- Build explicit AppConfig and inject directly (never mutate global) --
     cfg = config.AppConfig(
         output_dir=args.output_dir,
         headless=False if args.main_chrome else (not args.headed),
@@ -92,16 +90,8 @@ def main(argv=None) -> int:
         extension_path="",  # not needed for headless CLI
         user_data_dir=os.path.join(args.output_dir, "_user_data"),
     )
-    config.config.output_dir = cfg.output_dir
-    config.config.headless = cfg.headless
-    config.config.browser_mode = cfg.browser_mode
-    config.config.enable_cdp = cfg.enable_cdp
-    config.config.enable_dom_snapshots = cfg.enable_dom_snapshots
-    config.config.enable_interactions = cfg.enable_interactions
-    config.config.extension_path = cfg.extension_path
-    config.config.user_data_dir = cfg.user_data_dir
 
-    # --- Late imports (after config is set) ----------------------------------
+    # --- Imports -------------------------------------------------------------
     from storage import StorageManager
     from network_recorder import NetworkRecorder, finalize_capture_session
     from browser_manager import BrowserManager

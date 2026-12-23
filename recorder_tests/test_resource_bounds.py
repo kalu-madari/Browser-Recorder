@@ -878,87 +878,70 @@ def test_live_playwright_burst_40_requests_async_persistence(isolated_capture_di
             browser_mode="isolated",
             extension_path="",
             user_data_dir=os.path.join(isolated_capture_dir, "_ud"),
+            enable_cdp=True,
             enable_dom_snapshots=False,
             enable_interactions=False,
         )
-        # BrowserManager still reads a few global config fields during launch
-        orig_headless = config_mod.config.headless
-        orig_ext = config_mod.config.extension_path
-        orig_ud = config_mod.config.user_data_dir
-        orig_cdp = config_mod.config.enable_cdp
-        orig_int = config_mod.config.enable_interactions
-        config_mod.config.headless = True
-        config_mod.config.extension_path = ""
-        config_mod.config.user_data_dir = cfg.user_data_dir
-        config_mod.config.enable_cdp = True
-        config_mod.config.enable_interactions = False
 
-        try:
-            storage = StorageManager(isolated_capture_dir, cfg=cfg)
-            ctrl_q: queue.Queue = queue.Queue(maxsize=256)
-            recorder = NetworkRecorder(storage, None, cfg=cfg)
-            bm = bm_mod.BrowserManager(
-                recorder,
-                ctrl_q,
-                start_url=f"http://127.0.0.1:{port}/",
-                browser_mode="isolated",
-                cfg=cfg,
-            )
-            recorder.start_recording()
-            bm.start()
+        storage = StorageManager(isolated_capture_dir, cfg=cfg)
+        ctrl_q: queue.Queue = queue.Queue(maxsize=256)
+        recorder = NetworkRecorder(storage, None, cfg=cfg)
+        bm = bm_mod.BrowserManager(
+            recorder,
+            ctrl_q,
+            start_url=f"http://127.0.0.1:{port}/",
+            browser_mode="isolated",
+            cfg=cfg,
+        )
+        recorder.start_recording()
+        bm.start()
 
-            ready = False
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                try:
-                    msg = ctrl_q.get(timeout=0.5)
-                    if msg.get("state") == "READY":
-                        ready = True
-                        break
-                    if msg.get("state") in ("ERROR", "CLOSED"):
-                        pytest.fail(f"Browser failed to start: {msg}")
-                except queue.Empty:
-                    if not bm.is_alive():
-                        break
-            assert ready, "Browser did not reach READY state"
+        ready = False
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                msg = ctrl_q.get(timeout=0.5)
+                if msg.get("state") == "READY":
+                    ready = True
+                    break
+                if msg.get("state") in ("ERROR", "CLOSED"):
+                    pytest.fail(f"Browser failed to start: {msg}")
+            except queue.Empty:
+                if not bm.is_alive():
+                    break
+        assert ready, "Browser did not reach READY state"
 
-            # Wait briefly for initial page load, then fire burst of 40 requests
-            time.sleep(1.8)
-            binary_post = bytes(range(256))
-            burst_js = """
-            (async () => {
-              const jobs = [];
-              jobs.push(fetch('/empty-204'));
-              jobs.push(fetch('/empty-200'));
-              for (let i = 0; i < 37; i++) {
-                jobs.push(fetch('/item/' + i).then(r => r.text()));
-              }
-              const payload = new Uint8Array(256);
-              for (let i = 0; i < 256; i++) payload[i] = i;
-              jobs.push(fetch('/upload', { method: 'POST', body: payload }).then(r => r.text()));
-              await Promise.all(jobs);
-              window.__done = true;
-            })();
-            """
-            bm.command_queue.put({"action": "evaluate", "js": burst_js}, timeout=2.0)
+        # Wait briefly for initial page load, then fire burst of 40 requests
+        time.sleep(1.8)
+        binary_post = bytes(range(256))
+        burst_js = """
+        (async () => {
+          const jobs = [];
+          jobs.push(fetch('/empty-204'));
+          jobs.push(fetch('/empty-200'));
+          for (let i = 0; i < 37; i++) {
+            jobs.push(fetch('/item/' + i).then(r => r.text()));
+          }
+          const payload = new Uint8Array(256);
+          for (let i = 0; i < 256; i++) payload[i] = i;
+          jobs.push(fetch('/upload', { method: 'POST', body: payload }).then(r => r.text()));
+          await Promise.all(jobs);
+          window.__done = true;
+        })();
+        """
+        bm.command_queue.put({"action": "evaluate", "js": burst_js}, timeout=2.0)
 
-            # Allow burst to execute and settle
-            time.sleep(3.5)
+        # Allow burst to execute and settle
+        time.sleep(3.5)
 
-            result = finalize_capture_session(
-                recorder,
-                bm,
-                storage,
-                stop_browser=True,
-                drain_timeout=5.0,
-                join_timeout=15.0,
-            )
-        finally:
-            config_mod.config.headless = orig_headless
-            config_mod.config.extension_path = orig_ext
-            config_mod.config.user_data_dir = orig_ud
-            config_mod.config.enable_cdp = orig_cdp
-            config_mod.config.enable_interactions = orig_int
+        result = finalize_capture_session(
+            recorder,
+            bm,
+            storage,
+            stop_browser=True,
+            drain_timeout=5.0,
+            join_timeout=15.0,
+        )
 
         assert result.ok is True, f"Finalize failed: {result.storage_errors}"
         session = json.loads((Path(storage.capture_dir) / "session.json").read_text(encoding="utf-8"))

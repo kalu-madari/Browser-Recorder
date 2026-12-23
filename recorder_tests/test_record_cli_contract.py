@@ -381,15 +381,31 @@ def test_clean_run_exits_0_with_capture_dir_only_on_stdout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _restore_global_config(monkeypatch)
-    out = tmp_path / "out"
-    monkeypatch.setattr(
-        bm_mod,
-        "BrowserManager",
-        _make_fake_browser_class(
-            messages=[{"type": "STATE", "state": "READY"}],
-            alive_after_start=True,
-        ),
+    snapshot_fields = (
+        "enable_cdp",
+        "enable_dom_snapshots",
+        "enable_interactions",
+        "output_dir",
+        "headless",
+        "browser_mode",
+        "extension_path",
+        "user_data_dir",
     )
+    before = {k: getattr(config_mod.config, k) for k in snapshot_fields}
+    captured_cfg = {}
+
+    base_fake_cls = _make_fake_browser_class(
+        messages=[{"type": "STATE", "state": "READY"}],
+        alive_after_start=True,
+    )
+
+    class _CapturingFakeBrowser(base_fake_cls):
+        def __init__(self, *args, **kwargs):
+            captured_cfg["cfg"] = kwargs.get("cfg")
+            super().__init__(*args, **kwargs)
+
+    out = tmp_path / "out"
+    monkeypatch.setattr(bm_mod, "BrowserManager", _CapturingFakeBrowser)
 
     rc = record_cli.main(
         [
@@ -413,9 +429,13 @@ def test_clean_run_exits_0_with_capture_dir_only_on_stdout(
     assert capture_dir.is_dir()
     assert capture_dir.parent == out
 
-    assert config_mod.config.enable_cdp is False
-    assert config_mod.config.enable_dom_snapshots is False
-    assert config_mod.config.enable_interactions is False
+    injected = captured_cfg["cfg"]
+    assert injected is not None
+    assert injected.enable_cdp is False
+    assert injected.enable_dom_snapshots is False
+    assert injected.enable_interactions is False
+    after = {k: getattr(config_mod.config, k) for k in snapshot_fields}
+    assert after == before
 
     session_data = json.loads((capture_dir / "session.json").read_text(encoding="utf-8"))
     assert session_data["schema_version"] == SCHEMA_VERSION

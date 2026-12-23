@@ -448,7 +448,7 @@ class BrowserManager(threading.Thread):
         subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
     def _connect_to_main_chrome(self, p) -> bool:
-        channel = getattr(config, "chrome_channel", "chrome") or "chrome"
+        channel = getattr(self.cfg, "chrome_channel", "chrome") or "chrome"
         custom_ud = os.environ.get("BROWSER_RECORDER_CHROME_USER_DATA_DIR", "").strip()
         chrome_ud = custom_ud or chrome_user_data_dir(channel)
 
@@ -530,41 +530,41 @@ class BrowserManager(threading.Thread):
                     args = ['--disable-popup-blocking']
                     ignore_default_args = None
                     
-                    if getattr(config, 'enable_stealth_mode', False):
+                    if getattr(self.cfg, 'enable_stealth_mode', False):
                         args.extend([
                             '--disable-blink-features=AutomationControlled',
                             '--disable-infobars',
                         ])
                         ignore_default_args = ['--enable-automation']
 
-                    if config.extension_path:
+                    if self.cfg.extension_path:
                         args.extend([
-                            f'--disable-extensions-except={config.extension_path}',
-                            f'--load-extension={config.extension_path}'
+                            f'--disable-extensions-except={self.cfg.extension_path}',
+                            f'--load-extension={self.cfg.extension_path}'
                         ])
                         self.browser = None
                         self.context = p.chromium.launch_persistent_context(
-                            config.user_data_dir or "./user_data",
-                            headless=config.headless,
+                            self.cfg.user_data_dir or "./user_data",
+                            headless=self.cfg.headless,
                             args=args,
                             ignore_default_args=ignore_default_args,
                             ignore_https_errors=False, accept_downloads=True
                         )
                     else:
                         self.browser = p.chromium.launch(
-                            headless=config.headless,
+                            headless=self.cfg.headless,
                             args=args,
                             ignore_default_args=ignore_default_args
                         )
                         self.context = self.browser.new_context(ignore_https_errors=False, accept_downloads=True)
 
-                    if getattr(config, 'enable_stealth_mode', False) and Stealth:
+                    if getattr(self.cfg, 'enable_stealth_mode', False) and Stealth:
                         Stealth().apply_stealth_sync(self.context)
                 
                 if self.cfg.enable_dom_snapshots:
                     self.context.add_init_script(DOM_SERIALIZER_JS)
 
-                if config.enable_interactions:
+                if self.cfg.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
                     self.context.expose_binding("record_mutation", self._on_mutation)
                     self.context.add_init_script("""
@@ -982,7 +982,7 @@ class BrowserManager(threading.Thread):
                 try:
                     new_pg = self.context.new_page()
                     new_pg_id = getattr(new_pg, '_page_id', None)
-                    if new_pg_id and config.enable_cdp:
+                    if new_pg_id and self.cfg.enable_cdp:
                         self._attach_cdp_session(new_pg, new_pg_id)
                     new_pg.wait_for_timeout(1000)
                     new_pg.goto(cmd.get("url"))
@@ -1002,7 +1002,7 @@ class BrowserManager(threading.Thread):
                 self._handle_download(cmd.get("page_id"), cmd.get("download"))
 
     def _attach_cdp_session(self, page, page_id):
-        if not config.enable_cdp or not page or not page_id:
+        if not self.cfg.enable_cdp or not page or not page_id:
             return
         if page_id in self.cdp_sessions or page.is_closed():
             return
@@ -1078,7 +1078,7 @@ class BrowserManager(threading.Thread):
         page.on("download", lambda d: self._on_download(page_id, d))
         
         # Schedule CDP attachment outside the on("page") callback
-        if config.enable_cdp:
+        if self.cfg.enable_cdp:
             self._enqueue_command({"action": "attach_cdp", "page": page, "page_id": page_id}, critical=True)
 
     def _handle_navigation_event(self, page_id, event, is_within_document):

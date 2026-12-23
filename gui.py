@@ -5,11 +5,12 @@ import queue
 import os
 import threading
 import time
+from dataclasses import replace
 from typing import Optional
 from browser_manager import BrowserManager
 from network_recorder import NetworkRecorder, finalize_capture_session
 from storage import StorageManager
-from config import config
+from config import AppConfig, config
 import logging
 from models import CaptureState, GUIEvent
 
@@ -113,7 +114,7 @@ def _put_control(
 
 
 class AppGUI:
-    def __init__(self, root):
+    def __init__(self, root, cfg: Optional[AppConfig] = None):
         self.root = root
         self.root.title("Browser Network Recorder")
         self.root.geometry("1100x700")
@@ -123,8 +124,8 @@ class AppGUI:
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
             
-        # GUI requires a visible browser
-        config.headless = False
+        # GUI requires a visible browser; never mutate the global config singleton.
+        self.cfg = replace(cfg, headless=False) if cfg is not None else replace(config, headless=False)
             
         self.bg_color = "#f5f5f5"
         self.root.configure(background=self.bg_color)
@@ -185,7 +186,7 @@ class AppGUI:
         dir_frame = ttk.Frame(self.root)
         dir_frame.pack(fill=tk.X, padx=15, pady=5)
         ttk.Label(dir_frame, text="Output Directory:").pack(side=tk.LEFT)
-        self.dir_var = tk.StringVar(value=os.path.abspath(config.output_dir))
+        self.dir_var = tk.StringVar(value=os.path.abspath(self.cfg.output_dir))
         ttk.Entry(dir_frame, textvariable=self.dir_var, width=48).pack(side=tk.LEFT, padx=(8, 5))
         ttk.Button(dir_frame, text="Browse", command=self.browse_dir).pack(side=tk.LEFT, padx=(0, 15))
 
@@ -341,7 +342,7 @@ class AppGUI:
         base_dir = self.dir_var.get()
         selected_mode = self._mode_label_to_key.get(self.mode_var.get(), "main_chrome")
         try:
-            self.storage = StorageManager(base_dir)
+            self.storage = StorageManager(base_dir, cfg=self.cfg)
         except OSError as exc:
             self._last_error = f"Failed to initialize storage: {exc}"
             self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
@@ -349,8 +350,10 @@ class AppGUI:
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
             return
-        self.recorder = NetworkRecorder(self.storage, self.gui_queue)
-        self.browser_manager = BrowserManager(self.recorder, self.gui_msg_queue, browser_mode=selected_mode)
+        self.recorder = NetworkRecorder(self.storage, self.gui_queue, cfg=self.cfg)
+        self.browser_manager = BrowserManager(
+            self.recorder, self.gui_msg_queue, browser_mode=selected_mode, cfg=self.cfg
+        )
         self.browser_manager.start()
         
     def start_recording(self):
@@ -363,7 +366,7 @@ class AppGUI:
                     self.lbl_stats.config(text="Previous session is still flushing; please retry in a moment.")
                     return
                 try:
-                    new_storage = StorageManager(self.dir_var.get())
+                    new_storage = StorageManager(self.dir_var.get(), cfg=self.cfg)
                 except OSError as exc:
                     self._last_error = f"Failed to initialize storage: {exc}"
                     self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
