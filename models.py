@@ -22,6 +22,7 @@ class BodyStatus(str, Enum):
     SKIPPED_TOO_LARGE = "SKIPPED_TOO_LARGE"
     UNAVAILABLE = "UNAVAILABLE"
     FAILED_WRITE = "FAILED_WRITE"
+    SKIPPED_QUEUE_OVERFLOW = "SKIPPED_QUEUE_OVERFLOW"
 
 
 def validate_schema_version(session_data: dict) -> Tuple[int, Optional[str]]:
@@ -69,6 +70,7 @@ class WebSocketFrame:
     payload_size: int
     payload_file: Optional[str] = None
     payload: Optional[str] = None
+    truncated: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -84,6 +86,9 @@ class WebSocketState:
     handshake_status: Optional[int] = None
     handshake_status_text: Optional[str] = None
     frames: List[WebSocketFrame] = field(default_factory=list)
+    frame_count: int = 0
+    total_bytes: int = 0
+    dropped_frames: int = 0
     closed_time: Optional[str] = None
     close_code: Optional[int] = None
     close_reason: Optional[str] = None
@@ -117,6 +122,8 @@ class TransactionState:
     
     post_data: Optional[str] = None
     post_data_file: Optional[str] = None
+    post_data_truncated: bool = False
+    request_body_status: Optional[str] = None
     request_cookies: List[Dict[str, Any]] = field(default_factory=list)
     initiator: Optional[Dict[str, Any]] = None
     

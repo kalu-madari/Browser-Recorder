@@ -5,7 +5,7 @@ import hashlib
 import threading
 import uuid
 from datetime import datetime
-from typing import Optional, List
+from typing import Any, Dict, List, Optional, Tuple
 from models import (
     TransactionState,
     DOMSnapshotRecord,
@@ -19,6 +19,36 @@ from config import AppConfig, config
 from resource_classifier import _sanitize_extension, sanitize_filename_component
 
 logger = logging.getLogger(__name__)
+
+
+def _write_bytes_atomic_chunked(
+    filepath: str,
+    data: bytes,
+    *,
+    chunk_size: int = 65536,
+) -> Tuple[int, str]:
+    """Stream bytes in fixed chunks with incremental SHA-256 and atomic os.replace()."""
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
+    temp_path = filepath + ".tmp"
+    hasher = hashlib.sha256()
+    view = memoryview(data)
+    total = len(view)
+    try:
+        with open(temp_path, "wb") as f:
+            for offset in range(0, total, chunk_size):
+                chunk = view[offset:offset + chunk_size]
+                f.write(chunk)
+                hasher.update(chunk)
+        os.replace(temp_path, filepath)
+        return total, hasher.hexdigest()
+    except Exception:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        raise
 
 class StorageManager:
     def __init__(self, base_dir: str, cfg: Optional[AppConfig] = None):
@@ -50,8 +80,12 @@ class StorageManager:
         
         self.interaction_manifest_path = os.path.join(self.capture_dir, "interaction.jsonl")
         self.interaction_log_path = os.path.join(self.capture_dir, "interaction_log.txt")
+        self.mutation_manifest_path = os.path.join(self.capture_dir, "mutations.jsonl")
+        self.download_manifest_path = os.path.join(self.capture_dir, "downloads.jsonl")
         
         self.lock = threading.RLock()
+        self._open_handles: Dict[str, Any] = {}
+        self.runtime_metrics: Dict[str, Any] = {}
         
         # Completed transactions are written immediately to disk as they arrive.
         # Sequence numbers are embedded in every record for post-hoc ordering.
@@ -114,7 +148,159 @@ class StorageManager:
             
         self.write_session_info()
         
+    def _get_append_handle(self, path: str):
+        """Return a lazily opened, 64 KiB buffered UTF-8 append handle."""
+        handle = self._open_handles.get(path)
+        if handle is None or handle.closed:
+            handle = open(path, "a", encoding="utf-8", buffering=65536)
+            self._open_handles[path] = handle
+        return handle
+
+    def _discard_handle(self, path: str) -> None:
+        """Close and evict a poisoned cached handle so future writes can retry."""
+        handle = self._open_handles.pop(path, None)
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def flush_handles(self) -> StorageWriteResult:
+        """Flush all lazily opened append handles under self.lock."""
+        with self.lock:
+            first_required_err: Optional[str] = None
+            first_required_path: str = ""
+            first_err: Optional[str] = None
+            first_path: str = ""
+            for path, handle in list(self._open_handles.items()):
+                if handle is None or handle.closed:
+                    self._open_handles.pop(path, None)
+                    continue
+                try:
+                    handle.flush()
+                except Exception as e:
+                    rel_path = os.path.basename(path)
+                    required = rel_path.endswith(".jsonl")
+                    msg = f"Handle flush error ({rel_path}): {e}"
+                    logger.error(msg)
+                    self._discard_handle(path)
+                    self._record_write_result(
+                        StorageWriteResult(
+                            ok=False,
+                            path=rel_path,
+                            error=msg,
+                            required=required,
+                        )
+                    )
+                    if first_err is None:
+                        first_err = msg
+                        first_path = rel_path
+                    if required and first_required_err is None:
+                        first_required_err = msg
+                        first_required_path = rel_path
+            if first_required_err is not None:
+                return StorageWriteResult(
+                    ok=False,
+                    path=first_required_path,
+                    error=first_required_err,
+                    required=True,
+                )
+            if first_err is not None:
+                return StorageWriteResult(
+                    ok=False,
+                    path=first_path,
+                    error=first_err,
+                    required=False,
+                )
+            return StorageWriteResult(ok=True, path="", required=False)
+
+    def close_handles(self) -> StorageWriteResult:
+        """Flush and close all lazily opened append handles under self.lock."""
+        with self.lock:
+            flush_res = StorageWriteResult(ok=True, path="", required=False)
+            first_close_err: Optional[str] = None
+            first_close_path: str = ""
+            first_close_required: bool = False
+            try:
+                flush_res = self.flush_handles()
+            finally:
+                for path, handle in list(self._open_handles.items()):
+                    if handle is None or handle.closed:
+                        continue
+                    try:
+                        handle.close()
+                    except Exception as e:
+                        rel_path = os.path.basename(path)
+                        required = rel_path.endswith(".jsonl")
+                        msg = f"Handle close error ({rel_path}): {e}"
+                        logger.error(msg)
+                        self._record_write_result(
+                            StorageWriteResult(
+                                ok=False,
+                                path=rel_path,
+                                error=msg,
+                                required=required,
+                            )
+                        )
+                        if required and not first_close_required:
+                            first_close_err = msg
+                            first_close_path = rel_path
+                            first_close_required = True
+                        elif first_close_err is None:
+                            first_close_err = msg
+                            first_close_path = rel_path
+                self._open_handles.clear()
+            if not flush_res.ok and flush_res.required:
+                return flush_res
+            if first_close_err is not None:
+                return StorageWriteResult(
+                    ok=False,
+                    path=first_close_path,
+                    error=first_close_err,
+                    required=first_close_required,
+                )
+            return flush_res
+
+    def record_write_failure(
+        self,
+        message: str,
+        *,
+        path: str = "persistence_worker",
+        required: bool = True,
+    ) -> StorageWriteResult:
+        """Record an external/worker write failure under self.lock."""
+        with self.lock:
+            return self._record_write_result(
+                StorageWriteResult(
+                    ok=False,
+                    path=path,
+                    error=message,
+                    required=required,
+                )
+            )
+
+    def update_runtime_metrics(self, metrics: Dict[str, Any]) -> None:
+        """Merge runtime/worker metrics included in session.json and summary."""
+        with self.lock:
+            self.runtime_metrics.update(metrics)
+
+    def predict_request_body_path(self, req_id: str) -> str:
+        """Return deterministic relative path for a request body without touching disk."""
+        safe_req_id = sanitize_filename_component(req_id, fallback="req")
+        return f"request_bodies/{safe_req_id}_request.bin"
+
     def save_resource(self, seq: int, body: bytes, ext: str) -> StorageWriteResult:
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            logger.error(f"Invalid resource sequence {seq!r}")
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path="resources/",
+                        error=f"Invalid resource sequence {seq!r}: must be a positive integer",
+                        required=True,
+                    )
+                )
         if len(body) > self.cfg.max_resource_size:
             logger.warning(f"Resource {seq} exceeded maximum size: {len(body)} bytes")
             return StorageWriteResult(
@@ -127,13 +313,8 @@ class StorageManager:
         filename = f"{seq:06d}{safe_ext}"
         rel_path = f"resources/{filename}"
         filepath = os.path.join(self.resources_dir, filename)
-        temp_path = filepath + ".tmp"
         try:
-            with open(temp_path, "wb") as f:
-                f.write(body)
-            os.replace(temp_path, filepath)
-            sha256 = hashlib.sha256(body).hexdigest()
-            size = len(body)
+            size, sha256 = _write_bytes_atomic_chunked(filepath, body)
             res = StorageWriteResult(
                 ok=True,
                 path=rel_path,
@@ -144,11 +325,6 @@ class StorageManager:
             with self.lock:
                 return self._record_write_result(res)
         except Exception as e:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
             logger.error(f"Failed to save resource {filename}: {e}")
             with self.lock:
                 return self._record_write_result(
@@ -161,17 +337,18 @@ class StorageManager:
                 )
 
     def save_request_body(self, req_id: str, body: bytes) -> StorageWriteResult:
-        safe_req_id = sanitize_filename_component(req_id, fallback="req")
-        filename = f"{safe_req_id}_request.bin"
-        rel_path = f"request_bodies/{filename}"
+        if len(body) > self.cfg.max_request_body_size:
+            logger.warning(f"Request body for {req_id} exceeded maximum size: {len(body)} bytes")
+            return StorageWriteResult(
+                ok=False,
+                error="exceeded max_request_body_size",
+                required=False,
+            )
+        rel_path = self.predict_request_body_path(req_id)
+        filename = os.path.basename(rel_path)
         filepath = os.path.join(self.request_bodies_dir, filename)
-        temp_path = filepath + ".tmp"
         try:
-            with open(temp_path, "wb") as f:
-                f.write(body)
-            os.replace(temp_path, filepath)
-            sha256 = hashlib.sha256(body).hexdigest()
-            size = len(body)
+            size, sha256 = _write_bytes_atomic_chunked(filepath, body)
             with self.lock:
                 return self._record_write_result(
                     StorageWriteResult(
@@ -183,11 +360,6 @@ class StorageManager:
                     )
                 )
         except Exception as e:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
             logger.error(f"Failed to save request body {filename}: {e}")
             with self.lock:
                 return self._record_write_result(
@@ -249,22 +421,14 @@ class StorageManager:
                     
                 filename = f"{seq:06d}.html"
                 filepath = os.path.join(page_dir, filename)
-                temp_path = filepath + ".tmp"
                 
                 try:
                     os.makedirs(page_dir, exist_ok=True)
-                    with open(temp_path, "wb") as f:
-                        f.write(html_bytes)
-                    os.replace(temp_path, filepath)
+                    html_size, html_sha256 = _write_bytes_atomic_chunked(filepath, html_bytes)
                     record.html_path = os.path.relpath(filepath, self.capture_dir).replace('\\', '/')
-                    record.html_sha256 = hashlib.sha256(html_bytes).hexdigest()
-                    record.html_size = len(html_bytes)
+                    record.html_sha256 = html_sha256
+                    record.html_size = html_size
                 except Exception as e:
-                    try:
-                        if os.path.exists(temp_path):
-                            os.remove(temp_path)
-                    except OSError:
-                        pass
                     logger.error(f"Failed to save DOM snapshot {filename}: {e}")
                     return self._record_write_result(
                         StorageWriteResult(
@@ -280,9 +444,10 @@ class StorageManager:
                 record.html_size = 0
             
             try:
-                with open(self.dom_manifest_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record.to_dict()) + "\n")
+                f = self._get_append_handle(self.dom_manifest_path)
+                f.write(json.dumps(record.to_dict()) + "\n")
             except Exception as e:
+                self._discard_handle(self.dom_manifest_path)
                 logger.error(f"DOM Manifest write error: {e}")
                 return self._record_write_result(
                     StorageWriteResult(
@@ -306,12 +471,13 @@ class StorageManager:
     def save_navigation_record(self, record) -> StorageWriteResult:
         with self.lock:
             try:
-                with open(self.navigation_manifest_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record.to_dict()) + "\n")
+                f = self._get_append_handle(self.navigation_manifest_path)
+                f.write(json.dumps(record.to_dict()) + "\n")
                 manifest_res = self._record_write_result(
                     StorageWriteResult(ok=True, path="navigation.jsonl", required=True)
                 )
             except Exception as e:
+                self._discard_handle(self.navigation_manifest_path)
                 logger.error(f"Navigation Manifest write error: {e}")
                 return self._record_write_result(
                     StorageWriteResult(
@@ -323,27 +489,28 @@ class StorageManager:
                 )
 
             try:
-                with open(self.navigation_log_path, "a", encoding="utf-8") as f:
-                    f.write(f"\n{'='*60}\n")
-                    f.write(f"NAVIGATION {record.navigation_id}\n")
-                    f.write(f"{'='*60}\n\n")
-                    f.write(f"PAGE: {record.page_id}\n")
-                    f.write(f"FRAME: {record.frame_id}\n")
-                    f.write(f"TIME: {record.timestamp}\n\n")
-                    f.write(f"FROM:\n{record.from_url if record.from_url else '-'}\n\n")
-                    f.write(f"TO:\n{record.to_url}\n\n")
-                    f.write(f"TYPE:\n{record.type}\n\n")
-                    f.write(f"REASON:\n{record.reason}\n\n")
-                    f.write(f"STATUS:\n{record.status if record.status is not None else '-'}\n\n")
-                    f.write(f"SUCCESS:\n{str(record.success).lower()}\n\n")
-                    if record.error:
-                        f.write(f"ERROR:\n{record.error}\n\n")
-                    if record.document_request_sequence is not None:
-                        f.write(f"DOCUMENT REQUEST:\n{record.document_request_sequence:06d}\n\n")
-                    if record.dom_snapshot_id:
-                        f.write(f"DOM SNAPSHOT:\n{record.dom_snapshot_id}\n\n")
-                    f.write(f"{'-'*60}\n")
+                f = self._get_append_handle(self.navigation_log_path)
+                f.write(f"\n{'='*60}\n")
+                f.write(f"NAVIGATION {record.navigation_id}\n")
+                f.write(f"{'='*60}\n\n")
+                f.write(f"PAGE: {record.page_id}\n")
+                f.write(f"FRAME: {record.frame_id}\n")
+                f.write(f"TIME: {record.timestamp}\n\n")
+                f.write(f"FROM:\n{record.from_url if record.from_url else '-'}\n\n")
+                f.write(f"TO:\n{record.to_url}\n\n")
+                f.write(f"TYPE:\n{record.type}\n\n")
+                f.write(f"REASON:\n{record.reason}\n\n")
+                f.write(f"STATUS:\n{record.status if record.status is not None else '-'}\n\n")
+                f.write(f"SUCCESS:\n{str(record.success).lower()}\n\n")
+                if record.error:
+                    f.write(f"ERROR:\n{record.error}\n\n")
+                if record.document_request_sequence is not None:
+                    f.write(f"DOCUMENT REQUEST:\n{record.document_request_sequence:06d}\n\n")
+                if record.dom_snapshot_id:
+                    f.write(f"DOM SNAPSHOT:\n{record.dom_snapshot_id}\n\n")
+                f.write(f"{'-'*60}\n")
             except Exception as e:
+                self._discard_handle(self.navigation_log_path)
                 logger.error(f"Navigation log write error: {e}")
                 self._record_write_result(
                     StorageWriteResult(
@@ -358,13 +525,13 @@ class StorageManager:
     def save_mutation_record(self, record) -> StorageWriteResult:
         with self.lock:
             try:
-                mutation_manifest_path = os.path.join(self.capture_dir, "mutations.jsonl")
-                with open(mutation_manifest_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record.to_dict()) + "\n")
+                f = self._get_append_handle(self.mutation_manifest_path)
+                f.write(json.dumps(record.to_dict()) + "\n")
                 return self._record_write_result(
                     StorageWriteResult(ok=True, path="mutations.jsonl", required=True)
                 )
             except Exception as e:
+                self._discard_handle(self.mutation_manifest_path)
                 logger.error(f"Failed to save mutation: {e}")
                 return self._record_write_result(
                     StorageWriteResult(
@@ -378,13 +545,13 @@ class StorageManager:
     def save_download_record(self, record) -> StorageWriteResult:
         with self.lock:
             try:
-                download_manifest_path = os.path.join(self.capture_dir, "downloads.jsonl")
-                with open(download_manifest_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record.to_dict()) + "\n")
+                f = self._get_append_handle(self.download_manifest_path)
+                f.write(json.dumps(record.to_dict()) + "\n")
                 return self._record_write_result(
                     StorageWriteResult(ok=True, path="downloads.jsonl", required=True)
                 )
             except Exception as e:
+                self._discard_handle(self.download_manifest_path)
                 logger.error(f"Failed to save download: {e}")
                 return self._record_write_result(
                     StorageWriteResult(
@@ -398,12 +565,13 @@ class StorageManager:
     def save_interaction_record(self, record) -> StorageWriteResult:
         with self.lock:
             try:
-                with open(self.interaction_manifest_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record.to_dict()) + "\n")
+                f = self._get_append_handle(self.interaction_manifest_path)
+                f.write(json.dumps(record.to_dict()) + "\n")
                 manifest_res = self._record_write_result(
                     StorageWriteResult(ok=True, path="interaction.jsonl", required=True)
                 )
             except Exception as e:
+                self._discard_handle(self.interaction_manifest_path)
                 logger.error(f"Interaction Manifest write error: {e}")
                 return self._record_write_result(
                     StorageWriteResult(
@@ -415,29 +583,30 @@ class StorageManager:
                 )
 
             try:
-                with open(self.interaction_log_path, "a", encoding="utf-8") as f:
-                    f.write(f"\n{'='*60}\n")
-                    f.write(f"INTERACTION {record.interaction_id}\n")
-                    f.write(f"{'='*60}\n\n")
-                    f.write(f"PAGE: {record.page_id}\n")
-                    f.write(f"FRAME: {record.frame_id}\n")
-                    f.write(f"TIME: {record.timestamp}\n")
-                    f.write(f"TYPE: {record.event_type}\n")
-                    f.write(f"TARGET TAG: {record.target_tag}\n")
-                    f.write(f"TARGET SELECTOR: {record.target_selector}\n")
-                    if record.target_text:
-                        f.write(f"TARGET TEXT: {record.target_text}\n")
-                    if record.value_recorded and record.target_value is not None:
-                        f.write(f"TARGET VALUE: {record.target_value}\n")
-                    if record.coordinates:
-                        f.write(f"COORDINATES: x={record.coordinates['x']}, y={record.coordinates['y']}\n")
-                    if record.key:
-                        f.write(f"KEY: {record.key}\n")
-                    f.write(f"DOM SNAPSHOT: {record.dom_snapshot_id or 'none'}\n")
-                    f.write(f"NAVIGATION: {record.navigation_id or 'none'}\n")
-                    f.write(f"IS TRUSTED: {str(record.is_trusted).lower()}\n")
-                    f.write(f"{'-'*60}\n")
+                f = self._get_append_handle(self.interaction_log_path)
+                f.write(f"\n{'='*60}\n")
+                f.write(f"INTERACTION {record.interaction_id}\n")
+                f.write(f"{'='*60}\n\n")
+                f.write(f"PAGE: {record.page_id}\n")
+                f.write(f"FRAME: {record.frame_id}\n")
+                f.write(f"TIME: {record.timestamp}\n")
+                f.write(f"TYPE: {record.event_type}\n")
+                f.write(f"TARGET TAG: {record.target_tag}\n")
+                f.write(f"TARGET SELECTOR: {record.target_selector}\n")
+                if record.target_text:
+                    f.write(f"TARGET TEXT: {record.target_text}\n")
+                if record.value_recorded and record.target_value is not None:
+                    f.write(f"TARGET VALUE: {record.target_value}\n")
+                if record.coordinates:
+                    f.write(f"COORDINATES: x={record.coordinates['x']}, y={record.coordinates['y']}\n")
+                if record.key:
+                    f.write(f"KEY: {record.key}\n")
+                f.write(f"DOM SNAPSHOT: {record.dom_snapshot_id or 'none'}\n")
+                f.write(f"NAVIGATION: {record.navigation_id or 'none'}\n")
+                f.write(f"IS TRUSTED: {str(record.is_trusted).lower()}\n")
+                f.write(f"{'-'*60}\n")
             except Exception as e:
+                self._discard_handle(self.interaction_log_path)
                 logger.error(f"Interaction log write error: {e}")
                 self._record_write_result(
                     StorageWriteResult(
@@ -476,13 +645,14 @@ class StorageManager:
 
     def _write_to_manifest(self, txn: TransactionState) -> StorageWriteResult:
         try:
-            with open(self.manifest_path, "a", encoding="utf-8") as f:
-                json_str = json.dumps(txn.to_dict())
-                f.write(json_str + "\n")
+            f = self._get_append_handle(self.manifest_path)
+            json_str = json.dumps(txn.to_dict())
+            f.write(json_str + "\n")
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="manifest.jsonl", required=True)
             )
         except Exception as e:
+            self._discard_handle(self.manifest_path)
             logger.error(f"Manifest write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(
@@ -495,65 +665,66 @@ class StorageManager:
 
     def _write_to_log(self, txn: TransactionState) -> StorageWriteResult:
         try:
-            with open(self.network_log_path, "a", encoding="utf-8") as f:
-                f.write(f"\n{'='*60}\n")
-                f.write(f"[{txn.sequence:06d}]\n")
-                f.write(f"REQUEST TIME: {txn.request_time}\n")
-                if txn.completion_time:
-                    f.write(f"COMPLETION TIME: {txn.completion_time}\n")
-                f.write(f"TYPE: {txn.resource_type}\n")
-                f.write(f"METHOD: {txn.method}\n")
-                f.write(f"URL: {txn.url}\n")
+            f = self._get_append_handle(self.network_log_path)
+            f.write(f"\n{'='*60}\n")
+            f.write(f"[{txn.sequence:06d}]\n")
+            f.write(f"REQUEST TIME: {txn.request_time}\n")
+            if txn.completion_time:
+                f.write(f"COMPLETION TIME: {txn.completion_time}\n")
+            f.write(f"TYPE: {txn.resource_type}\n")
+            f.write(f"METHOD: {txn.method}\n")
+            f.write(f"URL: {txn.url}\n")
+            
+            # Initiator
+            if txn.initiator:
+                f.write(f"{'-'*60}\nINITIATOR\n")
+                f.write(json.dumps(txn.initiator, indent=2) + "\n")
+            
+            # Request headers
+            f.write(f"{'-'*60}\nREQUEST HEADERS\n")
+            for k, v in txn.request_headers.items():
+                f.write(f"{k}: {v}\n")
                 
-                # Initiator
-                if txn.initiator:
-                    f.write(f"{'-'*60}\nINITIATOR\n")
-                    f.write(json.dumps(txn.initiator, indent=2) + "\n")
+            # Request cookies
+            if txn.request_cookies:
+                f.write(f"{'-'*60}\nREQUEST COOKIES\n")
+                for c in txn.request_cookies:
+                    f.write(f"{c}\n")
+                    
+            # Request body
+            if txn.post_data:
+                f.write(f"{'-'*60}\nREQUEST BODY\n{txn.post_data}\n")
+            elif txn.post_data_file:
+                f.write(f"{'-'*60}\nREQUEST BODY SAVED: {txn.post_data_file}\n")
                 
-                # Request headers
-                f.write(f"{'-'*60}\nREQUEST HEADERS\n")
-                for k, v in txn.request_headers.items():
+            # Response
+            if txn.error:
+                f.write(f"{'-'*60}\nFAILED\n")
+                f.write(f"ERROR: {txn.error}\n")
+            else:
+                f.write(f"{'-'*60}\nRESPONSE\n")
+                f.write(f"STATUS: {txn.status} {txn.status_text or ''}\n")
+                f.write(f"RESPONSE TIME: {txn.response_time}\n")
+                
+                f.write(f"{'-'*60}\nRESPONSE HEADERS\n")
+                for k, v in txn.response_headers.items():
                     f.write(f"{k}: {v}\n")
                     
-                # Request cookies
-                if txn.request_cookies:
-                    f.write(f"{'-'*60}\nREQUEST COOKIES\n")
-                    for c in txn.request_cookies:
-                        f.write(f"{c}\n")
-                        
-                # Request body
-                if txn.post_data:
-                    f.write(f"{'-'*60}\nREQUEST BODY\n{txn.post_data}\n")
-                elif txn.post_data_file:
-                    f.write(f"{'-'*60}\nREQUEST BODY SAVED: {txn.post_data_file}\n")
-                    
-                # Response
-                if txn.error:
-                    f.write(f"{'-'*60}\nFAILED\n")
-                    f.write(f"ERROR: {txn.error}\n")
+                if txn.resource:
+                    f.write(f"{'-'*60}\nBODY\n")
+                    f.write(f"Saved to: {txn.resource.file_path}\n")
+                    f.write(f"Size: {txn.resource.size} bytes\n")
+                    f.write(f"SHA256: {txn.resource.sha256}\n")
                 else:
-                    f.write(f"{'-'*60}\nRESPONSE\n")
-                    f.write(f"STATUS: {txn.status} {txn.status_text or ''}\n")
-                    f.write(f"RESPONSE TIME: {txn.response_time}\n")
+                    f.write(f"{'-'*60}\nBODY\n")
+                    f.write("NOT SAVED - body unavailable or exceeded maximum configured size\n")
                     
-                    f.write(f"{'-'*60}\nRESPONSE HEADERS\n")
-                    for k, v in txn.response_headers.items():
-                        f.write(f"{k}: {v}\n")
-                        
-                    if txn.resource:
-                        f.write(f"{'-'*60}\nBODY\n")
-                        f.write(f"Saved to: {txn.resource.file_path}\n")
-                        f.write(f"Size: {txn.resource.size} bytes\n")
-                        f.write(f"SHA256: {txn.resource.sha256}\n")
-                    else:
-                        f.write(f"{'-'*60}\nBODY\n")
-                        f.write("NOT SAVED - body unavailable or exceeded maximum configured size\n")
-                        
-                f.write(f"{'='*60}\n")
+            f.write(f"{'='*60}\n")
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="network_log.txt", required=False)
             )
         except Exception as e:
+            self._discard_handle(self.network_log_path)
             logger.error(f"Log write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(
@@ -584,6 +755,7 @@ class StorageManager:
                     "storage_errors": list(self.storage_errors),
                     "has_required_write_failure": self.has_required_write_failure,
                     "stats": self.stats,
+                    "runtime_metrics": dict(self.runtime_metrics),
                     "context_cookies": self.final_cookies,
                 }
                 encoded = json.dumps(data, indent=2).encode("utf-8")
@@ -616,35 +788,44 @@ class StorageManager:
                 )
 
     def save_websocket_frame(self, ws_id: str, sequence: int, payload: bytes, is_text: bool) -> StorageWriteResult:
-        safe_ws_id = sanitize_filename_component(ws_id, fallback="ws")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+            logger.error(f"Invalid WS frame sequence {sequence!r}")
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path="websocket/",
+                        error=f"Invalid WS frame sequence {sequence!r}: must be a positive integer",
+                        required=True,
+                    )
+                )
+        if len(payload) > self.cfg.max_ws_frame_size:
+            logger.warning(f"WS frame {ws_id}/{sequence} exceeded maximum size: {len(payload)} bytes")
+            return StorageWriteResult(
+                ok=False,
+                error="exceeded max_ws_frame_size",
+                required=False,
+            )
+        safe_ws_id = sanitize_filename_component(ws_id, fallback="ws", max_len=80)
         ws_dir = os.path.join(self.websocket_dir, safe_ws_id)
         ext = ".txt" if is_text else ".bin"
         filename = f"{sequence:06d}{ext}"
         rel_path = f"websocket/{safe_ws_id}/{filename}"
         filepath = os.path.join(ws_dir, filename)
-        temp_path = filepath + ".tmp"
         try:
             os.makedirs(ws_dir, exist_ok=True)
-            with open(temp_path, "wb") as f:
-                f.write(payload)
-            os.replace(temp_path, filepath)
-            sha256 = hashlib.sha256(payload).hexdigest()
+            size, sha256 = _write_bytes_atomic_chunked(filepath, payload)
             with self.lock:
                 return self._record_write_result(
                     StorageWriteResult(
                         ok=True,
                         path=rel_path,
                         required=True,
-                        bytes_written=len(payload),
+                        bytes_written=size,
                         sha256=sha256,
                     )
                 )
         except Exception as e:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
             logger.error(f"Failed to save WS frame {filename}: {e}")
             with self.lock:
                 return self._record_write_result(
@@ -671,22 +852,23 @@ class StorageManager:
 
     def _write_websocket_to_manifest(self, ws_state, frame=None) -> StorageWriteResult:
         try:
-            with open(self.websocket_jsonl_path, "a", encoding="utf-8") as f:
-                if frame is None:
-                    # Connection info
-                    d = ws_state.to_dict()
-                    d["type"] = "connection"
-                    d.pop("frames", None)
-                    f.write(json.dumps(d) + "\n")
-                else:
-                    # Frame info
-                    d = frame.to_dict()
-                    d["type"] = "frame"
-                    f.write(json.dumps(d) + "\n")
+            f = self._get_append_handle(self.websocket_jsonl_path)
+            if frame is None:
+                # Connection info
+                d = ws_state.to_dict()
+                d["type"] = "connection"
+                d.pop("frames", None)
+                f.write(json.dumps(d) + "\n")
+            else:
+                # Frame info
+                d = frame.to_dict()
+                d["type"] = "frame"
+                f.write(json.dumps(d) + "\n")
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="websocket.jsonl", required=True)
             )
         except Exception as e:
+            self._discard_handle(self.websocket_jsonl_path)
             logger.error(f"WS Manifest write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(
@@ -699,30 +881,35 @@ class StorageManager:
 
     def _write_websocket_to_log(self, ws_state) -> StorageWriteResult:
         try:
-            with open(self.websocket_log_path, "a", encoding="utf-8") as f:
-                f.write(f"\n{'='*60}\n")
-                f.write(f"WEBSOCKET\n")
-                f.write(f"{'='*60}\n")
-                f.write(f"ID: {ws_state.id}\n")
-                f.write(f"PAGE: {ws_state.page_id}\n")
-                f.write(f"URL: {ws_state.url}\n")
-                f.write(f"CREATED: {ws_state.created_time}\n")
-                f.write(f"{'-'*60}\nHANDSHAKE\n")
-                if ws_state.handshake_status:
-                    f.write(f"STATUS: {ws_state.handshake_status} {ws_state.handshake_status_text}\n")
-                
-                if ws_state.status != "OPEN":
-                    f.write(f"{'-'*60}\nCLOSED\n")
-                    f.write(f"TIME: {ws_state.closed_time}\n")
-                    if ws_state.close_code:
-                        f.write(f"CODE: {ws_state.close_code}\n")
-                        f.write(f"REASON: {ws_state.close_reason}\n")
-                    if ws_state.status != "CLOSED":
-                        f.write(f"STATUS: {ws_state.status}\n")
+            f = self._get_append_handle(self.websocket_log_path)
+            f.write(f"\n{'='*60}\n")
+            f.write(f"WEBSOCKET\n")
+            f.write(f"{'='*60}\n")
+            f.write(f"ID: {ws_state.id}\n")
+            f.write(f"PAGE: {ws_state.page_id}\n")
+            f.write(f"URL: {ws_state.url}\n")
+            f.write(f"CREATED: {ws_state.created_time}\n")
+            f.write(f"{'-'*60}\nHANDSHAKE\n")
+            if ws_state.handshake_status:
+                f.write(f"STATUS: {ws_state.handshake_status} {ws_state.handshake_status_text}\n")
+            
+            if ws_state.status != "OPEN":
+                f.write(f"{'-'*60}\nCLOSED\n")
+                f.write(f"TIME: {ws_state.closed_time}\n")
+                if ws_state.close_code:
+                    f.write(f"CODE: {ws_state.close_code}\n")
+                    f.write(f"REASON: {ws_state.close_reason}\n")
+                if ws_state.status != "CLOSED":
+                    f.write(f"STATUS: {ws_state.status}\n")
+                f.write(
+                    f"FRAMES: {ws_state.frame_count} "
+                    f"(bytes={ws_state.total_bytes}, dropped={ws_state.dropped_frames})\n"
+                )
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="websocket_log.txt", required=False)
             )
         except Exception as e:
+            self._discard_handle(self.websocket_log_path)
             logger.error(f"WS Log write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(
@@ -735,22 +922,23 @@ class StorageManager:
 
     def _write_websocket_frame_to_log(self, ws_state, frame) -> StorageWriteResult:
         try:
-            with open(self.websocket_log_path, "a", encoding="utf-8") as f:
-                f.write(f"\n{'-'*60}\n")
-                f.write(f"FRAME {frame.sequence:06d} (WS: {frame.websocket_id})\n")
-                f.write(f"TIME: {frame.timestamp}\n")
-                f.write(f"DIRECTION: {frame.direction}\n")
-                f.write(f"TYPE: {frame.payload_type.upper()}\n")
-                f.write(f"SIZE: {frame.payload_size}\n")
-                f.write("PAYLOAD:\n")
-                if frame.payload:
-                    f.write(frame.payload[:1000] + ("...\n" if len(frame.payload)>1000 else "\n"))
-                elif frame.payload_file:
-                    f.write(f"Saved to: {frame.payload_file}\n")
+            f = self._get_append_handle(self.websocket_log_path)
+            f.write(f"\n{'-'*60}\n")
+            f.write(f"FRAME {frame.sequence:06d} (WS: {frame.websocket_id})\n")
+            f.write(f"TIME: {frame.timestamp}\n")
+            f.write(f"DIRECTION: {frame.direction}\n")
+            f.write(f"TYPE: {frame.payload_type.upper()}\n")
+            f.write(f"SIZE: {frame.payload_size}\n")
+            f.write("PAYLOAD:\n")
+            if frame.payload:
+                f.write(frame.payload[:1000] + ("...\n" if len(frame.payload)>1000 else "\n"))
+            elif frame.payload_file:
+                f.write(f"Saved to: {frame.payload_file}\n")
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="websocket_log.txt", required=False)
             )
         except Exception as e:
+            self._discard_handle(self.websocket_log_path)
             logger.error(f"WS Frame Log write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(
@@ -772,7 +960,13 @@ class StorageManager:
                     required_failures=self._finalize_result.required_failures,
                     already_finalized=True,
                 )
-            self._write_session_summary()
+            try:
+                self._write_session_summary()
+            finally:
+                try:
+                    self.flush_handles()
+                finally:
+                    self.close_handles()
             info_res = self.write_session_info(session_status_override=session_status_override)
             final_status = (
                 "FAILED_STORAGE"
@@ -805,34 +999,48 @@ class StorageManager:
         dur_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         
         try:
-            with open(self.network_log_path, "a", encoding="utf-8") as f:
-                f.write(f"\n{'='*60}\n")
-                f.write(f"SESSION SUMMARY\n")
-                f.write(f"{'='*60}\n\n")
-                f.write(f"Session:\n{self.session_id}\n\n")
-                f.write(f"Duration:\n{dur_str}\n\n")
-                f.write(f"Requests:\n{self.stats['requests']}\n\n")
-                f.write(f"Responses:\n{self.stats['responses']}\n\n")
-                f.write(f"Failed:\n{self.stats['failed']}\n\n")
-                
-                total_saved = sum([self.stats['html'], self.stats['js'], self.stats['css'], 
-                                   self.stats['json'], self.stats['images'], self.stats['fonts'], 
-                                   self.stats['media'], self.stats['other']])
-                f.write(f"Resources Saved:\n{total_saved}\n\n")
-                f.write(f"Bytes Saved:\n{self.stats['bytes_saved'] / (1024*1024):.1f} MB\n\n")
-                f.write(f"HTML:\n{self.stats['html']}\n\n")
-                f.write(f"JavaScript:\n{self.stats['js']}\n\n")
-                f.write(f"CSS:\n{self.stats['css']}\n\n")
-                f.write(f"JSON/API:\n{self.stats['json']}\n\n")
-                f.write(f"Images:\n{self.stats['images']}\n\n")
-                f.write(f"Fonts:\n{self.stats['fonts']}\n\n")
-                f.write(f"Media:\n{self.stats['media']}\n\n")
-                f.write(f"Other:\n{self.stats['other']}\n\n")
-                f.write(f"{'='*60}\n")
+            f = self._get_append_handle(self.network_log_path)
+            f.write(f"\n{'='*60}\n")
+            f.write(f"SESSION SUMMARY\n")
+            f.write(f"{'='*60}\n\n")
+            f.write(f"Session:\n{self.session_id}\n\n")
+            f.write(f"Duration:\n{dur_str}\n\n")
+            f.write(f"Requests:\n{self.stats['requests']}\n\n")
+            f.write(f"Responses:\n{self.stats['responses']}\n\n")
+            f.write(f"Failed:\n{self.stats['failed']}\n\n")
+            
+            total_saved = sum([self.stats['html'], self.stats['js'], self.stats['css'], 
+                               self.stats['json'], self.stats['images'], self.stats['fonts'], 
+                               self.stats['media'], self.stats['other']])
+            f.write(f"Resources Saved:\n{total_saved}\n\n")
+            f.write(f"Bytes Saved:\n{self.stats['bytes_saved'] / (1024*1024):.1f} MB\n\n")
+            f.write(f"HTML:\n{self.stats['html']}\n\n")
+            f.write(f"JavaScript:\n{self.stats['js']}\n\n")
+            f.write(f"CSS:\n{self.stats['css']}\n\n")
+            f.write(f"JSON/API:\n{self.stats['json']}\n\n")
+            f.write(f"Images:\n{self.stats['images']}\n\n")
+            f.write(f"Fonts:\n{self.stats['fonts']}\n\n")
+            f.write(f"Media:\n{self.stats['media']}\n\n")
+            f.write(f"Other:\n{self.stats['other']}\n\n")
+            non_zero_drops = {
+                k: v
+                for k, v in self.runtime_metrics.items()
+                if k.startswith("dropped_")
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and v > 0
+            }
+            if non_zero_drops:
+                f.write("Dropped Counters:\n")
+                for k, v in sorted(non_zero_drops.items()):
+                    f.write(f"  {k}: {v}\n")
+                f.write("\n")
+            f.write(f"{'='*60}\n")
             return self._record_write_result(
                 StorageWriteResult(ok=True, path="network_log.txt", required=False)
             )
         except Exception as e:
+            self._discard_handle(self.network_log_path)
             logger.error(f"Summary write error: {e}")
             return self._record_write_result(
                 StorageWriteResult(

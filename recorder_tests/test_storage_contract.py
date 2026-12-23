@@ -108,6 +108,7 @@ class TestSchemaV2AndManifest:
         assert res.ok is True
         assert res.required is True
 
+        assert mgr.flush_handles().ok is True
         lines = Path(mgr.manifest_path).read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1
         rec = json.loads(lines[0])

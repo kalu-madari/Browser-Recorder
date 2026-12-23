@@ -20,6 +20,10 @@ class AppConfig:
     output_dir: str = "captures"
     max_resource_size: int = 100 * 1024 * 1024  # 100 MB
     max_dom_snapshot_size: int = 50 * 1024 * 1024 # 50 MB
+    max_request_body_size: int = 25 * 1024 * 1024  # 25 MB
+    max_ws_frame_size: int = 10 * 1024 * 1024  # 10 MB
+    max_persist_queue_items: int = 10_000
+    max_persist_queue_bytes: int = 256 * 1024 * 1024  # 256 MB
     save_response_bodies: bool = True
     save_request_bodies: bool = True
     save_cookies: bool = True
