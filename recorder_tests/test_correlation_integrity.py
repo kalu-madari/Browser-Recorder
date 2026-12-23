@@ -471,3 +471,39 @@ class TestFailureGroupsAndPostDataSha256:
         assert os.path.isfile(os.path.join(storage.capture_dir, row["post_data_file"]))
         with open(os.path.join(storage.capture_dir, row["post_data_file"]), "rb") as fh:
             assert fh.read() == raw_payload
+
+    def test_duplicate_handle_response_for_correlated_pw_id_is_ignored(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        recorder.attach_cdp_request("http://ex.com/dup-resp", "GET", "cdp-r1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_response({"requestId": "cdp-r1", "response": {"timing": _same_cdp_timing()}})
+        recorder.attach_cdp_request("http://ex.com/dup-resp", "GET", "cdp-r2", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_response({"requestId": "cdp-r2", "response": {"timing": _same_cdp_timing()}})
+
+        req = FakeRequest("pw-dup-resp", "http://ex.com/dup-resp", frame=frame, timing=_same_pw_timing())
+        resp = FakeResponse(req, body=b"first")
+        recorder.handle_request(req, "page-001")
+
+        # Correlate against cdp-r1 (actually make timings distinct so first matches uniquely)
+        recorder.cdp_timing_fps.clear()
+        recorder.attach_cdp_response({"requestId": "cdp-r1", "response": {"timing": _same_cdp_timing()}})
+        recorder.handle_response(resp)
+        assert len(recorder.active_transactions) == 1
+        first_cdp_id = next(iter(recorder.active_transactions))
+
+        # Re-register a second matching CDP record and invoke handle_response again for same pw_id
+        recorder.attach_cdp_response({"requestId": "cdp-r2", "response": {"timing": _same_cdp_timing()}})
+        recorder.handle_response(resp)
+
+        # Must NOT overwrite pw_to_active or orphan the first active transaction
+        assert len(recorder.active_transactions) == 1
+        assert next(iter(recorder.active_transactions)) == first_cdp_id
+        assert "cdp-r2" in recorder.pending_cdp
+        recorder.handle_request_finished(req)
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        assert rows[0]["id"] == first_cdp_id

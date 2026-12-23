@@ -953,6 +953,9 @@ class NetworkRecorder:
             else:
                 return
 
+            if pw_id in self.pw_to_active:
+                return
+
             if fp:
                 pw_peek = self.pending_pw.get(pw_id)
                 req_url = pw_peek.url if pw_peek else req_url_fallback
