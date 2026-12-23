@@ -8,7 +8,7 @@ from network_recorder import NetworkRecorder
 from storage import StorageManager
 from config import config
 import logging
-from models import GUIEvent
+from models import CaptureState, GUIEvent
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,11 @@ class AppGUI:
         self.storage = None
         self.recorder = None
         self.browser_manager = None
+        self._last_error = None
+        self._mode_label_to_key = {
+            "Main Chrome (Your Logins & Cookies)": "main_chrome",
+            "Isolated Chromium (Fresh Profile)": "isolated",
+        }
         
         self.setup_ui()
         self.poll_queues()
@@ -63,19 +68,50 @@ class AppGUI:
         self.lbl_browser_status = tk.Label(top_frame, text="Browser: Stopped", fg="#666666", bg=self.bg_color, font=("Segoe UI", 10, "bold"))
         self.lbl_browser_status.pack(side=tk.RIGHT, padx=10)
         
-        # Directory configuration
+        # Directory and browser mode configuration
         dir_frame = ttk.Frame(self.root)
         dir_frame.pack(fill=tk.X, padx=15, pady=5)
         ttk.Label(dir_frame, text="Output Directory:").pack(side=tk.LEFT)
         self.dir_var = tk.StringVar(value=os.path.abspath(config.output_dir))
-        ttk.Entry(dir_frame, textvariable=self.dir_var, width=60).pack(side=tk.LEFT, padx=10)
-        ttk.Button(dir_frame, text="Browse", command=self.browse_dir).pack(side=tk.LEFT)
+        ttk.Entry(dir_frame, textvariable=self.dir_var, width=48).pack(side=tk.LEFT, padx=(8, 5))
+        ttk.Button(dir_frame, text="Browse", command=self.browse_dir).pack(side=tk.LEFT, padx=(0, 15))
+
+        ttk.Label(dir_frame, text="Browser:").pack(side=tk.LEFT)
+        self.mode_var = tk.StringVar(value="Main Chrome (Your Logins & Cookies)")
+        self.cmb_mode = ttk.Combobox(
+            dir_frame,
+            textvariable=self.mode_var,
+            values=list(self._mode_label_to_key.keys()),
+            state="readonly",
+            width=33,
+        )
+        self.cmb_mode.pack(side=tk.LEFT, padx=8)
+
+        # Collapsible Chrome remote-debugging onboarding banner (packed only while waiting)
+        self.debug_banner = tk.Frame(self.root, bg="#fff8e1", highlightbackground="#ffb300", highlightthickness=1, padx=10, pady=8)
+        self.lbl_debug_info = tk.Label(
+            self.debug_banner,
+            text=(
+                "Enable remote debugging in Chrome to attach with your logins & cookies:\n"
+                "1. Open chrome://inspect/#remote-debugging in Chrome   "
+                "2. Check 'Allow remote debugging for this browser instance'   "
+                "3. Click 'Allow' when prompted"
+            ),
+            justify=tk.LEFT,
+            bg="#fff8e1",
+            fg="#5d4037",
+            font=("Segoe UI", 9),
+        )
+        self.lbl_debug_info.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_copy_debug_url = ttk.Button(self.debug_banner, text="Copy URL", command=self._copy_debug_url, width=12)
+        self.btn_copy_debug_url.pack(side=tk.RIGHT, padx=(8, 0))
+        ttk.Button(self.debug_banner, text="Cancel", command=self._cancel_launch, width=10).pack(side=tk.RIGHT, padx=(8, 0))
         
         # Statistics Panel
-        stats_frame = ttk.LabelFrame(self.root, text="Statistics", padding=10)
-        stats_frame.pack(fill=tk.X, padx=15, pady=10)
+        self.stats_frame = ttk.LabelFrame(self.root, text="Statistics", padding=10)
+        self.stats_frame.pack(fill=tk.X, padx=15, pady=10)
         
-        self.lbl_stats = tk.Label(stats_frame, text="Ready. Click 'Launch Browser' to begin.", justify=tk.LEFT, font=("Consolas", 10), bg=self.bg_color)
+        self.lbl_stats = tk.Label(self.stats_frame, text="Ready. Click 'Launch Browser' to begin.", justify=tk.LEFT, font=("Consolas", 10), bg=self.bg_color)
         self.lbl_stats.pack(anchor=tk.W)
         
         # Data View (Treeview)
@@ -116,30 +152,69 @@ class AppGUI:
     def browse_dir(self):
         d = filedialog.askdirectory()
         if d: self.dir_var.set(d)
+
+    def _copy_debug_url(self):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("chrome://inspect/#remote-debugging")
+            self.root.update()
+            self.btn_copy_debug_url.config(text="Copied!")
+            self.root.after(2000, lambda: self.btn_copy_debug_url.config(text="Copy URL"))
+        except Exception:
+            pass
+
+    def _cancel_launch(self):
+        self._hide_debug_banner()
+        if self.browser_manager and self.browser_manager.is_alive():
+            self.browser_manager.stop()
+
+    def _show_debug_banner(self):
+        if not self.debug_banner.winfo_ismapped():
+            self.debug_banner.pack(fill=tk.X, padx=15, pady=(0, 8), before=self.stats_frame)
+
+    def _hide_debug_banner(self):
+        if self.debug_banner.winfo_ismapped():
+            self.debug_banner.pack_forget()
         
     def launch_browser(self):
         if self.browser_manager and self.browser_manager.is_alive():
             messagebox.showinfo("Info", "Browser is already running.")
             return
             
+        self._last_error = None
+        self._hide_debug_banner()
+        while True:
+            try:
+                self.gui_msg_queue.get_nowait()
+            except queue.Empty:
+                break
         self.btn_launch.config(state=tk.DISABLED)
+        self.cmb_mode.config(state=tk.DISABLED)
         self.lbl_browser_status.config(text="Browser: Starting...", fg="#ff9800")
         
         base_dir = self.dir_var.get()
+        selected_mode = self._mode_label_to_key.get(self.mode_var.get(), "main_chrome")
         self.storage = StorageManager(base_dir)
         self.recorder = NetworkRecorder(self.storage, self.gui_queue)
-        self.browser_manager = BrowserManager(self.recorder, self.gui_msg_queue)
+        self.browser_manager = BrowserManager(self.recorder, self.gui_msg_queue, browser_mode=selected_mode)
         self.browser_manager.start()
         
     def start_recording(self):
         if self.recorder:
+            if self.recorder.state == CaptureState.SEALED:
+                new_storage = StorageManager(self.dir_var.get())
+                self.storage = new_storage
+                self.recorder.prepare_next_session(new_storage)
             self.recorder.start_recording()
             self.btn_start.config(state=tk.DISABLED)
             self.btn_stop.config(state=tk.NORMAL)
             
     def stop_recording(self):
         if self.recorder and self.recorder.recording:
-            self.recorder.stop_recording()
+            res = self.recorder.stop_recording()
+            if res is not None and not res.ok:
+                self._last_error = "; ".join(res.storage_errors) or "Storage finalization failed"
+                self.lbl_stats.config(text=f"Storage error: {self._last_error}")
         is_alive = bool(self.browser_manager and self.browser_manager.is_alive())
         self.btn_start.config(state=tk.NORMAL if is_alive else tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
@@ -172,14 +247,43 @@ class AppGUI:
                 msg = self.gui_msg_queue.get_nowait()
                 if msg["type"] == "STATE":
                     state = msg["state"]
-                    if state == "READY":
+                    if state == "WAITING_FOR_CHROME_DEBUG":
+                        self._show_debug_banner()
+                        self.lbl_browser_status.config(text="Browser: Enable Remote Debugging in Chrome", fg="#e65100")
+                        self.lbl_stats.config(
+                            text=(
+                                "Waiting for Chrome remote debugging...\n"
+                                "Open chrome://inspect/#remote-debugging in Chrome and check 'Allow remote debugging for this browser instance'."
+                            )
+                        )
+                    elif state == "CONNECTING_CHROME":
+                        self._show_debug_banner()
+                        self.lbl_browser_status.config(text="Browser: Click 'Allow' in Chrome...", fg="#ff9800")
+                        self.lbl_stats.config(text="Connecting to Chrome... If Chrome prompts 'Allow remote debugging?', click Allow.")
+                    elif state == "READY":
+                        self._last_error = None
+                        self._hide_debug_banner()
                         self.lbl_browser_status.config(text="Browser: Running", fg="#4caf50")
                         self.btn_start.config(state=tk.NORMAL)
-                    elif state == "CLOSED" or state == "ERROR":
-                        self.lbl_browser_status.config(text=f"Browser: {state}", fg="#f44336")
-                        self.btn_start.config(state=tk.DISABLED)
+                        if not self.recorder or not self.recorder.recording:
+                            self.lbl_stats.config(text="Browser attached and ready. Click 'Start Recording' to capture traffic.")
+                    elif state == "ERROR":
+                        self._hide_debug_banner()
+                        self._last_error = msg.get("error") or "Browser error"
+                        self.lbl_browser_status.config(text="Browser: ERROR", fg="#f44336")
+                        self.lbl_stats.config(text=f"Error: {self._last_error}")
                         self.btn_launch.config(state=tk.NORMAL)
+                        self.cmb_mode.config(state="readonly")
                         self.stop_recording()
+                        self.btn_start.config(state=tk.DISABLED)
+                    elif state == "CLOSED":
+                        self._hide_debug_banner()
+                        if not self._last_error:
+                            self.lbl_browser_status.config(text="Browser: CLOSED", fg="#f44336")
+                        self.btn_launch.config(state=tk.NORMAL)
+                        self.cmb_mode.config(state="readonly")
+                        self.stop_recording()
+                        self.btn_start.config(state=tk.DISABLED)
         except queue.Empty:
             pass
 
