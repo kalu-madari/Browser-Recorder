@@ -757,8 +757,8 @@ class StorageManager:
                     required_failures=self._finalize_result.required_failures,
                     already_finalized=True,
                 )
-            info_res = self.write_session_info(session_status_override=session_status_override)
             self._write_session_summary()
+            info_res = self.write_session_info(session_status_override=session_status_override)
             final_status = (
                 "FAILED_STORAGE"
                 if (self.has_required_write_failure or not info_res.ok)

@@ -316,6 +316,8 @@ class TestStickyErrorsAndFinalize:
         assert final.session_status == "OK"
         assert final.required_failures == 0
         assert any("simulated log failure" in e for e in final.storage_errors)
+        session_data = json.loads(Path(mgr.session_path).read_text(encoding="utf-8"))
+        assert any("Summary write error" in e for e in session_data["storage_errors"])
 
     def test_duration_over_24_hours_and_idempotent_finalize(
         self, isolated_capture_dir: str
