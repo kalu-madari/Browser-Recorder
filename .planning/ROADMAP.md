@@ -90,7 +90,10 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   4. Every `AppConfig` flag is either wired, removed, or explicitly documented as fixed/unimplemented (including `record_text_input_values=False`, `save_headers`, `save_initiators`, `save_images`, `save_fonts`, `save_media`, `enable_har`, `enable_screenshots`), and docs explicitly confirm full unredacted capture.
 **Research Flags**:
   - **Spike needed (`R8`):** Empirically verify with a slow local HTTP download server under both `launch_persistent_context` (`accept_downloads=True`) and `main_chrome` remote CDP mode how `download.save_as()` behaves (greenlet blocking on concurrent asset capture, cancellation semantics, remote CDP exception behavior, and Windows `WinError 32` timing).
-**Plans**: TBD
+**Plans**: 3 plans
+- [ ] 04-01-PLAN.md — Shadow DOM serializer (`REC-07`), `FrameRegistry`/nav map cleanup (`REC-09`, `REC-10`) & `DevToolsActivePort` validation
+- [ ] 04-02-PLAN.md — Honest download persistence (`REC-08`) & bounded CDP-only reconciliation (`REC-11`)
+- [ ] 04-03-PLAN.md — `AppConfig` honesty audit, dead-flag removal & full `self.cfg` injection (`REC-13`, `I-06`)
 
 ### Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs
 **Goal**: All 37 remediations are guarded by a fast, deterministic, Windows-first `pytest` suite in CI with pinned manifests, deceptive `run_all.bat` is retired, documentation matches shipped CLI/disk artifacts, and vendored Cookie-Editor carries accurate GPL-3.0 provenance.
@@ -110,5 +113,5 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 | 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | Complete    | 2026-12-23 |
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 3/3 | Complete    | 2026-12-23 |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 3/3 | Complete    | 2026-12-23 |
-| 4. Capture Completeness, Cleanup & Honest Config | 0/TBD | Not started | - |
+| 4. Capture Completeness, Cleanup & Honest Config | 0/3 | Not started | - |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/TBD | Not started | - |
