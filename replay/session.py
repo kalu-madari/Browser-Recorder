@@ -89,6 +89,7 @@ class ReplaySession:
         self._fatal_mismatches: List[ReplayFatal] = []
         self._warnings: List[ReplayWarning] = []
         self._unsupported_features: List[ReplayWarning] = []
+        self._blocked_ws_urls: set[str] = set()
 
         # Cached navigation records from single-pass recording load
         self._nav_records: List[dict] = []
@@ -200,15 +201,28 @@ class ReplaySession:
         from playwright.sync_api import sync_playwright
 
         self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(headless=self.headless)
+        launch_kwargs = {"headless": self.headless}
+        if self.strict:
+            # Defense-in-depth network blackhole: Playwright's route_web_socket
+            # does not intercept WebSockets opened inside blob Web Workers in
+            # Chromium/Playwright 1.65.2. Routing unintercepted traffic to a
+            # non-listening loopback port (including loopback via <-loopback>)
+            # guarantees zero outbound TCP packets without affecting
+            # route.fulfill() or mocked https:// with ignore_https_errors=False.
+            launch_kwargs["args"] = [
+                "--proxy-server=http://127.0.0.1:1",
+                "--proxy-bypass-list=<-loopback>",
+            ]
+        self._browser = self._playwright.chromium.launch(**launch_kwargs)
         self._context = self._browser.new_context(
             ignore_https_errors=self.ignore_https_errors,
             service_workers="block",
         )
         logger.info(
-            "Browser launched (headless=%s, ignore_https_errors=%s, service_workers=block)",
+            "Browser launched (headless=%s, ignore_https_errors=%s, service_workers=block, proxy_blackhole=%s)",
             self.headless,
             self.ignore_https_errors,
+            self.strict,
         )
 
     def _install_network_interceptor(self) -> None:
@@ -225,6 +239,10 @@ class ReplaySession:
             coordinator=self.coordinator,
         )
 
+        self._context.on(
+            "page",
+            lambda page: page.on("websocket", self._on_page_websocket),
+        )
         self._context.route_web_socket(
             re.compile(r"^wss?://", re.IGNORECASE),
             self._handle_websocket_route,
@@ -235,6 +253,25 @@ class ReplaySession:
         )
         logger.info("Strict Mock Mode: HTTP + WebSocket interceptors installed")
 
+    def _record_blocked_websocket(self, url: str, *, source: str) -> None:
+        """Record a live WebSocket attempt blocked/observed during replay."""
+        self._blocked_ws_urls.add(url)
+        err = UnsupportedReplayFeature(
+            f"Blocked live WebSocket connection ({source}): {url}",
+            url=url,
+            source=source,
+            feature="websocket_live",
+        )
+        self._unsupported(err)
+        if self.strict:
+            self._on_mismatch(
+                ReplayFatal(
+                    f"WebSocket connection blocked in strict offline replay ({source}): {url}",
+                    url=url,
+                    source=source,
+                )
+            )
+
     def _handle_websocket_route(self, ws_route) -> None:
         """Block every live WebSocket connection without contacting the server."""
         url = getattr(ws_route, "url", "")
@@ -242,19 +279,14 @@ class ReplaySession:
             ws_route.close(code=1008, reason="Blocked by strict offline replay")
         except Exception as exc:
             logger.debug("ws_route.close error: %s", exc)
-        err = UnsupportedReplayFeature(
-            f"Blocked live WebSocket connection: {url}",
-            url=url,
-            feature="websocket_live",
-        )
-        self._unsupported(err)
-        if self.strict:
-            self._on_mismatch(
-                ReplayFatal(
-                    f"WebSocket connection blocked in strict offline replay: {url}",
-                    url=url,
-                )
-            )
+        self._record_blocked_websocket(url, source="route_web_socket")
+
+    def _on_page_websocket(self, ws) -> None:
+        """Catch WebSocket attempts that bypass route_web_socket (e.g. blob Workers)."""
+        url = getattr(ws, "url", "")
+        if url in self._blocked_ws_urls:
+            return
+        self._record_blocked_websocket(url, source="page_websocket_event")
 
     def _replay_navigations(self) -> None:
         """Replay the navigation history in recorded order."""
