@@ -22,7 +22,6 @@ from storage import StorageManager
 
 logger = logging.getLogger(__name__)
 
-_BINARY_LARGE_KINDS = frozenset({"stage_resource", "request_body", "ws_frame"})
 _EXPLICIT_TERMINAL_BODY_STATUSES = frozenset({
     BodyStatus.EMPTY.value,
     BodyStatus.NOT_APPLICABLE.value,
@@ -168,13 +167,13 @@ class PersistenceWorker:
         else:
             timeout = max(0.0, float(block_timeout))
         deadline = time.monotonic() + timeout
-        on_worker_thread = threading.current_thread() is self._thread
 
         reject_reason: Optional[str] = None
         record_error_msg: Optional[str] = None
         record_error_required: bool = False
 
         with self._cond:
+            on_worker_thread = threading.current_thread() is self._thread
             if self._worker_error is not None:
                 reject_reason = "WORKER_CRASHED"
                 self._increment_drop_locked(task)
@@ -200,7 +199,6 @@ class PersistenceWorker:
                     and (
                         len(self._queue) >= self.max_items
                         or (self._queued_bytes + task_bytes > self.max_bytes and len(self._queue) > 0)
-                        or (self._queued_bytes + task_bytes > self.max_bytes and task_bytes > self.max_bytes)
                     )
                 ):
                     if on_worker_thread:
@@ -261,7 +259,9 @@ class PersistenceWorker:
 
     def flush(self, timeout: float = 10.0) -> bool:
         """Wait until all previously queued tasks have executed and handles are flushed."""
-        if threading.current_thread() is self._thread:
+        with self._cond:
+            thread = self._thread
+        if threading.current_thread() is thread:
             logger.warning("PersistenceWorker.flush() called on worker thread; skipping to avoid self-deadlock")
             return False
         if not self.is_alive():
@@ -279,17 +279,19 @@ class PersistenceWorker:
         )
         if not res.accepted:
             return False
-        return event.wait(timeout=timeout)
+        if not event.wait(timeout=timeout):
+            return False
+        with self._cond:
+            return self._worker_error is None
 
     def drain_and_stop(self, timeout: float = 30.0) -> bool:
         """Stop accepting new tasks, drain queued tasks, flush handles, and join worker."""
-        if threading.current_thread() is self._thread:
-            logger.warning(
-                "PersistenceWorker.drain_and_stop() called on worker thread; skipping to avoid self-deadlock"
-            )
-            return False
-
         with self._cond:
+            if threading.current_thread() is self._thread:
+                logger.warning(
+                    "PersistenceWorker.drain_and_stop() called on worker thread; skipping to avoid self-deadlock"
+                )
+                return False
             self._accepting = False
             self._stop_requested = True
             self._cond.notify_all()
