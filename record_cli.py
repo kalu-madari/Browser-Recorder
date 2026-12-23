@@ -46,6 +46,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--duration", type=float, default=10.0, help="Recording duration in seconds")
     p.add_argument("--headed", action="store_true", help="Show the browser window")
     p.add_argument("--main-chrome", action="store_true", help="Attach to your main Google Chrome profile (requires chrome://inspect/#remote-debugging)")
+    p.add_argument("--pure-cdp", action="store_true", help="Attach to main Chrome over pure CDP WebSocket without Runtime.enable (avoids disable-devtool false positives; disables DOM/interactions/mutations/downloads)")
     p.add_argument("--no-cdp", action="store_true", help="Disable CDP network capture")
     p.add_argument("--no-dom", action="store_true", help="Disable DOM snapshot capture")
     p.add_argument("--no-interactions", action="store_true", help="Disable interaction capture")
@@ -80,13 +81,18 @@ def main(argv=None) -> int:
         return 2
 
     # --- Build explicit AppConfig and inject directly (never mutate global) --
+    selected_mode = (
+        "main_chrome_cdp"
+        if args.pure_cdp
+        else ("main_chrome" if args.main_chrome else "isolated")
+    )
     cfg = config.AppConfig(
         output_dir=args.output_dir,
-        headless=False if args.main_chrome else (not args.headed),
-        browser_mode="main_chrome" if args.main_chrome else "isolated",
+        headless=False if (args.main_chrome or args.pure_cdp) else (not args.headed),
+        browser_mode=selected_mode,
         enable_cdp=not args.no_cdp,
-        enable_dom_snapshots=not args.no_dom,
-        enable_interactions=not args.no_interactions,
+        enable_dom_snapshots=False if args.pure_cdp else (not args.no_dom),
+        enable_interactions=False if args.pure_cdp else (not args.no_interactions),
         extension_path="",  # not needed for headless CLI
         user_data_dir=os.path.join(args.output_dir, "_user_data"),
     )

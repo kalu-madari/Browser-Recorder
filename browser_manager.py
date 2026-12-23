@@ -256,6 +256,7 @@ class BrowserManager(threading.Thread):
         self.start_url = start_url
         self.browser_mode = browser_mode or getattr(self.cfg, "browser_mode", "isolated")
         self._cdp_attached = False
+        self._pure_cdp = None
         self._opened_own_page = None
         self.command_queue: queue.Queue = queue.Queue(maxsize=8192)
         self._priority_commands: queue.Queue = queue.Queue(maxsize=32)
@@ -415,7 +416,14 @@ class BrowserManager(threading.Thread):
                 storage.final_cookies = cookies
 
     def snapshot_cookies(self, timeout: float = 3.0) -> bool:
-        """Request a Playwright-thread cookie snapshot via _priority_commands."""
+        """Request a cookie snapshot (via PureCDP Storage.getCookies or Playwright thread)."""
+        pure_cdp = self._pure_cdp
+        if pure_cdp is not None:
+            try:
+                return pure_cdp.snapshot_cookies(timeout=timeout)
+            except Exception as exc:
+                logger.warning("snapshot_cookies failed in pure CDP mode: %s", exc)
+                return False
         if not self.is_alive():
             return False
         if threading.current_thread() is self:
@@ -460,7 +468,8 @@ class BrowserManager(threading.Thread):
             kwargs["start_new_session"] = True
         subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
-    def _connect_to_main_chrome(self, p) -> bool:
+    def _wait_for_chrome_debug_endpoint(self) -> Optional[str]:
+        """Launch/wait for Chrome remote debugging and return validated CDP ws URL."""
         channel = getattr(self.cfg, "chrome_channel", "chrome") or "chrome"
         custom_ud = os.environ.get("BROWSER_RECORDER_CHROME_USER_DATA_DIR", "").strip()
         chrome_ud = custom_ud or chrome_user_data_dir(channel)
@@ -481,7 +490,7 @@ class BrowserManager(threading.Thread):
                     break
                 time.sleep(0.5)
             if not self.running:
-                return False
+                return None
             if not _is_devtools_port_reachable(chrome_ud):
                 raise RuntimeError(
                     "Timed out waiting for Chrome remote debugging. "
@@ -490,13 +499,49 @@ class BrowserManager(threading.Thread):
                 )
 
         self._put_control({"type": "STATE", "state": "CONNECTING_CHROME"})
-        if custom_ud:
-            info = _read_devtools_active_port(chrome_ud)
-            if not info:
-                raise RuntimeError(f"DevToolsActivePort missing in {chrome_ud}")
-            endpoint = f"ws://localhost:{info[0]}{info[1]}"
-        else:
-            endpoint = channel
+        info = _read_devtools_active_port(chrome_ud)
+        if not info:
+            raise RuntimeError(f"DevToolsActivePort missing in {chrome_ud}")
+        return f"ws://localhost:{info[0]}{info[1]}"
+
+    def _run_pure_cdp(self) -> None:
+        """Attach to Chrome directly via CDP WebSocket without sending Runtime.enable."""
+        from pure_cdp_client import PureCDPClient
+
+        try:
+            endpoint = self._wait_for_chrome_debug_endpoint()
+            if not endpoint or not self.running:
+                return
+            self._cdp_attached = True
+            storage = getattr(self.recorder, "storage", None)
+            if storage is not None:
+                self.apply_capabilities(storage)
+            client = PureCDPClient(
+                endpoint,
+                self.recorder,
+                self.cfg,
+                start_url=self.start_url,
+                on_ready=lambda: self._put_control({"type": "STATE", "state": "READY"}),
+            )
+            self._pure_cdp = client
+            if not self.running:
+                client.stop()
+                return
+            client.run()
+        except Exception as e:
+            logger.error("Pure CDP run error: %s", e)
+            self._put_control({"type": "STATE", "state": "ERROR", "error": str(e)})
+        finally:
+            self._pure_cdp = None
+            self._put_control({"type": "STATE", "state": "CLOSED"})
+
+    def _connect_to_main_chrome(self, p) -> bool:
+        channel = getattr(self.cfg, "chrome_channel", "chrome") or "chrome"
+        custom_ud = os.environ.get("BROWSER_RECORDER_CHROME_USER_DATA_DIR", "").strip()
+        ws_endpoint = self._wait_for_chrome_debug_endpoint()
+        if not ws_endpoint:
+            return False
+        endpoint = ws_endpoint if custom_ud else channel
 
         self.browser = p.chromium.connect_over_cdp(endpoint, no_defaults=True, timeout=60000)
         if not self.running:
@@ -522,6 +567,15 @@ class BrowserManager(threading.Thread):
         """Apply browser-mode/config capability flags onto a session StorageManager."""
         if storage is None:
             return
+        if self.browser_mode == "main_chrome_cdp":
+            storage.set_capabilities({
+                "downloads": "unsupported_pure_cdp",
+                "shadow_dom": "disabled_pure_cdp",
+                "interactions": "disabled_pure_cdp",
+                "mutations": "disabled_pure_cdp",
+                "runtime_enable": False,
+            })
+            return
         caps = {
             "shadow_dom": "open_only" if self.cfg.enable_dom_snapshots else "disabled",
         }
@@ -534,6 +588,9 @@ class BrowserManager(threading.Thread):
     def run(self):
         logger.debug("BROWSER MANAGER RUN THREAD STARTED")
         self._put_control({"type": "STATE", "state": "STARTING"})
+        if self.browser_mode == "main_chrome_cdp":
+            self._run_pure_cdp()
+            return
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as e:
@@ -1323,6 +1380,9 @@ class BrowserManager(threading.Thread):
         # Do NOT call download.cancel() here: stop() is invoked off the Playwright
         # thread and Playwright Download objects are greenlet-bound to that thread.
         self.running = False
+        pure_cdp = self._pure_cdp
+        if pure_cdp is not None:
+            pure_cdp.stop()
 
     def _on_download(self, page_id, download):
         if not self.recorder.can_admit_new():

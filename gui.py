@@ -157,6 +157,7 @@ class AppGUI:
         self._close_deadline: Optional[float] = None
         self._max_tree_rows: int = 2000
         self._mode_label_to_key = {
+            "Main Chrome (Pure CDP — No Runtime.enable)": "main_chrome_cdp",
             "Main Chrome (Your Logins & Cookies)": "main_chrome",
             "Isolated Chromium (Fresh Profile)": "isolated",
         }
@@ -197,7 +198,7 @@ class AppGUI:
             textvariable=self.mode_var,
             values=list(self._mode_label_to_key.keys()),
             state="readonly",
-            width=33,
+            width=41,
         )
         self.cmb_mode.pack(side=tk.LEFT, padx=8)
 
