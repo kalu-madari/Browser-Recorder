@@ -654,3 +654,50 @@ class TestFailureGroupsAndPostDataSha256:
         assert rows[0]["id"] == "cdp-same"
         assert rows[0]["correlation_state"] == "CDP_CORRELATED"
         assert recorder.counters["fingerprint_collisions"] == 0
+
+    def test_late_duplicate_handle_response_after_finish_is_ignored(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        recorder.attach_cdp_request(
+            "http://ex.com/late-dup", "GET", "cdp-ld-1", {}, {"frameId": "F1"}, "page-001"
+        )
+        recorder.attach_cdp_response(
+            {"requestId": "cdp-ld-1", "response": {"timing": _same_cdp_timing()}}
+        )
+        req = FakeRequest("pw-ld-1", "http://ex.com/late-dup", frame=frame, timing=_same_pw_timing())
+        resp = FakeResponse(req, body=b"first")
+        recorder.handle_request(req, "page-001")
+        recorder.handle_response(resp)
+        recorder.handle_request_finished(req)
+        assert recorder.active_transactions == {}
+        assert recorder.pw_to_active == {}
+
+        # A second identical CDP record arrives while still RECORDING, then a late
+        # duplicate handle_response() fires for the already-finished req.
+        recorder.attach_cdp_request(
+            "http://ex.com/late-dup", "GET", "cdp-ld-2", {}, {"frameId": "F1"}, "page-001"
+        )
+        recorder.attach_cdp_response(
+            {"requestId": "cdp-ld-2", "response": {"timing": _same_cdp_timing()}}
+        )
+        recorder.handle_response(resp)
+        assert recorder.active_transactions == {}
+        assert "cdp-ld-2" in recorder.pending_cdp
+
+        # Bounded FIFO eviction check
+        recorder._max_finalized_pw_ids = 2
+        recorder._finalized_pw_ids.clear()
+        recorder._mark_pw_finalized("pw-1")
+        recorder._mark_pw_finalized("pw-2")
+        recorder._mark_pw_finalized("pw-3")
+        assert list(recorder._finalized_pw_ids.keys()) == ["pw-2", "pw-3"]
+
+        # Cleared on seal_and_flush() and prepare_next_session()
+        recorder.seal_and_flush()
+        assert recorder._finalized_pw_ids == {}
+        recorder.prepare_next_session(storage)
+        assert recorder._finalized_pw_ids == {}

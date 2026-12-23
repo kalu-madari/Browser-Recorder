@@ -260,6 +260,12 @@ class NetworkRecorder:
         # the fingerprint lookup.
         self.pw_to_active: Dict[str, str] = {}
 
+        # Bounded FIFO set of recently finalized pw_ids so a late duplicate
+        # handle_response() after requestfinished/requestfailed cannot match a
+        # second identical CDP record and orphan an active transaction.
+        self._max_finalized_pw_ids: int = 4096
+        self._finalized_pw_ids: Dict[str, None] = {}
+
         # Navigation correlation: CDP loaderId -> sequence number of document request
         self.loader_to_seq: Dict[str, int] = {}
 
@@ -327,6 +333,14 @@ class NetworkRecorder:
                 return self._pw_req_ids.get(request)
             except TypeError:
                 return None
+
+    def _mark_pw_finalized(self, pw_id: str) -> None:
+        """Record a finalized pw_id (bounded FIFO) while holding self.lock."""
+        if pw_id in self._finalized_pw_ids:
+            return
+        if len(self._finalized_pw_ids) >= self._max_finalized_pw_ids:
+            del self._finalized_pw_ids[next(iter(self._finalized_pw_ids))]
+        self._finalized_pw_ids[pw_id] = None
 
     def get_next_seq(self):
         with self.lock:
@@ -449,6 +463,7 @@ class NetworkRecorder:
             self.cdp_timing_fps.clear()
             self.loader_to_seq.clear()
             self.recorded_hosts.clear()
+            self._finalized_pw_ids.clear()
 
             # Finalize open websockets
             for ws_id, ws_state in list(self.active_websockets.items()):
@@ -475,6 +490,7 @@ class NetworkRecorder:
             self.cdp_timing_fps.clear()
             self.active_transactions.clear()
             self.pw_to_active.clear()
+            self._finalized_pw_ids.clear()
             self.loader_to_seq.clear()
             self.active_websockets.clear()
             self.recorded_hosts.clear()
@@ -975,7 +991,7 @@ class NetworkRecorder:
             else:
                 return
 
-            if pw_id in self.pw_to_active:
+            if pw_id in self.pw_to_active or pw_id in self._finalized_pw_ids:
                 return
 
             if fp:
@@ -1252,6 +1268,9 @@ class NetworkRecorder:
                     txn.response_headers = pw_rec.response_headers or {}
                     txn.content_type = pw_rec.content_type or ""
 
+            if txn is not None:
+                self._mark_pw_finalized(pw_id)
+
         if txn is None:
             return
 
@@ -1463,6 +1482,9 @@ class NetworkRecorder:
                 )
                 txn.failure_group_id = gid
                 txn.failure_ambiguity = is_amb
+
+            if txn is not None:
+                self._mark_pw_finalized(pw_id)
 
         if txn is None:
             return
