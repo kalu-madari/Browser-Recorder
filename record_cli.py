@@ -17,7 +17,7 @@ Options:
 
 Exit codes:
     0  Success (only the capture directory path is printed to stdout).
-    1  Browser or startup failure (finalized with FAILED_STARTUP).
+    1  Browser or startup failure (finalized with FAILED_STARTUP or FAILED_RUNTIME).
     2  Bad CLI arguments (including negative or non-finite --duration).
     3  Storage or finalization failure.
 """
@@ -104,6 +104,7 @@ def main(argv=None) -> int:
     ready = False
     saw_error = False
     browser_failed = False
+    runtime_browser_error = False
     finalize_result = None
 
     try:
@@ -159,6 +160,7 @@ def main(argv=None) -> int:
                     if isinstance(msg, dict) and msg.get("type") == "STATE":
                         state = msg.get("state")
                         if state == "ERROR":
+                            runtime_browser_error = True
                             print(f"ERROR: {msg.get('error') or 'Browser error during recording'}", file=sys.stderr)
                             break
                         if state == "CLOSED":
@@ -177,9 +179,12 @@ def main(argv=None) -> int:
             storage,
             stop_browser=True,
             startup_failed=browser_failed,
+            session_status_override=(
+                "FAILED_RUNTIME" if runtime_browser_error and not browser_failed else None
+            ),
         )
 
-    if browser_failed:
+    if browser_failed or runtime_browser_error:
         return 1
 
     if finalize_result is None or not finalize_result.ok:

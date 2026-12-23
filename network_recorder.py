@@ -1577,6 +1577,7 @@ def finalize_capture_session(
     drain_timeout: Optional[float] = None,
     join_timeout: float = 10.0,
     startup_failed: bool = False,
+    session_status_override: Optional[str] = None,
 ) -> SessionFinalizeResult:
     """Execute the single idempotent 5-step capture teardown sequence.
 
@@ -1597,5 +1598,7 @@ def finalize_capture_session(
     # 4. Seal recorder, flush orphans, and clear per-session sets
     recorder.seal_and_flush()
     # 5. Idempotent storage finalization
-    status_override = "FAILED_STARTUP" if startup_failed else None
+    status_override = (
+        "FAILED_STARTUP" if startup_failed else session_status_override
+    )
     return target_storage.finalize(session_status_override=status_override)

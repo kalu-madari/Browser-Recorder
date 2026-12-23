@@ -208,6 +208,40 @@ def test_startup_failure_exits_1_with_failed_startup_summary(
 
 
 @pytest.mark.unit
+def test_runtime_browser_error_exits_1_with_failed_runtime_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _restore_global_config(monkeypatch)
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        bm_mod,
+        "BrowserManager",
+        _make_fake_browser_class(
+            messages=[
+                {"type": "STATE", "state": "READY"},
+                {"type": "STATE", "state": "ERROR", "error": "Tab crashed mid-recording"},
+            ],
+            alive_after_start=True,
+        ),
+    )
+
+    rc = record_cli.main(
+        ["--url", "http://example.com", "--output-dir", str(out), "--duration", "2.0"]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "Tab crashed mid-recording" in captured.err
+
+    capture_dir = _find_single_capture_dir(out)
+    session_data = json.loads((capture_dir / "session.json").read_text(encoding="utf-8"))
+    assert session_data["session_status"] == "FAILED_RUNTIME"
+    assert _count_session_summaries(capture_dir) == 1
+
+
+@pytest.mark.unit
 def test_storage_failure_exits_3_with_empty_stdout(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
