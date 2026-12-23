@@ -242,6 +242,47 @@ def test_runtime_browser_error_exits_1_with_failed_runtime_summary(
 
 
 @pytest.mark.unit
+def test_browser_failure_also_prints_storage_errors_to_stderr(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _restore_global_config(monkeypatch)
+    out = tmp_path / "out"
+
+    class _FailingStorageManager(storage_mod.StorageManager):
+        def __init__(self, base_dir: str, cfg=None) -> None:
+            super().__init__(base_dir, cfg=cfg)
+            self._record_write_result(
+                storage_mod.StorageWriteResult(
+                    ok=False,
+                    path=self.manifest_path,
+                    error="manifest write failed during crash",
+                    required=True,
+                )
+            )
+
+    monkeypatch.setattr(storage_mod, "StorageManager", _FailingStorageManager)
+    monkeypatch.setattr(
+        bm_mod,
+        "BrowserManager",
+        _make_fake_browser_class(
+            messages=[{"type": "STATE", "state": "ERROR", "error": "Launch boom"}],
+            alive_after_start=False,
+        ),
+    )
+
+    rc = record_cli.main(
+        ["--url", "http://example.com", "--output-dir", str(out), "--duration", "0.05"]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "Launch boom" in captured.err
+    assert "manifest write failed during crash" in captured.err
+
+
+@pytest.mark.unit
 def test_storage_failure_exits_3_with_empty_stdout(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

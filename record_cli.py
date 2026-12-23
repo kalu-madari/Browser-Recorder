@@ -185,6 +185,9 @@ def main(argv=None) -> int:
         )
 
     if browser_failed or runtime_browser_error:
+        if finalize_result is not None and finalize_result.storage_errors:
+            for err in finalize_result.storage_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
     if finalize_result is None or not finalize_result.ok:
