@@ -8,6 +8,7 @@ import logging
 import queue
 from typing import Optional
 from network_recorder import NetworkRecorder
+from persistence_worker import WriteTask
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 
 try:
@@ -79,11 +80,20 @@ def _cookie_matches_hosts(cookie_domain: str, hosts: set) -> bool:
     return False
 
 
+_TERMINAL_CONTROL_STATES = (
+    "ERROR",
+    "CLOSED",
+    "RECORDING_STOPPED",
+    "NEW_SESSION_READY",
+)
+
+
 class BrowserManager(threading.Thread):
     def __init__(self, recorder: NetworkRecorder, gui_msg_queue: queue.Queue, start_url: str = None, browser_mode: str = None, cfg: Optional[AppConfig] = None):
         super().__init__()
         self.recorder = recorder
         self.gui_msg_queue = gui_msg_queue
+        self.control_queue = gui_msg_queue
         self.cfg = cfg if cfg is not None else config
         self.playwright = None
         self.browser = None
@@ -96,7 +106,12 @@ class BrowserManager(threading.Thread):
         self.browser_mode = browser_mode or getattr(self.cfg, "browser_mode", "isolated")
         self._cdp_attached = False
         self._opened_own_page = None
-        self.command_queue = queue.Queue()
+        self.command_queue: queue.Queue = queue.Queue(maxsize=8192)
+        self._priority_commands: queue.Queue = queue.Queue(maxsize=32)
+        self._cmd_stats_lock = threading.Lock()
+        self.dropped_commands: int = 0
+        self.dropped_critical_commands: int = 0
+        self._pending_terminal_state: Optional[dict] = None
         self.nav_counter = 0
         self.frame_urls = {} # frame_id -> url
         self.recent_navs = {} # nav_id -> NavigationRecord
@@ -105,6 +120,142 @@ class BrowserManager(threading.Thread):
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
+
+    def _put_control(self, msg: dict) -> bool:
+        """Non-blocking emit onto bounded control_queue; preserves terminal states."""
+        q = self.control_queue
+        if q is None:
+            return False
+        try:
+            q.put_nowait(msg)
+            return True
+        except queue.Full:
+            is_terminal = (
+                isinstance(msg, dict)
+                and msg.get("state") in _TERMINAL_CONTROL_STATES
+            )
+            if is_terminal:
+                evicted = []
+                dropped_non_terminal = False
+                while True:
+                    try:
+                        item = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if (
+                        not dropped_non_terminal
+                        and isinstance(item, dict)
+                        and item.get("state") not in _TERMINAL_CONTROL_STATES
+                    ):
+                        dropped_non_terminal = True
+                        break
+                    evicted.append(item)
+                for item in evicted:
+                    try:
+                        q.put_nowait(item)
+                    except queue.Full:
+                        break
+                try:
+                    q.put_nowait(msg)
+                    return True
+                except queue.Full:
+                    with self._cmd_stats_lock:
+                        self._pending_terminal_state = msg
+                    logger.warning(
+                        "control_queue full; latched terminal state %s",
+                        msg.get("state"),
+                    )
+                    return False
+            logger.warning(
+                "control_queue full; dropping non-terminal message %s",
+                msg.get("state") if isinstance(msg, dict) else type(msg).__name__,
+            )
+            return False
+
+    def _enqueue_command(
+        self,
+        cmd: dict,
+        *,
+        critical: bool = False,
+        timeout: float = 0.0,
+    ) -> bool:
+        """Enqueue onto bounded command_queue without ever blocking the Playwright thread."""
+        on_pw_thread = threading.current_thread() is self
+        try:
+            if on_pw_thread or timeout <= 0:
+                self.command_queue.put_nowait(cmd)
+            else:
+                self.command_queue.put(cmd, timeout=timeout)
+            return True
+        except queue.Full:
+            with self._cmd_stats_lock:
+                if critical:
+                    self.dropped_critical_commands += 1
+                    count = self.dropped_critical_commands
+                else:
+                    self.dropped_commands += 1
+                    count = self.dropped_commands
+            if count == 1 or count % 500 == 0:
+                logger.warning(
+                    "command_queue full; dropped %s command action=%s (total=%d)",
+                    "critical" if critical else "non-critical",
+                    cmd.get("action"),
+                    count,
+                )
+            return False
+
+    def _collect_cookies_now(self) -> None:
+        """Collect context cookies strictly on the Playwright thread."""
+        if not self.context or not getattr(self.cfg, "save_cookies", True):
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None:
+            return
+        if self._cdp_attached:
+            with self.recorder.lock:
+                recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
+            if recorded_hosts:
+                all_cookies = self.context.cookies()
+                filtered_cookies = [
+                    c for c in all_cookies
+                    if _cookie_matches_hosts(c.get("domain", ""), recorded_hosts)
+                ]
+                with storage.lock:
+                    storage.final_cookies = filtered_cookies
+        else:
+            cookies = self.context.cookies()
+            with storage.lock:
+                storage.final_cookies = cookies
+
+    def snapshot_cookies(self, timeout: float = 3.0) -> bool:
+        """Request a Playwright-thread cookie snapshot via _priority_commands."""
+        if not self.is_alive():
+            return False
+        if threading.current_thread() is self:
+            try:
+                self._collect_cookies_now()
+                return True
+            except Exception as exc:
+                logger.warning("snapshot_cookies failed on Playwright thread: %s", exc)
+                return False
+        done = threading.Event()
+        result: dict = {}
+        try:
+            self._priority_commands.put(
+                {"action": "snapshot_cookies", "event": done, "result": result},
+                timeout=timeout,
+            )
+        except queue.Full:
+            logger.warning("Could not enqueue snapshot_cookies: priority queue full")
+            return False
+        finished = done.wait(timeout=timeout)
+        if not finished:
+            logger.warning("Timed out waiting for snapshot_cookies on Playwright thread")
+            return False
+        if result.get("error"):
+            logger.warning("snapshot_cookies failed: %s", result["error"])
+            return False
+        return True
 
     def _launch_main_chrome_if_needed(self, channel: str):
         if _is_browser_process_running(channel):
@@ -130,7 +281,7 @@ class BrowserManager(threading.Thread):
         if not _is_devtools_port_reachable(chrome_ud):
             if not custom_ud:
                 self._launch_main_chrome_if_needed(channel)
-            self.gui_msg_queue.put({
+            self._put_control({
                 "type": "STATE",
                 "state": "WAITING_FOR_CHROME_DEBUG",
                 "url": "chrome://inspect/#remote-debugging",
@@ -151,7 +302,7 @@ class BrowserManager(threading.Thread):
                     "'Allow remote debugging for this browser instance'."
                 )
 
-        self.gui_msg_queue.put({"type": "STATE", "state": "CONNECTING_CHROME"})
+        self._put_control({"type": "STATE", "state": "CONNECTING_CHROME"})
         if custom_ud:
             info = _read_devtools_active_port(chrome_ud)
             if not info:
@@ -169,13 +320,13 @@ class BrowserManager(threading.Thread):
         
     def run(self):
         logger.debug("BROWSER MANAGER RUN THREAD STARTED")
-        self.gui_msg_queue.put({"type": "STATE", "state": "STARTING"})
+        self._put_control({"type": "STATE", "state": "STARTING"})
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as e:
             logger.error(f"Playwright import failed: {e}")
-            self.gui_msg_queue.put({"type": "STATE", "state": "ERROR", "error": str(e)})
-            self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
+            self._put_control({"type": "STATE", "state": "ERROR", "error": str(e)})
+            self._put_control({"type": "STATE", "state": "CLOSED"})
             return
         with sync_playwright() as p:
             self.playwright = p
@@ -459,7 +610,7 @@ class BrowserManager(threading.Thread):
                 # so Playwright delivers all CDP Network/Page events reliably.
                 self._drain_commands()
 
-                self.gui_msg_queue.put({"type": "STATE", "state": "READY"})
+                self._put_control({"type": "STATE", "state": "READY"})
 
                 # Track the primary page so command handlers always target the right page
                 self.primary_page = page
@@ -501,7 +652,7 @@ class BrowserManager(threading.Thread):
                 self._drain_commands()
             except Exception as e:
                 logger.error(f"Browser thread error: {e}")
-                self.gui_msg_queue.put({"type": "STATE", "state": "ERROR", "error": str(e)})
+                self._put_control({"type": "STATE", "state": "ERROR", "error": str(e)})
             finally:
                 try:
                     if self.context:
@@ -513,35 +664,54 @@ class BrowserManager(threading.Thread):
                                 except Exception:
                                     pass
 
+                        self._collect_cookies_now()
+
                         if self._cdp_attached:
-                            with self.recorder.lock:
-                                recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
-                            if getattr(self.cfg, "save_cookies", True) and recorded_hosts:
-                                all_cookies = self.context.cookies()
-                                filtered_cookies = [
-                                    c for c in all_cookies
-                                    if _cookie_matches_hosts(c.get("domain", ""), recorded_hosts)
-                                ]
-                                with self.recorder.storage.lock:
-                                    self.recorder.storage.final_cookies = filtered_cookies
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
                                 try:
                                     self._opened_own_page.close()
                                 except Exception:
                                     pass
                         else:
-                            cookies = self.context.cookies()
-                            with self.recorder.storage.lock:
-                                self.recorder.storage.final_cookies = cookies
                             self.context.close()
                     if self.browser:
                         self.browser.close()
                 except Exception:
                     pass
-                self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
+                storage = getattr(self.recorder, "storage", None)
+                if storage is not None:
+                    with self._cmd_stats_lock:
+                        cmd_metrics = {
+                            "dropped_commands": self.dropped_commands,
+                            "dropped_critical_commands": self.dropped_critical_commands,
+                        }
+                    storage.update_runtime_metrics(cmd_metrics)
+                self._put_control({"type": "STATE", "state": "CLOSED"})
                 
-    def _drain_commands(self):
+    def _drain_priority_commands(self):
         while True:
+            try:
+                cmd = self._priority_commands.get_nowait()
+            except queue.Empty:
+                break
+            action = cmd.get("action")
+            if action == "snapshot_cookies":
+                done = cmd.get("event")
+                result = cmd.get("result")
+                try:
+                    self._collect_cookies_now()
+                except Exception as exc:
+                    if isinstance(result, dict):
+                        result["error"] = str(exc)
+                finally:
+                    if done is not None:
+                        done.set()
+
+    def _drain_commands(self):
+        self._drain_priority_commands()
+        while True:
+            if not self._priority_commands.empty():
+                self._drain_priority_commands()
             try:
                 cmd = self.command_queue.get_nowait()
             except queue.Empty:
@@ -652,7 +822,13 @@ class BrowserManager(threading.Thread):
             self.cdp_sessions[page_id] = cdp
             cdp.on("Network.requestWillBeSent", lambda event: self._on_cdp_request(event, page_id))
             cdp.on("Network.responseReceived", lambda event: self.recorder.attach_cdp_response(event))
-            cdp.on("Network.loadingFinished", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId")))
+            cdp.on(
+                "Network.loadingFinished",
+                lambda event: self.recorder.attach_cdp_loading_finished(
+                    event.get("requestId"),
+                    encoded_data_length=event.get("encodedDataLength"),
+                ),
+            )
             cdp.on("Network.loadingFailed", lambda event: self.recorder.attach_cdp_loading_finished(event.get("requestId"), event.get("errorText")))
             cdp.on("Network.webSocketCreated", lambda event: self.recorder.attach_cdp_websocket(event.get("url"), event.get("requestId"), page_id, event))
             cdp.on("Network.webSocketWillSendHandshakeRequest", lambda event: self.recorder.attach_cdp_websocket_handshake(event.get("requestId"), True, event.get("request", {}).get("headers", {})))
@@ -660,8 +836,8 @@ class BrowserManager(threading.Thread):
             cdp.on("Network.webSocketClosed", lambda event: self.recorder.attach_cdp_websocket_close(event.get("requestId"), datetime.datetime.now().isoformat(), event.get("reason"), event.get("code")))
             cdp.on("Network.webSocketFrameSent", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "SENT", event.get("response", {})))
             cdp.on("Network.webSocketFrameReceived", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "RECEIVED", event.get("response", {})))
-            cdp.on("Page.frameNavigated", lambda event: self.command_queue.put({"action": "navigation", "page_id": page_id, "event": event}))
-            cdp.on("Page.navigatedWithinDocument", lambda event: self.command_queue.put({"action": "navigatedWithinDocument", "page_id": page_id, "event": event}))
+            cdp.on("Page.frameNavigated", lambda event: self._enqueue_command({"action": "navigation", "page_id": page_id, "event": event}, critical=True))
+            cdp.on("Page.navigatedWithinDocument", lambda event: self._enqueue_command({"action": "navigatedWithinDocument", "page_id": page_id, "event": event}, critical=True))
             cdp.send("Network.enable")
             cdp.send("Page.enable")
         except Exception as e:
@@ -683,13 +859,13 @@ class BrowserManager(threading.Thread):
         page.on("requestfinished", lambda r: self.recorder.handle_request_finished(r))
         page.on("requestfailed", lambda r: self.recorder.handle_request_failed(r))
         page.on("close", lambda p: self._on_page_close(page_id))
-        page.on("load", lambda p: self.command_queue.put({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}))
+        page.on("load", lambda p: self._enqueue_command({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}, critical=False))
         page.on("framedetached", lambda f: self.recorder.frame_registry.remove_frame(f))
         page.on("download", lambda d: self._on_download(page_id, d))
         
         # Schedule CDP attachment outside the on("page") callback
         if config.enable_cdp:
-            self.command_queue.put({"action": "attach_cdp", "page": page, "page_id": page_id})
+            self._enqueue_command({"action": "attach_cdp", "page": page, "page_id": page_id}, critical=True)
 
     def _handle_navigation_event(self, page_id, event, is_within_document):
         frame = event.get("frame", {}) if not is_within_document else event
@@ -749,11 +925,19 @@ class BrowserManager(threading.Thread):
             error=None
         )
         self.recent_navs[nav_id] = record
-        self.recorder.storage.save_navigation_record(record)
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="navigation",
+                payload=record,
+                estimated_bytes=512,
+                required=True,
+                seq=document_request_sequence,
+            )
+        )
         self.latest_nav_id[frame_id] = nav_id
         
         # Request DOM snapshot for this navigation
-        self.command_queue.put({"action": "capture_dom", "reason": "Navigation", "nav_id": nav_id, "nav_frame_id": frame_id, "dom_snapshot_id": dom_snapshot_id, "page_id": page_id})
+        self._enqueue_command({"action": "capture_dom", "reason": "Navigation", "nav_id": nav_id, "nav_frame_id": frame_id, "dom_snapshot_id": dom_snapshot_id, "page_id": page_id}, critical=False)
 
     def _handle_navigation_failed(self, page_id, event):
         pass
@@ -811,10 +995,13 @@ class BrowserManager(threading.Thread):
                 
                 f_id = self.recorder.frame_registry.get_cdp_frame_id(frame) or "unknown"
                 
-                # Use predefined dom_snapshot_id if this is the exact frame that navigated
+                # Use predefined dom_snapshot_id if this is the exact frame that navigated;
+                # otherwise allocate deterministically in memory (zero disk I/O).
                 assigned_id = ""
                 if nav_frame_id and dom_snapshot_id and f_id == nav_frame_id:
                     assigned_id = dom_snapshot_id
+                elif self.recorder.storage is not None:
+                    assigned_id = self.recorder.storage.get_next_dom_snapshot_id(page_id, f_id)
 
                 record = DOMSnapshotRecord(
                     snapshot_id=assigned_id,
@@ -828,7 +1015,14 @@ class BrowserManager(threading.Thread):
                     html_sha256="",
                     html_size=0
                 )
-                self.recorder.storage.save_dom_snapshot(record, html_bytes)
+                self.recorder.submit_storage_task(
+                    WriteTask(
+                        kind="dom_snapshot",
+                        payload=(record, html_bytes),
+                        estimated_bytes=len(html_bytes),
+                        required=True,
+                    )
+                )
                 self.latest_dom_id[f_id] = record.snapshot_id
         except Exception as e:
             logger.error(f"DOM capture failed for {page_id}: {e}")
@@ -854,7 +1048,7 @@ class BrowserManager(threading.Thread):
             self.recorder.attach_cdp_request(url, method, request_id, initiator, event, page_id)
 
     def trigger_dom_snapshot(self):
-        self.command_queue.put({"action": "capture_dom"})
+        self._enqueue_command({"action": "capture_dom"}, critical=False)
 
     def stop(self):
         self.running = False
@@ -863,11 +1057,11 @@ class BrowserManager(threading.Thread):
         if not self.recorder.can_admit_new():
             return
         # Playwright download object
-        self.command_queue.put({
+        self._enqueue_command({
             "action": "record_download",
             "page_id": page_id,
             "download": download
-        })
+        }, critical=True)
 
     def _handle_download(self, page_id, download):
         if not self.recorder.can_admit_new():
@@ -901,25 +1095,33 @@ class BrowserManager(threading.Thread):
         # Therefore, we only record the metadata of the download initiation.
         record.success = True
         record.path = "UNSAVED_METADATA_ONLY"
-        self.recorder.storage.save_download_record(record)
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="download",
+                payload=record,
+                estimated_bytes=512,
+                required=True,
+                seq=seq,
+            )
+        )
 
     def _on_mutation(self, source, payload):
         if not self.recorder.can_admit_new():
             return
-        self.command_queue.put({
+        self._enqueue_command({
             "action": "record_mutation",
             "source": source,
             "payload": payload
-        })
+        }, critical=False)
 
     def _on_interaction(self, source, payload):
         if not self.recorder.can_admit_new():
             return
-        self.command_queue.put({
+        self._enqueue_command({
             "action": "record_interaction",
             "source": source,
             "payload": payload
-        })
+        }, critical=False)
 
     def _handle_mutation(self, source, payload):
         if not self.recorder.can_admit_new():
@@ -948,7 +1150,16 @@ class BrowserManager(threading.Thread):
             timestamp=datetime.datetime.now().isoformat(),
             mutations=payload
         )
-        self.recorder.storage.save_mutation_record(record)
+        est_bytes = 512 + (len(payload) * 128 if isinstance(payload, list) else 0)
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="mutation",
+                payload=record,
+                estimated_bytes=est_bytes,
+                required=True,
+                seq=seq,
+            )
+        )
 
     def _build_frame_target_chain(self, frame) -> list:
         """Walk the Playwright frame hierarchy from root to `frame`, collecting
@@ -1043,4 +1254,12 @@ class BrowserManager(threading.Thread):
             is_trusted=payload.get("is_trusted", False),
             frame_target_chain=frame_target_chain
         )
-        self.recorder.storage.save_interaction_record(record)
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="interaction",
+                payload=record,
+                estimated_bytes=512,
+                required=True,
+                seq=seq,
+            )
+        )

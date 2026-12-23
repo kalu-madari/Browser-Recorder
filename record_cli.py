@@ -106,8 +106,8 @@ def main(argv=None) -> int:
     from network_recorder import NetworkRecorder, finalize_capture_session
     from browser_manager import BrowserManager
 
-    state_queue: queue.Queue = queue.Queue()
-    recorder_event_queue: queue.Queue = queue.Queue()
+    state_queue: queue.Queue = queue.Queue(maxsize=256)
+    recorder_event_queue = None
 
     try:
         storage = StorageManager(args.output_dir, cfg=cfg)
@@ -115,7 +115,7 @@ def main(argv=None) -> int:
         print(f"ERROR: Failed to initialize capture storage: {exc}", file=sys.stderr)
         return 3
 
-    recorder = NetworkRecorder(storage, recorder_event_queue, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
     bm = BrowserManager(recorder, state_queue, args.url, browser_mode=cfg.browser_mode, cfg=cfg)
 
     startup_timeout = 120 if args.main_chrome else 30
