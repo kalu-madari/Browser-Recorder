@@ -72,7 +72,7 @@ def main(argv=None) -> int:
         enable_cdp=not args.no_cdp,
         enable_dom_snapshots=not args.no_dom,
         enable_interactions=not args.no_interactions,
-        extension_path=None,  # not needed for headless CLI
+        extension_path="",  # not needed for headless CLI
         user_data_dir=os.path.join(args.output_dir, "_user_data"),
     )
     config.config.output_dir = cfg.output_dir
