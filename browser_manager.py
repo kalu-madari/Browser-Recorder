@@ -692,8 +692,10 @@ class BrowserManager(threading.Thread):
         is_main = frame.get("parentId") is None
         frame_id = frame.get("id") or frame.get("frameId") or "unknown"
         
-        # Proactively map main frame for the navigating page
-        target_page = self.pages_by_id.get(page_id) or self.primary_page
+        # Proactively map main frame for the navigating page (do not fall back to
+        # primary_page — a queued event for a closed secondary tab would corrupt
+        # primary_page's CDP frame_id).
+        target_page = self.pages_by_id.get(page_id)
         if is_main and target_page and not target_page.is_closed():
             self.recorder.frame_registry.map_frame(target_page.main_frame, frame_id)
 

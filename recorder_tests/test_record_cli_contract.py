@@ -361,6 +361,33 @@ def test_navigation_maps_main_frame_before_gate_when_idle(
 
 
 @pytest.mark.unit
+def test_navigation_for_closed_unknown_page_does_not_corrupt_primary_frame(
+    isolated_capture_dir: str,
+    gui_queue: queue.Queue,
+) -> None:
+    cfg = config_mod.AppConfig(output_dir=isolated_capture_dir)
+    storage = storage_mod.StorageManager(isolated_capture_dir, cfg=cfg)
+    recorder = nr_mod.NetworkRecorder(storage, gui_queue, cfg=cfg)
+    bm = bm_mod.BrowserManager(recorder, gui_queue, cfg=cfg)
+
+    primary = FakePage("page-001")
+    primary_frame = FakeFrame("f-primary", primary, url="http://example.com/")
+    primary.main_frame = primary_frame
+    bm.pages_by_id["page-001"] = primary
+    bm.primary_page = primary
+    recorder.frame_registry.map_frame(primary_frame, "CDP-PRIMARY")
+
+    # Simulate stale queued navigation event for a secondary page already removed
+    bm._handle_navigation_event(
+        "page-closed-002",
+        {"frame": {"id": "CDP-DEAD-TAB", "url": "http://closed.example/"}, "type": "Link"},
+        is_within_document=False,
+    )
+
+    assert recorder.frame_registry.get_cdp_frame_id(primary_frame) == "CDP-PRIMARY"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "target_state",
     [CaptureState.IDLE, CaptureState.DRAINING, CaptureState.SEALED],
