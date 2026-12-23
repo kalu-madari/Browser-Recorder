@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import threading
@@ -216,20 +217,23 @@ class StorageManager:
 
     def save_dom_snapshot(self, record: 'DOMSnapshotRecord', html_bytes: bytes) -> StorageWriteResult:
         with self.lock:
-            if not record.snapshot_id:
+            if record.snapshot_id is None or record.snapshot_id == "":
                 record.snapshot_id = self.get_next_dom_snapshot_id(record.page_id, record.frame_id)
-            try:
-                seq = int(record.snapshot_id)
-            except (TypeError, ValueError) as e:
-                logger.error(f"Invalid DOM snapshot_id {record.snapshot_id!r}: {e}")
+            if (
+                not isinstance(record.snapshot_id, str)
+                or re.fullmatch(r"[0-9]+", record.snapshot_id) is None
+                or int(record.snapshot_id) < 1
+            ):
+                logger.error(f"Invalid DOM snapshot_id {record.snapshot_id!r}")
                 return self._record_write_result(
                     StorageWriteResult(
                         ok=False,
                         path="dom.jsonl",
-                        error=f"Invalid DOM snapshot_id {record.snapshot_id!r}: {e}",
+                        error=f"Invalid DOM snapshot_id {record.snapshot_id!r}: must be a positive ASCII digit string",
                         required=True,
                     )
                 )
+            seq = int(record.snapshot_id)
 
             if len(html_bytes) > self.cfg.max_dom_snapshot_size:
                 logger.warning(f"DOM snapshot exceeded max size: {len(html_bytes)} bytes")

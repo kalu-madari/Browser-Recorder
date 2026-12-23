@@ -251,12 +251,16 @@ class TestConfigInjectionAndSanitization:
         assert (Path(mgr.capture_dir) / rec1.html_path).read_bytes() == b"<html>one</html>"
         assert (Path(mgr.capture_dir) / rec2.html_path).read_bytes() == b"<html>two</html>"
 
+    @pytest.mark.parametrize(
+        "bad_id",
+        ["not-a-number", "-1", "0", "000000", "000001\n", " 1 ", True, False, 0],
+    )
     def test_save_dom_snapshot_rejects_non_numeric_snapshot_id_as_write_failure(
-        self, isolated_capture_dir: str
+        self, isolated_capture_dir: str, bad_id
     ) -> None:
         mgr = StorageManager(isolated_capture_dir)
         rec = DOMSnapshotRecord(
-            snapshot_id="not-a-number",
+            snapshot_id=bad_id,
             page_id="page-1",
             frame_id="frame-1",
             url="http://example.com/",
@@ -271,7 +275,7 @@ class TestConfigInjectionAndSanitization:
         assert res.ok is False
         assert res.required is True
         assert mgr.has_required_write_failure is True
-        assert "not-a-number" in (res.error or "")
+        assert repr(bad_id) in (res.error or "")
 
 
 class TestStickyErrorsAndFinalize:
