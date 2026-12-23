@@ -104,7 +104,10 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   2. `requirements.txt` specifies `playwright>=1.60.0,<1.66`, `requirements.lock` pins `playwright==1.65.2` and `greenlet==3.5.6`, and `requirements-dev.txt` declares `pytest>=8.4.2,<10`, `pytest-timeout==2.5.0`, and `websockets==15.0.1`.
   3. `.github/workflows/ci.yml` runs `recorder_tests/` on `windows-latest` for Python `3.10` and `3.12` (installing Chromium without `--with-deps` on Windows, `timeout-minutes: 20`) and fails nonzero on any test or dependency failure.
   4. `README.md` and `SKILL.md` use `--non-strict` (not `--no-strict`), document actual disk filenames (`manifest.jsonl`, `resources/`, `interaction.jsonl`), identify Browser Recorder as script-run-only separate from `gcode`'s `pyproject.toml`, and `extensions/cookie-editor/` bundles verbatim GPL-3.0 `LICENSE`, notices, and verified `1.13.0` `PROVENANCE.md`.
-**Plans**: TBD
+**Plans**: 3 plans
+- [ ] 05-01-PLAN.md — Port `test_recorder_unit.py` (6) & `test_replay_foundation.py` (40), add live WS lifecycle test (`websockets==15.0.1`), retire `run_all.bat` & 4 `test_reliability_*.py` (`TST-01`)
+- [ ] 05-02-PLAN.md — Pin `requirements.txt`/`requirements.lock`/`requirements-dev.txt`, add Windows CI workflow & repo gate tests (`SAF-10`, `SAF-11`, `TST-01`)
+- [ ] 05-03-PLAN.md — Align `README.md`/`SKILL.md` (preserving WIP lines 40–42), bundle Cookie-Editor GPL-3.0 `LICENSE`/`NOTICE`/`PROVENANCE.md` & `DOC-01..04` gates (`DOC-01..04`)
 
 ## Progress
 
@@ -114,4 +117,4 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 3/3 | Complete    | 2026-12-23 |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 3/3 | Complete    | 2026-12-23 |
 | 4. Capture Completeness, Cleanup & Honest Config | 3/3 | Complete    | 2026-12-23 |
-| 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/TBD | Not started | - |
+| 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/3 | Planned | - |
