@@ -1,37 +1,33 @@
 ---
 phase: 01
 source: 01-REVIEW.md
-updated: 2026-12-23T06:23:30Z
-open: 0
-fixed: 19
+review_commit: 9f985e5
+updated: 2026-12-23T06:53:30Z
+open: 9
+fixed: 4
 skipped: 0
-deferred: 1
-total: 20
+deferred: 0
+total: 13
 ---
 
 # Phase 01: Code Review Disposition
 
-Tracks triage status for every finding reported in [01-REVIEW.md](01-REVIEW.md).
+Tracks triage status for every finding reported in the current [01-REVIEW.md](01-REVIEW.md) (`9f985e5`).
+
+*(Prior review cycle at `0a2850d` had 19 fixed and 1 deferred (`IN-06`: remaining global `config` reads in `browser_manager.py` -> Phase 4 / `REC-13`); off-UI-thread `stop_recording()` drain in `gui.py` also remains deferred. See git history at `98b4812`.)*
 
 | ID | Severity | Disposition | Source |
 |----|----------|-------------|--------|
-| CR-01 | critical | fixed | 01-REVIEW-FIX.md (`f59f9f9`): Mid-recording browser `ERROR` exits `1` with `FAILED_RUNTIME` |
-| WR-01 | warning | fixed | 01-REVIEW-FIX.md (`d488a7e`): Re-check `CaptureState.RECORDING` under lock in admission handlers |
-| WR-02 | warning | fixed | 01-REVIEW-FIX.md (`6a751c1`): Move Playwright IPC off-lock and unify `handle_response` lock window |
-| WR-03 | warning | fixed | 01-REVIEW-FIX.md (`0a4481e`): Set terminal `body_status` on failed and incomplete transactions |
-| WR-04 | warning | fixed | 01-REVIEW-FIX.md (`fa9977e`): Prevent `poll_queues()` from overwriting GUI storage errors |
-| WR-05 | warning | fixed | 01-REVIEW-FIX.md (`b62a038`): Use `finalize_capture_session` teardown order in `gui.new_session` |
-| WR-06 | warning | fixed | 01-REVIEW-FIX.md (`122ac05`): Avoid corrupting `primary_page` frame mapping on stale `page_id` |
-| WR-07 | warning | fixed | 01-REVIEW-FIX.md (`efa54ec`): Key `dom_sequence` by sanitized page and frame IDs |
-| WR-08 | warning | fixed | 01-REVIEW-FIX.md (`f84a9af`): Strip trailing dots and spaces after truncation |
-| WR-09 | warning | fixed | 01-REVIEW-FIX.md (`dd077b9`): Catch `OSError` from `StorageManager` and preserve browser errors |
-| IN-01 | info | fixed | 01-REVIEW-FIX.md (`e6c353b`): Use empty string for `extension_path` in `record_cli.py` |
-| IN-02 | info | fixed | 01-REVIEW-FIX.md (`7f73a55`): Print `storage_errors` to stderr on browser failure |
-| IN-03 | info | fixed | 01-REVIEW-FIX.md (`9c50c05`): Split `fp_duplicate_registrations` from `fingerprint_collisions` |
-| IN-04 | info | fixed | 01-REVIEW-FIX.md (`dbc6fad`): Save binary `post_data_buffer` in `handle_request_failed()` fallback |
-| IN-05 | info | fixed | 01-REVIEW-FIX.md (`9a36e5f`): Snapshot `recorder.recorded_hosts` under `recorder.lock` |
-| IN-06 | info | deferred | 01-REVIEW-FIX.md (skipped): Remaining global `config` singleton reads in `browser_manager.py` — deferred to Phase 4 (`REC-13`) |
-| IN-07 | info | fixed | 01-REVIEW-FIX.md (`e2725f8`): Write session summary before `session.json` in `finalize()` |
-| IN-08 | info | fixed | 01-REVIEW-FIX.md (`9d8be7a`): Ignore duplicate `handle_response()` for already-correlated `pw_id` |
-| IN-09 | info | fixed | 01-REVIEW-FIX.md (`6631533`): Guard `int(snapshot_id)` in `save_dom_snapshot()` |
-| IN-10 | info | fixed | 01-REVIEW-FIX.md (`0b9124c`): Snapshot `storage.stats` under `storage.lock` in `gui.update_stats` (off-UI-thread drain deferred) |
+| WR-01 | warning | fixed | 01-REVIEW-FIX.md (`55bb9ad`): Use `finalize_capture_session` teardown order in `gui.on_closing()` |
+| WR-02 | warning | fixed | 01-REVIEW-FIX.md (`0d45078`): Separate state/event queues and drain trailing `STATE=ERROR` in `record_cli.py` |
+| WR-03 | warning | fixed | 01-REVIEW-FIX.md (`3cf42c4`): Add `new_session` re-entrancy guard and safe teardown UI handling in `gui.py` |
+| WR-04 | warning | fixed | 01-REVIEW-FIX.md (`4c445d6`): Persist fallback POST bodies only after admission on Path 2/3 |
+| IN-01 | info | open | 01-REVIEW.md: `save_dom_snapshot()` `int(snapshot_id)` guard accepts negative, zero, and whitespace strings (`storage.py:222-232`) |
+| IN-02 | info | open | 01-REVIEW.md: `attach_cdp_response()` does not deduplicate identical `request_id` or skip unknown `request_id` (`network_recorder.py:816-820`) |
+| IN-03 | info | open | 01-REVIEW.md: `IN-08` duplicate-response guard does not cover `pw_id`s already popped by `handle_request_finished()` (`network_recorder.py:956`) |
+| IN-04 | info | open | 01-REVIEW.md: `handle_request_failed()` re-reads `request.failure` during navigation-failure bookkeeping (`network_recorder.py:1488`) |
+| IN-05 | info | open | 01-REVIEW.md: `gui.launch_browser()` drains `gui_msg_queue` but not `gui_queue` (`gui.py:186-190`) |
+| IN-06 | info | open | 01-REVIEW.md: TOCTOU window between state/finalized checks and off-lock binary file writes (`network_recorder.py:735, 856-858, 1306-1311, 1625-1628`) |
+| IN-07 | info | open | 01-REVIEW.md: Minor regression-test setup and coverage gaps (`test_capture_lifecycle.py`, `test_correlation_integrity.py`, `test_record_cli_contract.py`) |
+| IN-08 | info | open | 01-REVIEW.md: Unsynchronized `storage.final_cookies` write and `interaction_counter` increment (`browser_manager.py:521, 532, 1003`) |
+| IN-09 | info | open | 01-REVIEW.md: `_write_session_summary()` omits `Media:` line despite counting `media` in `total_saved` (`storage.py:814-825`) |
