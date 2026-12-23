@@ -83,16 +83,20 @@ class TestNetworkRecorderFixes(unittest.TestCase):
         f2 = _FakeFrame("frame-guid-2", page2)
 
         self.recorder.attach_cdp_request("http://ex.com/1", "GET", "cdp-1", {"type": "other"}, {"frameId": "F1"}, "page-001")
-        self.recorder.handle_request(_FakeRequest("pw-guid-1", "http://ex.com/1", frame=f1), "page-001")
+        req1 = _FakeRequest("pw-guid-1", "http://ex.com/1", frame=f1)
+        self.recorder.handle_request(req1, "page-001")
+        req1_id = self.recorder.get_pw_request_id(req1)
         self.recorder.attach_cdp_request("http://ex.com/2", "GET", "cdp-2", {"type": "other"}, {"frameId": "F2"}, "page-002")
-        self.recorder.handle_request(_FakeRequest("pw-guid-2", "http://ex.com/2", frame=f2), "page-002")
+        req2 = _FakeRequest("pw-guid-2", "http://ex.com/2", frame=f2)
+        self.recorder.handle_request(req2, "page-002")
+        req2_id = self.recorder.get_pw_request_id(req2)
 
         self.recorder.handle_page_close("page-001")
 
         self.assertNotIn("cdp-1", self.recorder.pending_cdp)
-        self.assertNotIn("pw-guid-1", self.recorder.pending_pw)
+        self.assertNotIn(req1_id, self.recorder.pending_pw)
         self.assertIn("cdp-2", self.recorder.pending_cdp)
-        self.assertIn("pw-guid-2", self.recorder.pending_pw)
+        self.assertIn(req2_id, self.recorder.pending_pw)
 
     def test_stop_recording_preserves_frame_mapping_while_flushing_pending_pw(self):
         page1 = _FakePage("page-001")
@@ -114,15 +118,14 @@ class TestNetworkRecorderFixes(unittest.TestCase):
             request_obj=None,
         )
 
-        # Avoid 5s timeout wait by forcing flush directly after stop flag
-        # (use non-empty pending_pw, verify frame_id after stop_recording flushes)
-        self.recorder.stop_recording()
+        # Fast drain_timeout avoids waiting 5s while verifying preserved FrameRegistry
+        self.recorder.stop_recording(drain_timeout=0.05)
 
         with open(self.storage.manifest_path, "r", encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["frame_id"], "CDP-FRAME-42")
-        self.assertEqual(self.recorder.frame_registry.get_cdp_frame_id(frame), "unknown")
+        self.assertEqual(self.recorder.frame_registry.get_cdp_frame_id(frame), "CDP-FRAME-42")
 
     def test_handle_response_path1_maps_frame_registry(self):
         page1 = _FakePage("page-001")

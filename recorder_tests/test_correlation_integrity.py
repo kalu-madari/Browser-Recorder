@@ -1,0 +1,299 @@
+"""Unit tests for correlation integrity, BodyStatus, failure_group_id, and post_data_sha256."""
+
+import hashlib
+import json
+import os
+
+import pytest
+
+from conftest import FakeFrame, FakePage, FakeRequest, FakeResponse
+from config import AppConfig
+from models import BodyStatus, SCHEMA_VERSION
+from network_recorder import NetworkRecorder
+from storage import StorageManager
+
+
+def _make_recorder(capture_dir: str, gui_queue, *, failure_window: float = 2.0):
+    cfg = AppConfig()
+    storage = StorageManager(capture_dir, cfg=cfg)
+    recorder = NetworkRecorder(
+        storage,
+        gui_queue,
+        cfg=cfg,
+        drain_timeout=0.05,
+        failure_group_window_sec=failure_window,
+    )
+    recorder.start_recording()
+    return recorder, storage, cfg
+
+
+def _read_manifest(storage: StorageManager):
+    if not os.path.exists(storage.manifest_path):
+        return []
+    with open(storage.manifest_path, "r", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def _same_cdp_timing():
+    return {
+        "dnsStart": 0.0,
+        "dnsEnd": 1.0,
+        "connectStart": 1.0,
+        "connectEnd": 2.0,
+        "sendStart": 2.0,
+        "receiveHeadersEnd": 5.0,
+    }
+
+
+def _same_pw_timing():
+    return {
+        "domainLookupStart": 0.0,
+        "domainLookupEnd": 1.0,
+        "connectStart": 1.0,
+        "connectEnd": 2.0,
+        "requestStart": 2.0,
+        "responseStart": 5.0,
+    }
+
+
+@pytest.mark.unit
+class TestFingerprintCorrelationSafety:
+    def test_unmatched_lookup_leaves_bucket_intact(self, isolated_capture_dir, gui_queue):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page1 = FakePage("page-001")
+        page2 = FakePage("page-002")
+        f1 = FakeFrame("f1", page1)
+        f2 = FakeFrame("f2", page2)
+
+        recorder.attach_cdp_request("http://ex.com/a", "GET", "cdp-a", {}, {"frameId": "FA"}, "page-001")
+        recorder.attach_cdp_response({"requestId": "cdp-a", "response": {"timing": _same_cdp_timing()}})
+
+        # Different URL sharing the exact same timing fingerprint must NOT steal cdp-a
+        other_url_req = FakeRequest("pw-other-url", "http://ex.com/b", frame=f1, timing=_same_pw_timing())
+        other_url_resp = FakeResponse(other_url_req, body=b"other")
+        recorder.handle_request(other_url_req, "page-001")
+        recorder.handle_response(other_url_resp)
+        assert "cdp-a" in recorder.pending_cdp
+
+        # Different page_id sharing URL, method, and timing fp must NOT steal cdp-a
+        other_page_req = FakeRequest("pw-other-page", "http://ex.com/a", frame=f2, timing=_same_pw_timing())
+        other_page_resp = FakeResponse(other_page_req, body=b"other-page")
+        recorder.handle_request(other_page_req, "page-002")
+        recorder.handle_response(other_page_resp)
+        assert "cdp-a" in recorder.pending_cdp
+
+        # Matching request still correlates cleanly
+        real_req = FakeRequest("pw-real", "http://ex.com/a", frame=f1, timing=_same_pw_timing())
+        real_resp = FakeResponse(real_req, body=b"real-body")
+        recorder.handle_request(real_req, "page-001")
+        recorder.handle_response(real_resp)
+        recorder.handle_request_finished(real_req)
+        recorder.handle_request_finished(other_url_req)
+        recorder.handle_request_finished(other_page_req)
+
+        rows = {r["url"] + "|" + r["page_id"]: r for r in _read_manifest(storage)}
+        assert rows["http://ex.com/a|page-001"]["id"] == "cdp-a"
+        assert rows["http://ex.com/a|page-001"]["correlation_state"] == "CDP_CORRELATED"
+        assert rows["http://ex.com/b|page-001"]["correlation_state"] == "PLAYWRIGHT_ONLY"
+        assert rows["http://ex.com/a|page-002"]["correlation_state"] == "PLAYWRIGHT_ONLY"
+
+    def test_ambiguous_collision_emits_candidates_without_cross_wiring(self, isolated_capture_dir, gui_queue):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        recorder.attach_cdp_request("http://ex.com/dup", "GET", "cdp-1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_request("http://ex.com/dup", "GET", "cdp-2", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_response({"requestId": "cdp-1", "response": {"timing": _same_cdp_timing()}})
+        recorder.attach_cdp_response({"requestId": "cdp-2", "response": {"timing": _same_cdp_timing()}})
+
+        req = FakeRequest("pw-dup", "http://ex.com/dup", frame=frame, timing=_same_pw_timing())
+        resp = FakeResponse(req, body=b"dup-payload")
+        recorder.handle_request(req, "page-001")
+        recorder.handle_response(resp)
+        # Neither CDP candidate was popped/cross-wired
+        assert "cdp-1" in recorder.pending_cdp
+        assert "cdp-2" in recorder.pending_cdp
+        assert recorder.active_transactions == {}
+
+        # Even if one CDP record disappears before requestfinished, stashed ambiguity stays intact
+        recorder.pending_cdp.pop("cdp-1", None)
+        recorder.handle_request_finished(req)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["correlation_state"] == "AMBIGUOUS_COLLISION"
+        assert row["collision_candidates"] == [1, 2]
+        assert row["body_status"] == BodyStatus.SAVED.value
+        assert row["schema_version"] == SCHEMA_VERSION
+        assert recorder.counters["fingerprint_collisions"] >= 1
+
+
+@pytest.mark.unit
+class TestBodyFinalizationAndStatus:
+    def test_all_three_paths_save_response_bodies(self, isolated_capture_dir, gui_queue):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        # Path 1: CDP responseReceived arrives before Playwright response
+        r1 = FakeRequest("pw-1", "http://ex.com/p1", frame=frame, timing=_same_pw_timing())
+        resp1 = FakeResponse(r1, body=b"path1-bytes")
+        recorder.attach_cdp_request("http://ex.com/p1", "GET", "cdp-p1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_response({"requestId": "cdp-p1", "response": {"timing": _same_cdp_timing()}})
+        recorder.handle_request(r1, "page-001")
+        recorder.handle_response(resp1)
+        recorder.handle_request_finished(r1)
+
+        # Path 2: CDP responseReceived arrives BETWEEN Playwright response and requestfinished
+        r2 = FakeRequest("pw-2", "http://ex.com/p2", frame=frame, timing=_same_pw_timing())
+        resp2 = FakeResponse(r2, body=b"path2-bytes")
+        recorder.attach_cdp_request("http://ex.com/p2", "GET", "cdp-p2", {}, {"frameId": "F1"}, "page-001")
+        recorder.handle_request(r2, "page-001")
+        recorder.handle_response(resp2)
+        recorder.attach_cdp_response({"requestId": "cdp-p2", "response": {"timing": _same_cdp_timing()}})
+        recorder.handle_request_finished(r2)
+
+        # Path 3: PLAYWRIGHT_ONLY (no timing proof)
+        r3 = FakeRequest("pw-3", "http://ex.com/p3", frame=frame, timing=None)
+        resp3 = FakeResponse(r3, body=b"path3-bytes")
+        recorder.handle_request(r3, "page-001")
+        recorder.handle_response(resp3)
+        recorder.handle_request_finished(r3)
+
+        rows = {r["url"]: r for r in _read_manifest(storage)}
+        for url, expected in (
+            ("http://ex.com/p1", b"path1-bytes"),
+            ("http://ex.com/p2", b"path2-bytes"),
+            ("http://ex.com/p3", b"path3-bytes"),
+        ):
+            row = rows[url]
+            assert row["body_status"] == BodyStatus.SAVED.value
+            assert row["error"] is None
+            assert row["resource"] is not None
+            saved_path = os.path.join(storage.capture_dir, row["resource"]["file_path"])
+            with open(saved_path, "rb") as fh:
+                assert fh.read() == expected
+        assert rows["http://ex.com/p1"]["correlation_state"] == "CDP_CORRELATED"
+        assert rows["http://ex.com/p2"]["correlation_state"] == "CDP_CORRELATED"
+        assert rows["http://ex.com/p3"]["correlation_state"] == "PLAYWRIGHT_ONLY"
+
+    @pytest.mark.parametrize(
+        "method,status,body,body_error,expected_status,expect_error",
+        [
+            ("GET", 200, b"", None, BodyStatus.EMPTY.value, None),
+            ("HEAD", 200, b"", None, BodyStatus.NOT_APPLICABLE.value, None),
+            ("GET", 204, b"", None, BodyStatus.NOT_APPLICABLE.value, None),
+            ("GET", 304, b"", None, BodyStatus.NOT_APPLICABLE.value, None),
+            ("GET", 302, b"", None, BodyStatus.NOT_APPLICABLE.value, None),
+            ("GET", 200, b"", RuntimeError("evicted"), BodyStatus.UNAVAILABLE.value, "Body unavailable"),
+        ],
+    )
+    def test_body_status_semantics(
+        self,
+        isolated_capture_dir,
+        gui_queue,
+        method,
+        status,
+        body,
+        body_error,
+        expected_status,
+        expect_error,
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        req = FakeRequest("pw-bs", f"http://ex.com/{method}-{status}", method=method, frame=frame)
+        resp = FakeResponse(req, status=status, body=body, body_error=body_error)
+        recorder.handle_request(req, "page-001")
+        recorder.handle_response(resp)
+        recorder.handle_request_finished(req)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        assert rows[0]["body_status"] == expected_status
+        assert rows[0]["error"] == expect_error
+
+
+@pytest.mark.unit
+class TestFailureGroupsAndPostDataSha256:
+    def test_failure_group_pairs_symmetrically_and_does_not_collapse_retries(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        # Pair 1: CDP then PW (with #fragment stripped during normalization)
+        recorder.attach_cdp_request("http://ex.com/flaky#one", "GET", "cdp-f1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_loading_finished("cdp-f1", error="net::ERR_CONNECTION_RESET")
+        pw1 = FakeRequest("pw-f1", "http://ex.com/flaky#two", frame=frame, failure="net::ERR_CONNECTION_RESET")
+        recorder.handle_request(pw1, "page-001")
+        recorder.handle_request_failed(pw1)
+
+        # Pair 2: PW then CDP for a second distinct retry on the same URL
+        pw2 = FakeRequest("pw-f2", "http://ex.com/flaky", frame=frame, failure="net::ERR_ABORTED")
+        recorder.handle_request(pw2, "page-001")
+        recorder.handle_request_failed(pw2)
+        recorder.attach_cdp_request("http://ex.com/flaky", "GET", "cdp-f2", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_loading_finished("cdp-f2", error="net::ERR_ABORTED")
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 4
+        assert rows[0]["failure_group_id"] == rows[1]["failure_group_id"]
+        assert rows[0]["failure_ambiguity"] is False
+        assert rows[1]["failure_ambiguity"] is False
+
+        assert rows[2]["failure_group_id"] == rows[3]["failure_group_id"]
+        assert rows[2]["failure_group_id"] != rows[0]["failure_group_id"]
+        assert rows[2]["failure_ambiguity"] is False
+        assert rows[3]["failure_ambiguity"] is False
+
+    def test_failure_group_sets_ambiguity_when_multiple_unpaired_siblings_exist(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        recorder.attach_cdp_request("http://ex.com/burst", "POST", "cdp-b1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_loading_finished("cdp-b1", error="net::ERR_FAILED")
+        recorder.attach_cdp_request("http://ex.com/burst", "POST", "cdp-b2", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_loading_finished("cdp-b2", error="net::ERR_FAILED")
+
+        pw_b = FakeRequest("pw-b1", "http://ex.com/burst", method="POST", frame=frame, failure="net::ERR_FAILED")
+        recorder.handle_request(pw_b, "page-001")
+        recorder.handle_request_failed(pw_b)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 3
+        assert rows[2]["failure_ambiguity"] is True
+        assert rows[2]["failure_group_id"] == rows[0]["failure_group_id"]
+
+    def test_post_data_sha256_uses_exact_raw_bytes_and_schema_version_2(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        raw_payload = b"\x00\x01binary-body\xff\xfe"
+
+        req = FakeRequest(
+            "pw-post",
+            "http://ex.com/upload",
+            method="POST",
+            frame=frame,
+            post_data=None,
+            post_data_buffer=raw_payload,
+        )
+        req._response = FakeResponse(req, body=b"ok")
+        recorder.handle_request(req, "page-001")
+        recorder.handle_request_finished(req)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["schema_version"] == 2
+        assert row["post_data_sha256"] == hashlib.sha256(raw_payload).hexdigest()
+        assert row["post_data_file"] is not None
