@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 current_phase: 01
 current_phase_name: Capture Contract, Lifecycle & Test Bootstrap
 status: executing
-stopped_at: Completed 01-01-PLAN.md
-last_updated: "2026-12-23T05:38:26.622Z"
+stopped_at: Completed 01-02-PLAN.md
+last_updated: "2026-12-23T05:42:50.270Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 01 execution started
-state_head: b730b298dd1f3b78daf3e238b27a52302eb1247c
+state_head: 6cd0103d31614b6a16c6c1bf8a26767fbbe614d8
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 4
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -28,7 +28,7 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 ## Current Position
 
 Phase: 01 (Capture Contract, Lifecycle & Test Bootstrap) — EXECUTING
-Plan: 2 of 4
+Plan: 3 of 4
 Status: Ready to execute
 Last activity: 2026-12-23 — Phase 01 execution started
 
@@ -55,6 +55,7 @@ Progress: [░░░░░░░░░░] 0%
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 01 P01 | 1min | 2 tasks | 4 files |
+| Phase 01 P02 | 3min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -71,6 +72,9 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Roadmap]: Full unredacted capture preserved intentionally; unrelated `gcode` / `gemini_code/` / `tests/` / `pyproject.toml` files remain untouched.
 - [Phase 01]: Pinned pytest-timeout==2.4.0 (latest PyPI release) instead of non-existent 2.5.0 with timeout_method=thread for Windows safety
 - [Phase 01]: Isolated Browser Recorder tests via pytest -c pytest-recorder.ini and recorder_tests/ with no root pytest.ini or recorder_tests/__init__.py
+- [Phase 01]: Stripped leading/trailing spaces and dots before and after regex substitution in sanitize_filename_component() so trailing spaces do not shield dots
+- [Phase 01]: Kept max_resource_size policy skips out of _record_write_result() so oversized payloads do not pollute storage_errors or flip has_required_write_failure
+- [Phase 01]: Returned fresh SessionFinalizeResult copies on both initial and repeat finalize() calls to prevent callers mutating cached idempotent state
 
 ### Pending Todos
 
@@ -89,6 +93,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-23T05:38:26.568Z
-Stopped at: Completed 01-01-PLAN.md
+Last session: 2026-12-23T05:42:50.215Z
+Stopped at: Completed 01-02-PLAN.md
 Resume file: None

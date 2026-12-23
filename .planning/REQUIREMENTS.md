@@ -26,7 +26,7 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 
 ### Capture Safety, Storage, CLI & GUI (`SAF`)
 
-- [ ] **SAF-01** *(S1)*: Generate collision-proof session directory IDs using microseconds + UUID with `exist_ok=False`, refusing to reinitialize or truncate an existing capture directory.
+- [x] **SAF-01** *(S1)*: Generate collision-proof session directory IDs using microseconds + UUID with `exist_ok=False`, refusing to reinitialize or truncate an existing capture directory.
 - [ ] **SAF-02** *(S2)*: Enforce size limits before unbounded RAM accumulation via preflight `Content-Length`/`encodedDataLength` cutoff, post-read response cap, explicit request-body cap, chunked worker disk write/hash, and path/ID sanitization.
 - [ ] **SAF-03** *(S3)*: Persist WebSocket frames incrementally to disk and drop unbounded in-memory `WebSocketState.frames` retention (`O(1)` memory per connection).
 - [ ] **SAF-04** *(S4)*: Separate `control_queue` (low-volume lifecycle), bounded `ui_event_queue` (`maxsize=4096` with drop counter in GUI; `None` null sink in CLI), and bounded `command_queue` (`maxsize=8192`); replace O(N) GUI Treeview eviction with O(1) `deque`.
@@ -34,7 +34,7 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 - [ ] **SAF-06** *(S6)*: Enforce capture-root containment in `replay/loader.py` `resolve_path` via pre-join Windows syntactic rejection (`""`, `\x00`, absolute, drive-relative, UNC, leading slashes, `..`) plus `Path.resolve(strict=False).is_relative_to(base_real)`.
 - [ ] **SAF-07** *(S7)*: Fix CLI startup failure cleanup, validate `--duration` (`isfinite` and `>= 0`), wrap execution in `try/finally`, fix `duration.total_seconds()` 24h wrap, remove `print("DEBUG: ...")` stdout leaks in `browser_manager.py`, and route Stop/CLI through a single idempotent `finalize_capture_session()` owner.
 - [ ] **SAF-08** *(S8)*: Make Tkinter Stop and New Session non-blocking by offloading stop/flush wait off the Tk thread while gating `new_session()` on full drain + thread exit and keeping cookie snapshots on the Playwright thread via `command_queue`.
-- [ ] **SAF-09** *(S9)*: Restrict `determine_extension` to strict `^\.[a-z0-9]{1,9}$` allowlist on both URL suffix and MIME-guessed extensions with `.bin` fallback and Windows reserved-name safety.
+- [x] **SAF-09** *(S9)*: Restrict `determine_extension` to strict `^\.[a-z0-9]{1,9}$` allowlist on both URL suffix and MIME-guessed extensions with `.bin` fallback and Windows reserved-name safety.
 - [ ] **SAF-10** *(S10)*: Raise `requirements.txt` floor to `playwright>=1.60.0,<1.66` (for `no_defaults=True`) and lock `playwright==1.65.2` + `greenlet==3.5.6` in `requirements.lock`.
 - [ ] **SAF-11** *(S11)*: Add `.github/workflows/ci.yml` running `recorder_tests/` via `pytest -c pytest-recorder.ini` on `windows-latest` (Python `3.10` and `3.12`, `playwright install chromium` without `--with-deps` on Windows, `timeout-minutes: 20`).
 
@@ -101,7 +101,7 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | REC-12 | Phase 1 | Pending |
 | REC-13 | Phase 4 | Pending |
 | REC-14 | Phase 1 | Pending |
-| SAF-01 | Phase 1 | Pending |
+| SAF-01 | Phase 1 | Complete |
 | SAF-02 | Phase 3 | Pending |
 | SAF-03 | Phase 3 | Pending |
 | SAF-04 | Phase 3 | Pending |
@@ -109,7 +109,7 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | SAF-06 | Phase 2 | Pending |
 | SAF-07 | Phase 1 | Pending |
 | SAF-08 | Phase 3 | Pending |
-| SAF-09 | Phase 1 | Pending |
+| SAF-09 | Phase 1 | Complete |
 | SAF-10 | Phase 5 | Pending |
 | SAF-11 | Phase 5 | Pending |
 | RPL-01 | Phase 2 | Pending |
