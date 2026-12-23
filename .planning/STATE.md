@@ -2,17 +2,17 @@
 gsd_state_version: "1.0"
 current_phase: 01
 current_phase_name: Capture Contract, Lifecycle & Test Bootstrap
-status: executing
-stopped_at: Completed 01-03-PLAN.md
-last_updated: "2026-12-23T05:48:20.687Z"
+status: verifying
+stopped_at: Completed 01-04-PLAN.md
+last_updated: "2026-12-23T05:51:48.431Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 01 execution started
-state_head: ef3df4af342c41bb7d9f50dcde9ec7533b1943b3
+state_head: bf4a0db88dab14c124e1a5e9d89b26d255de6495
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 4
-  completed_plans: 3
+  completed_plans: 4
   percent: 0
 ---
 
@@ -29,7 +29,7 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 
 Phase: 01 (Capture Contract, Lifecycle & Test Bootstrap) — EXECUTING
 Plan: 4 of 4
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-23 — Phase 01 execution started
 
 Progress: [░░░░░░░░░░] 0%
@@ -57,6 +57,7 @@ Progress: [░░░░░░░░░░] 0%
 | Phase 01 P01 | 1min | 2 tasks | 4 files |
 | Phase 01 P02 | 3min | 3 tasks | 5 files |
 | Phase 01 P03 | 4min | 3 tasks | 4 files |
+| Phase 01 P04 | 2min | 3 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -78,6 +79,9 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Phase 01]: Returned fresh SessionFinalizeResult copies on both initial and repeat finalize() calls to prevent callers mutating cached idempotent state
 - [Phase 01]: Preserved self.recorded_hosts WIP tracking; cleared only on start_recording(), seal_and_flush(), and prepare_next_session() (never in begin_drain()) so finalize_capture_session() stops/joins BrowserManager while recorded_hosts is still intact
 - [Phase 01]: Guarded txn.error = 'Body unavailable' strictly by txn.body_status == BodyStatus.UNAVAILABLE.value and unified Path 1/2/3 off-lock via _finalize_response_body()
+- [Phase 01]: Kept frame_registry.map_frame() pre-gate before can_admit_new() in BrowserManager._handle_navigation_event so IDLE tabs retain CDP frameId mappings
+- [Phase 01]: Preserved all uncommitted main_chrome, no_defaults=True, recorded_hosts, mode-selector, and debug-banner WIP hunks across browser_manager.py, record_cli.py, and gui.py
+- [Phase 01]: Wrapped StorageManager initialization in record_cli.py with except OSError returning exit code 3 and mirrored explicit AppConfig onto config.config until Phase 4 (REC-13)
 
 ### Pending Todos
 
@@ -96,6 +100,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-23T05:48:20.631Z
-Stopped at: Completed 01-03-PLAN.md
+Last session: 2026-12-23T05:51:48.374Z
+Stopped at: Completed 01-04-PLAN.md
 Resume file: None

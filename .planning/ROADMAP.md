@@ -40,11 +40,11 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   - Lands all on-disk schema additions (`schema_version=2`, `body_status`, `failure_group_id`, `post_data_sha256`) together so Phase 2 never revises the format a second time.
   - Adds non-breaking optional `cfg: Optional[AppConfig] = None` constructor injection (full flag audit completed under `REC-13` in Phase 4).
   - Keeps drain timeouts configurable so existing fast unit tests (e.g., `test_stop_recording_preserves_frame_mapping_while_flushing_pending_pw`) stay fast, and preserves uncommitted `main_chrome`/`recorded_hosts` behavior.
-**Plans**: 3/4 plans executed
+**Plans**: 4/4 plans executed
 - [x] 01-01-PLAN.md
 - [x] 01-02-PLAN.md
 - [x] 01-03-PLAN.md
-- [ ] 01-04-PLAN.md
+- [x] 01-04-PLAN.md
 
 ### Phase 2: Replay Truthfulness, Strict Isolation & Path Safety
 **Goal**: Offline Strict Mock Mode replay prevents path traversal and live network escapes, matches and dispatches transactions strictly without silent coercion, streams manifests within memory bounds, and reports `PASS` only when replay was genuinely complete and isolated.
@@ -104,7 +104,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Capture Contract, Lifecycle & Test Bootstrap | 3/4 | In Progress | - |
+| 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | In Progress | - |
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 0/TBD | Not started | - |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0/TBD | Not started | - |
 | 4. Capture Completeness, Cleanup & Honest Config | 0/TBD | Not started | - |
