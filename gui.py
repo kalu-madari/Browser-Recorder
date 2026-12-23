@@ -389,7 +389,8 @@ class AppGUI:
             
     def update_stats(self):
         if self.storage:
-            s = self.storage.stats
+            with self.storage.lock:
+                s = dict(self.storage.stats)
             mb_saved = s['bytes_saved'] / (1024 * 1024)
             txt = (f"Requests: {s['requests']:<8} Responses: {s['responses']:<8} Failed: {s['failed']:<8} Saved Data: {mb_saved:.2f} MB\n"
                    f"HTML: {s['html']:<12} JS: {s['js']:<15} CSS: {s['css']:<14} JSON: {s['json']:<12}\n"
