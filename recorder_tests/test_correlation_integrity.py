@@ -480,16 +480,13 @@ class TestFailureGroupsAndPostDataSha256:
         frame = FakeFrame("f1", page)
 
         recorder.attach_cdp_request("http://ex.com/dup-resp", "GET", "cdp-r1", {}, {"frameId": "F1"}, "page-001")
-        recorder.attach_cdp_response({"requestId": "cdp-r1", "response": {"timing": _same_cdp_timing()}})
         recorder.attach_cdp_request("http://ex.com/dup-resp", "GET", "cdp-r2", {}, {"frameId": "F1"}, "page-001")
-        recorder.attach_cdp_response({"requestId": "cdp-r2", "response": {"timing": _same_cdp_timing()}})
 
         req = FakeRequest("pw-dup-resp", "http://ex.com/dup-resp", frame=frame, timing=_same_pw_timing())
         resp = FakeResponse(req, body=b"first")
         recorder.handle_request(req, "page-001")
 
-        # Correlate against cdp-r1 (actually make timings distinct so first matches uniquely)
-        recorder.cdp_timing_fps.clear()
+        # Register only cdp-r1 first so the initial handle_response correlates uniquely
         recorder.attach_cdp_response({"requestId": "cdp-r1", "response": {"timing": _same_cdp_timing()}})
         recorder.handle_response(resp)
         assert len(recorder.active_transactions) == 1

@@ -9,7 +9,7 @@ import pytest
 
 from conftest import FakeFrame, FakePage, FakeRequest, FakeResponse
 from config import AppConfig
-from models import CaptureState
+from models import CaptureState, StorageWriteResult
 from network_recorder import NetworkRecorder, finalize_capture_session
 from storage import StorageManager
 
@@ -330,14 +330,24 @@ class TestCaptureStateMachine:
         req_bodies_dir = os.path.join(storage.capture_dir, "request_bodies")
         assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []
 
-        # Also verify WS frame rejects admission when transitioning to DRAINING/SEALED
+        # Also verify WS frame rechecks state under lock when begin_drain() races
+        # mid-handler inside the off-lock save_websocket_frame() call.
         recorder2, storage2, _ = _make_recorder(isolated_capture_dir, gui_queue)
         recorder2.start_recording()
         recorder2.attach_cdp_websocket("ws://race.test/ws2", "ws-race-2", "page-001", {})
-        recorder2.begin_drain()
+        hook_called = []
+
+        def _racing_save_ws_frame(request_id, seq, raw_bytes, is_text):
+            hook_called.append(True)
+            recorder2.begin_drain()
+            return StorageWriteResult(ok=True, path="websocket/fake.bin", required=False)
+
+        storage2.save_websocket_frame = _racing_save_ws_frame
         recorder2.attach_cdp_websocket_frame(
             "ws-race-2", "received", {"opcode": 1, "payloadData": "x" * 1200}
         )
+        assert hook_called == [True]
+        assert recorder2.state == CaptureState.DRAINING
         assert recorder2.active_websockets["ws-race-2"].frames == []
         ws_dir = os.path.join(storage2.capture_dir, "websocket")
         assert not os.path.exists(ws_dir) or os.listdir(ws_dir) == []
