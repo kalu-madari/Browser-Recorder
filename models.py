@@ -157,6 +157,7 @@ class TransactionState:
 class GUIEvent:
     type: str # "STARTED", "UPDATED", "COMPLETED", "FAILED"
     transaction: TransactionState
+    body_size: Optional[int] = None
 
 @dataclass
 class DOMSnapshotRecord:

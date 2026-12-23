@@ -453,6 +453,12 @@ class NetworkRecorder:
         # Sequence numbers with an accepted stage_resource task in flight
         self._staged_body_seqs: set = set()
 
+        # Response body byte sizes captured on read so GUIEvent(COMPLETED) shows Size
+        self._response_body_sizes: Dict[int, int] = {}
+
+        # Count of popped transactions / page-close flushes currently finalizing off-lock
+        self._inflight_submissions: int = 0
+
         # Navigation correlation: CDP loaderId -> sequence number of document request
         self.loader_to_seq: Dict[str, int] = {}
 
@@ -519,19 +525,23 @@ class NetworkRecorder:
                 q.put_nowait(ev)
                 return
             except queue.Full:
+                evicted = False
                 if attempt == 0:
                     try:
                         q.get_nowait()
+                        evicted = True
                     except queue.Empty:
                         pass
-                with self.lock:
-                    self.counters["dropped_ui_events"] += 1
+                if evicted or attempt == 1:
+                    with self.lock:
+                        self.counters["dropped_ui_events"] += 1
 
     def submit_storage_task(
         self,
         task: WriteTask,
         *,
         block_timeout: Optional[float] = None,
+        record_drop: bool = True,
     ) -> SubmitResult:
         """Submit a storage write task onto the single-consumer PersistenceWorker."""
         with self.lock:
@@ -545,7 +555,9 @@ class NetworkRecorder:
                     required=True,
                 )
             return SubmitResult(accepted=False, reason="CLOSED")
-        return worker.submit(task, block_timeout=block_timeout)
+        if record_drop:
+            return worker.submit(task, block_timeout=block_timeout)
+        return worker.submit(task, block_timeout=block_timeout, record_drop=False)
 
     def flush_persistence(self, timeout: float = 10.0) -> bool:
         """Flush all previously queued tasks on PersistenceWorker."""
@@ -630,7 +642,12 @@ class NetworkRecorder:
         start_wait = time.monotonic()
         while True:
             with self.lock:
-                if not self.active_transactions and not self.pending_cdp and not self.pending_pw:
+                if (
+                    not self.active_transactions
+                    and not self.pending_cdp
+                    and not self.pending_pw
+                    and self._inflight_submissions == 0
+                ):
                     return True
             remaining = wait_limit - (time.monotonic() - start_wait)
             if remaining <= 0:
@@ -650,13 +667,17 @@ class NetworkRecorder:
             # Flush in-flight CDP_CORRELATED transactions (requestfinished never arrived)
             for txn in list(self.active_transactions.values()):
                 if not txn.finalized:
-                    if txn.body_status == BodyStatus.PENDING.value:
+                    if (
+                        txn.body_status == BodyStatus.PENDING.value
+                        and txn.sequence not in self._staged_body_seqs
+                    ):
                         txn.body_status = BodyStatus.UNAVAILABLE.value
                     txn.error = "INCOMPLETE (Recording stopped before requestfinished)"
                     txn.completed = True
                     txn.completion_time = datetime.now().isoformat()
                     txn.finalized = True
                     self._staged_body_seqs.discard(txn.sequence)
+                    self._response_body_sizes.pop(txn.sequence, None)
                     if storage:
                         snap = _snapshot_txn(txn)
                         tasks_to_submit.append(
@@ -754,6 +775,7 @@ class NetworkRecorder:
             self._finalized_pw_ids.clear()
             self._cdp_encoded_lengths.clear()
             self._staged_body_seqs.clear()
+            self._response_body_sizes.clear()
 
             # Finalize open websockets (immutable snapshots, off-lock submission)
             for ws_id, ws_state in list(self.active_websockets.items()):
@@ -817,34 +839,42 @@ class NetworkRecorder:
             new_worker = PersistenceWorker(new_storage, cfg=self.cfg)
             new_worker.start()
 
+        bad_state: Optional[str] = None
         with self.lock:
             if self._state not in (CaptureState.IDLE, CaptureState.SEALED):
-                raise RuntimeError(
-                    f"Cannot prepare_next_session() from state {self._state.value}; seal first."
-                )
-            self.storage = new_storage
-            self.persistence_worker = new_worker
-            self.seq_counter = 0
-            self._pw_id_counter = 0
-            self._pw_req_ids = weakref.WeakKeyDictionary()
-            self.pending_cdp.clear()
-            self.pending_pw.clear()
-            self.cdp_timing_fps.clear()
-            self.active_transactions.clear()
-            self.pw_to_active.clear()
-            self._finalized_pw_ids.clear()
-            self._cdp_encoded_lengths.clear()
-            self._staged_body_seqs.clear()
-            self.loader_to_seq.clear()
-            self.active_websockets.clear()
-            self.recorded_hosts.clear()
-            self._recent_failures.clear()
-            self._oversize_ws_frames = 0
-            self._oversize_response_bodies = 0
-            for key in self.counters:
-                self.counters[key] = 0
-            # Preserve live self.frame_registry across Stop -> Start on same browser (REC-12)
-            self._state = CaptureState.IDLE
+                bad_state = self._state.value
+            else:
+                self.storage = new_storage
+                self.persistence_worker = new_worker
+                self.seq_counter = 0
+                self._pw_id_counter = 0
+                self._pw_req_ids = weakref.WeakKeyDictionary()
+                self.pending_cdp.clear()
+                self.pending_pw.clear()
+                self.cdp_timing_fps.clear()
+                self.active_transactions.clear()
+                self.pw_to_active.clear()
+                self._finalized_pw_ids.clear()
+                self._cdp_encoded_lengths.clear()
+                self._staged_body_seqs.clear()
+                self._response_body_sizes.clear()
+                self._inflight_submissions = 0
+                self.loader_to_seq.clear()
+                self.active_websockets.clear()
+                self.recorded_hosts.clear()
+                self._recent_failures.clear()
+                self._oversize_ws_frames = 0
+                self._oversize_response_bodies = 0
+                for key in self.counters:
+                    self.counters[key] = 0
+                # Preserve live self.frame_registry across Stop -> Start on same browser (REC-12)
+                self._state = CaptureState.IDLE
+        if bad_state is not None:
+            if new_worker is not None:
+                new_worker.drain_and_stop(timeout=5.0)
+            raise RuntimeError(
+                f"Cannot prepare_next_session() from state {bad_state}; seal first."
+            )
 
     
     def handle_page_close(self, page_id: str):
@@ -871,13 +901,17 @@ class NetworkRecorder:
                         if mapped_cdp_id == cdp_id:
                             del self.pw_to_active[mapped_pw_id]
                     if not txn.finalized:
-                        if txn.body_status == BodyStatus.PENDING.value:
+                        if (
+                            txn.body_status == BodyStatus.PENDING.value
+                            and txn.sequence not in self._staged_body_seqs
+                        ):
                             txn.body_status = BodyStatus.UNAVAILABLE.value
                         txn.error = "INCOMPLETE (Page Closed)"
                         txn.completed = True
                         txn.completion_time = datetime.now().isoformat()
                         txn.finalized = True
                         self._staged_body_seqs.discard(txn.sequence)
+                        self._response_body_sizes.pop(txn.sequence, None)
                         if storage:
                             snap = _snapshot_txn(txn)
                             tasks_to_submit.append(
@@ -913,9 +947,16 @@ class NetworkRecorder:
                         )
                     del self.active_websockets[ws_id]
             self.frame_registry.handle_page_close(page_id)
+            if tasks_to_submit:
+                self._inflight_submissions += 1
 
-        for task in tasks_to_submit:
-            self.submit_storage_task(task)
+        if tasks_to_submit:
+            try:
+                for task in tasks_to_submit:
+                    self.submit_storage_task(task)
+            finally:
+                with self.lock:
+                    self._inflight_submissions = max(0, self._inflight_submissions - 1)
 
     def stop_recording(
         self,
@@ -1115,6 +1156,7 @@ class NetworkRecorder:
             status = BodyStatus.SKIPPED_QUEUE_OVERFLOW.value
         with self.lock:
             self.counters["dropped_bodies"] += 1
+            self.counters["dropped_request_bodies"] += 1
             worker = self.persistence_worker
         if worker is not None:
             worker.mark_req_body_status(rel_path, status)
@@ -1233,6 +1275,7 @@ class NetworkRecorder:
                 return
             if res.accepted:
                 self._staged_body_seqs.add(txn.sequence)
+                self._response_body_sizes[txn.sequence] = len(body)
             elif res.reason == "TOO_LARGE":
                 txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
                 self.counters["dropped_bodies"] += 1
@@ -1259,10 +1302,14 @@ class NetworkRecorder:
                 if length >= 0:
                     with self.lock:
                         if self._state in (CaptureState.RECORDING, CaptureState.DRAINING):
-                            self._cdp_encoded_lengths[request_id] = length
-                            cdp_rec = self.pending_cdp.get(request_id)
-                            if cdp_rec is not None:
-                                cdp_rec.encoded_data_length = length
+                            if (
+                                request_id in self.pending_cdp
+                                or request_id in self.active_transactions
+                            ):
+                                self._cdp_encoded_lengths[request_id] = length
+                                cdp_rec = self.pending_cdp.get(request_id)
+                                if cdp_rec is not None:
+                                    cdp_rec.encoded_data_length = length
             return
 
         txn: Optional[TransactionState] = None
@@ -1273,6 +1320,7 @@ class NetworkRecorder:
                 pass
             else:
                 return
+            self._cdp_encoded_lengths.pop(request_id, None)
             cdp_rec = self.pending_cdp.pop(request_id, None)
             if cdp_rec:
                 gid, is_amb = self._assign_failure_group(
@@ -1306,9 +1354,14 @@ class NetworkRecorder:
                 )
                 txn.completed = True
                 txn.completion_time = datetime.now().isoformat()
+                self._inflight_submissions += 1
 
         if txn is not None:
-            self._finalize_txn(txn)
+            try:
+                self._finalize_txn(txn)
+            finally:
+                with self.lock:
+                    self._inflight_submissions = max(0, self._inflight_submissions - 1)
 
     def attach_cdp_response(self, event: dict):
         """
@@ -1767,44 +1820,49 @@ class NetworkRecorder:
             if txn is not None:
                 body_already_staged = txn.sequence in self._staged_body_seqs
                 self._mark_pw_finalized(pw_id)
+                self._inflight_submissions += 1
 
         if txn is None:
             return
 
-        if used_fallback_body:
-            self._persist_fallback_request_body(txn, pw_id, raw_post)
+        try:
+            if used_fallback_body:
+                self._persist_fallback_request_body(txn, pw_id, raw_post)
 
-        # Shared off-lock response lookup and body finalization for Path 1, Path 2, and Path 3
-        if (
-            not body_already_staged
-            and response_obj_for_body is None
-            and txn.body_status == BodyStatus.PENDING.value
-        ):
-            try:
-                response_obj_for_body = request.response()
-            except Exception:
-                response_obj_for_body = None
-            if response_obj_for_body is not None and txn.status is None:
+            # Shared off-lock response lookup and body finalization for Path 1, Path 2, and Path 3
+            if (
+                not body_already_staged
+                and response_obj_for_body is None
+                and txn.body_status == BodyStatus.PENDING.value
+            ):
                 try:
-                    resp_headers = dict(response_obj_for_body.headers)
-                    txn.status = response_obj_for_body.status
-                    txn.status_text = response_obj_for_body.status_text
-                    txn.response_headers = resp_headers
-                    txn.content_type = resp_headers.get("content-type", "")
+                    response_obj_for_body = request.response()
                 except Exception:
-                    pass
+                    response_obj_for_body = None
+                if response_obj_for_body is not None and txn.status is None:
+                    try:
+                        resp_headers = dict(response_obj_for_body.headers)
+                        txn.status = response_obj_for_body.status
+                        txn.status_text = response_obj_for_body.status_text
+                        txn.response_headers = resp_headers
+                        txn.content_type = resp_headers.get("content-type", "")
+                    except Exception:
+                        pass
 
-        txn.response_time = txn.response_time or ts
-        txn.completed = True
-        txn.completion_time = ts
+            txn.response_time = txn.response_time or ts
+            txn.completed = True
+            txn.completion_time = ts
 
-        if not body_already_staged:
-            self._finalize_response_body(txn, response_obj_for_body)
+            if not body_already_staged:
+                self._finalize_response_body(txn, response_obj_for_body)
 
-        if not txn.error and txn.body_status == BodyStatus.UNAVAILABLE.value:
-            txn.error = "Body unavailable"
+            if not txn.error and txn.body_status == BodyStatus.UNAVAILABLE.value:
+                txn.error = "Body unavailable"
 
-        self._finalize_txn(txn)
+            self._finalize_txn(txn)
+        finally:
+            with self.lock:
+                self._inflight_submissions = max(0, self._inflight_submissions - 1)
 
     def handle_request_failed(self, request):
         """
@@ -1996,67 +2054,72 @@ class NetworkRecorder:
 
             if txn is not None:
                 self._mark_pw_finalized(pw_id)
+                self._inflight_submissions += 1
 
         if txn is None:
             return
 
-        if used_fallback_body:
-            self._persist_fallback_request_body(txn, pw_id, raw_post)
+        try:
+            if used_fallback_body:
+                self._persist_fallback_request_body(txn, pw_id, raw_post)
 
-        txn.completed = True
-        txn.completion_time = ts
-        if txn.correlation_state in ("CDP_CORRELATED", "FINALIZED", None):
-            txn.correlation_state = "FAILED_CORRELATED"
-        elif txn.correlation_state == "PLAYWRIGHT_ONLY":
-            txn.correlation_state = "PLAYWRIGHT_ONLY_FAILED"
-            
-        txn.error = failure_reason
-        if txn.body_status == BodyStatus.PENDING.value:
-            txn.body_status = BodyStatus.NOT_APPLICABLE.value
+            txn.completed = True
+            txn.completion_time = ts
+            if txn.correlation_state in ("CDP_CORRELATED", "FINALIZED", None):
+                txn.correlation_state = "FAILED_CORRELATED"
+            elif txn.correlation_state == "PLAYWRIGHT_ONLY":
+                txn.correlation_state = "PLAYWRIGHT_ONLY_FAILED"
+                
+            txn.error = failure_reason
+            if txn.body_status == BodyStatus.PENDING.value:
+                txn.body_status = BodyStatus.NOT_APPLICABLE.value
 
-        self._finalize_txn(txn)
+            self._finalize_txn(txn)
 
-        # Navigation failure bookkeeping
-        if request.is_navigation_request():
-            from models import NavigationRecord
-            req_frame = getattr(request, "frame", None)
-            frame_id = "unknown"
-            if req_frame is not None:
-                try:
-                    main_frame = req_frame.page.main_frame if req_frame.page else None
-                except Exception:
-                    main_frame = None
-                frame_id = (
-                    "main"
-                    if req_frame == main_frame
-                    else (req_frame.name or f"frame-{id(req_frame)}")
-                )
-            nav_id = f"nav_fail_{txn.sequence:06d}"
-            nav_record = NavigationRecord(
-                navigation_id=nav_id,
-                page_id=txn.page_id,
-                frame_id=frame_id,
-                timestamp=ts,
-                from_url=None,
-                to_url=request.url,
-                type="document_navigation",
-                reason="Navigation",
-                status=None,
-                success=False,
-                document_request_sequence=txn.sequence,
-                dom_snapshot_id=None,
-                error=failure_reason,
-            )
-            if self.storage:
-                self.submit_storage_task(
-                    WriteTask(
-                        kind="navigation",
-                        payload=nav_record,
-                        estimated_bytes=512,
-                        required=True,
-                        seq=txn.sequence,
+            # Navigation failure bookkeeping
+            if request.is_navigation_request():
+                from models import NavigationRecord
+                req_frame = getattr(request, "frame", None)
+                frame_id = "unknown"
+                if req_frame is not None:
+                    try:
+                        main_frame = req_frame.page.main_frame if req_frame.page else None
+                    except Exception:
+                        main_frame = None
+                    frame_id = (
+                        "main"
+                        if req_frame == main_frame
+                        else (req_frame.name or f"frame-{id(req_frame)}")
                     )
+                nav_id = f"nav_fail_{txn.sequence:06d}"
+                nav_record = NavigationRecord(
+                    navigation_id=nav_id,
+                    page_id=txn.page_id,
+                    frame_id=frame_id,
+                    timestamp=ts,
+                    from_url=None,
+                    to_url=request.url,
+                    type="document_navigation",
+                    reason="Navigation",
+                    status=None,
+                    success=False,
+                    document_request_sequence=txn.sequence,
+                    dom_snapshot_id=None,
+                    error=failure_reason,
                 )
+                if self.storage:
+                    self.submit_storage_task(
+                        WriteTask(
+                            kind="navigation",
+                            payload=nav_record,
+                            estimated_bytes=512,
+                            required=True,
+                            seq=txn.sequence,
+                        )
+                    )
+        finally:
+            with self.lock:
+                self._inflight_submissions = max(0, self._inflight_submissions - 1)
 
     @staticmethod
     def _resolve_page_id(request) -> str:
@@ -2084,6 +2147,7 @@ class NetworkRecorder:
                 return
             txn.finalized = True
             self._staged_body_seqs.discard(txn.sequence)
+            body_size = self._response_body_sizes.pop(txn.sequence, None)
             self._cdp_encoded_lengths.pop(txn.id, None)
             if txn.url:
                 host = urlparse(txn.url).hostname
@@ -2104,7 +2168,11 @@ class NetworkRecorder:
             )
         if txn_snap is not None and self.gui_queue is not None:
             self._emit_ui_event(
-                lambda: GUIEvent(type="COMPLETED", transaction=_snapshot_txn(txn_snap))
+                lambda: GUIEvent(
+                    type="COMPLETED",
+                    transaction=_snapshot_txn(txn_snap),
+                    body_size=body_size,
+                )
             )
 
     # -----------------------------------------------------------------------
@@ -2316,28 +2384,31 @@ class NetworkRecorder:
                 )
             )
             if not res.accepted and raw_bytes_for_disk is not None:
-                # Overflow retry: emit metadata-only row with truncated=True
-                frame.truncated = True
-                frame.payload = None
-                frame.payload_file = None
-                with self.lock:
-                    self.counters["dropped_ws_frames"] += 1
-                    live_ws = self.active_websockets.get(request_id)
-                    if live_ws is not None:
-                        live_ws.dropped_frames += 1
-                        retry_snap = _snapshot_ws_state(live_ws)
-                    else:
-                        ws_state_snap.dropped_frames += 1
-                        retry_snap = ws_state_snap
-                self.submit_storage_task(
-                    WriteTask(
-                        kind="ws_frame",
-                        payload=(retry_snap, frame, None, is_text),
-                        estimated_bytes=256,
-                        required=True,
-                        seq=seq,
+                if res.reason in ("QUEUE_OVERFLOW", "TOO_LARGE"):
+                    # Overflow retry: emit metadata-only row with truncated=True
+                    # (worker.dropped_ws_frames was already incremented on the first submit)
+                    frame.truncated = True
+                    frame.payload = None
+                    frame.payload_file = None
+                    with self.lock:
+                        self.counters["dropped_ws_frames"] += 1
+                        live_ws = self.active_websockets.get(request_id)
+                        if live_ws is not None:
+                            live_ws.dropped_frames += 1
+                            retry_snap = _snapshot_ws_state(live_ws)
+                        else:
+                            ws_state_snap.dropped_frames += 1
+                            retry_snap = ws_state_snap
+                    self.submit_storage_task(
+                        WriteTask(
+                            kind="ws_frame",
+                            payload=(retry_snap, frame, None, is_text),
+                            estimated_bytes=256,
+                            required=True,
+                            seq=seq,
+                        ),
+                        record_drop=False,
                     )
-                )
             self._emit_ui_event(
                 lambda: {"type": "WS_UPDATED", "stats": active_ws_count}
             )
@@ -2382,6 +2453,19 @@ def finalize_capture_session(
         browser_manager.snapshot_cookies(timeout=cookie_timeout)
     # 4. Seal recorder, flush orphans, drain PersistenceWorker, and clear per-session sets
     recorder.seal_and_flush()
+    if (
+        target_storage is not None
+        and browser_manager is not None
+        and callable(getattr(browser_manager, "take_command_metrics", None))
+    ):
+        cmd_metrics = browser_manager.take_command_metrics()
+        if cmd_metrics:
+            with target_storage.lock:
+                merged_cmd = {
+                    k: int(target_storage.runtime_metrics.get(k, 0) or 0) + int(v or 0)
+                    for k, v in cmd_metrics.items()
+                }
+            target_storage.update_runtime_metrics(merged_cmd)
     # 5. Idempotent storage finalization
     status_override = (
         "FAILED_STARTUP" if startup_failed else session_status_override

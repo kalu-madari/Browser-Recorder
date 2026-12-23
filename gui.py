@@ -24,7 +24,28 @@ _TERMINAL_CONTROL_STATES = (
 )
 
 
-def _put_control(control_q: Optional[queue.Queue], msg: dict) -> bool:
+_CONTROL_LOCKS: dict = {}
+_CONTROL_LOCKS_GUARD = threading.Lock()
+
+
+def _get_control_lock(control_q: queue.Queue) -> threading.Lock:
+    qid = id(control_q)
+    with _CONTROL_LOCKS_GUARD:
+        lock = _CONTROL_LOCKS.get(qid)
+        if lock is None:
+            lock = threading.Lock()
+            _CONTROL_LOCKS[qid] = lock
+        return lock
+
+
+def _put_control(
+    control_q: Optional[queue.Queue],
+    msg: dict,
+    *,
+    fallback_deque: Optional[deque] = None,
+    fallback_lock: Optional[threading.Lock] = None,
+    control_lock: Optional[threading.Lock] = None,
+) -> bool:
     """Non-blocking emit onto bounded control_queue; preserves terminal states."""
     if control_q is None:
         return False
@@ -32,35 +53,63 @@ def _put_control(control_q: Optional[queue.Queue], msg: dict) -> bool:
         control_q.put_nowait(msg)
         return True
     except queue.Full:
-        evicted = []
-        dropped_non_terminal = False
-        while True:
-            try:
-                item = control_q.get_nowait()
-            except queue.Empty:
-                break
-            if (
-                not dropped_non_terminal
-                and isinstance(item, dict)
-                and item.get("state") not in _TERMINAL_CONTROL_STATES
-            ):
-                dropped_non_terminal = True
-                break
-            evicted.append(item)
-        for item in evicted:
-            try:
-                control_q.put_nowait(item)
-            except queue.Full:
-                break
-        try:
-            control_q.put_nowait(msg)
-            return True
-        except queue.Full:
-            logger.warning(
-                "control_queue full; could not enqueue state %s",
-                msg.get("state") if isinstance(msg, dict) else type(msg).__name__,
+        lock = control_lock if control_lock is not None else _get_control_lock(control_q)
+        overflow_terminals = []
+        sent = False
+        with lock:
+            existing = []
+            while True:
+                try:
+                    existing.append(control_q.get_nowait())
+                except queue.Empty:
+                    break
+            # Drop the oldest non-terminal item while keeping FIFO order of everything else.
+            dropped_idx = next(
+                (
+                    i
+                    for i, item in enumerate(existing)
+                    if isinstance(item, dict)
+                    and item.get("state") not in _TERMINAL_CONTROL_STATES
+                ),
+                None,
             )
-            return False
+            if dropped_idx is not None:
+                del existing[dropped_idx]
+            for item in existing:
+                try:
+                    control_q.put_nowait(item)
+                except queue.Full:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("state") in _TERMINAL_CONTROL_STATES
+                    ):
+                        overflow_terminals.append(item)
+            try:
+                control_q.put_nowait(msg)
+                sent = True
+            except queue.Full:
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("state") in _TERMINAL_CONTROL_STATES
+                ):
+                    overflow_terminals.append(msg)
+        if overflow_terminals:
+            if fallback_deque is not None and fallback_lock is not None:
+                with fallback_lock:
+                    fallback_deque.extend(overflow_terminals)
+                logger.warning(
+                    "control_queue full; latched %d terminal state(s) (latest=%s)",
+                    len(overflow_terminals),
+                    overflow_terminals[-1].get("state"),
+                )
+            else:
+                logger.warning(
+                    "control_queue full; could not enqueue state %s",
+                    overflow_terminals[-1].get("state")
+                    if isinstance(overflow_terminals[-1], dict)
+                    else type(overflow_terminals[-1]).__name__,
+                )
+        return sent
 
 
 class AppGUI:
@@ -90,10 +139,14 @@ class AppGUI:
         
         self.gui_queue = queue.Queue(maxsize=4096)
         self.gui_msg_queue = queue.Queue(maxsize=256)
+        self._control_lock = threading.Lock()
+        self._terminal_control_lock = threading.Lock()
+        self._pending_terminal_msgs = deque()
         self.storage = None
         self.recorder = None
         self.browser_manager = None
         self._last_error = None
+        self._session_gen: int = 0
         self._stopping: bool = False
         self._stop_thread: Optional[threading.Thread] = None
         self._resetting_session: bool = False
@@ -237,6 +290,32 @@ class AppGUI:
         if self.debug_banner.winfo_ismapped():
             self.debug_banner.pack_forget()
         
+    def _clear_tree(self):
+        self._tree_order.clear()
+        self.tree_item_map.clear()
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+    def _emit_control(self, control_q: Optional[queue.Queue], msg: dict) -> bool:
+        return _put_control(
+            control_q,
+            msg,
+            fallback_deque=self._pending_terminal_msgs,
+            fallback_lock=self._terminal_control_lock,
+            control_lock=self._control_lock,
+        )
+
+    def _drain_pending_control_msgs(self) -> list:
+        pending = []
+        with self._terminal_control_lock:
+            if self._pending_terminal_msgs:
+                pending.extend(self._pending_terminal_msgs)
+                self._pending_terminal_msgs.clear()
+        bm = self.browser_manager
+        if bm is not None and callable(getattr(bm, "drain_pending_terminal_states", None)):
+            pending.extend(bm.drain_pending_terminal_states())
+        return pending
+
     def launch_browser(self):
         if self._stopping or self._resetting_session or self._closing:
             return
@@ -245,7 +324,10 @@ class AppGUI:
             return
             
         self._last_error = None
+        self._session_gen += 1
         self._hide_debug_banner()
+        with self._terminal_control_lock:
+            self._pending_terminal_msgs.clear()
         for q in (self.gui_msg_queue, self.gui_queue):
             while True:
                 try:
@@ -276,6 +358,10 @@ class AppGUI:
             return
         if self.recorder:
             if self.recorder.state == CaptureState.SEALED:
+                prev_worker = getattr(self.recorder, "persistence_worker", None)
+                if prev_worker is not None and prev_worker.is_alive():
+                    self.lbl_stats.config(text="Previous session is still flushing; please retry in a moment.")
+                    return
                 try:
                     new_storage = StorageManager(self.dir_var.get())
                 except OSError as exc:
@@ -283,8 +369,10 @@ class AppGUI:
                     self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
                     self.lbl_stats.config(text=f"Error: {self._last_error}")
                     return
+                self._session_gen += 1
                 self.storage = new_storage
                 self.recorder.prepare_next_session(new_storage)
+                self._clear_tree()
             self._last_error = None
             self.recorder.start_recording()
             self.btn_start.config(state=tk.DISABLED)
@@ -316,6 +404,7 @@ class AppGUI:
         browser_manager = self.browser_manager
         storage = self.storage
         control_q = self.gui_msg_queue
+        session_gen = self._session_gen
 
         def _stop_worker():
             res = None
@@ -330,7 +419,7 @@ class AppGUI:
             except Exception as exc:
                 error_text = str(exc)
                 logger.exception("Async stop_recording failed: %s", exc)
-            _put_control(
+            self._emit_control(
                 control_q,
                 {
                     "type": "STATE",
@@ -338,6 +427,8 @@ class AppGUI:
                     "finalize_result": res,
                     "from_browser_exit": from_browser_exit,
                     "error": error_text,
+                    "session_gen": session_gen,
+                    "storage": storage,
                 },
             )
 
@@ -452,6 +543,7 @@ class AppGUI:
             if stop_thread is not None and stop_thread.is_alive():
                 stop_thread.join(timeout=35.0)
             finalize_res = None
+            error_text = None
             if recorder is not None:
                 try:
                     finalize_res = finalize_capture_session(
@@ -462,17 +554,19 @@ class AppGUI:
                         join_timeout=30.0,
                     )
                 except Exception as exc:
+                    error_text = str(exc)
                     logger.exception("New session finalization failed: %s", exc)
             elif browser_manager is not None and browser_manager.is_alive():
                 browser_manager.stop()
                 browser_manager.join(timeout=30.0)
             prev_worker = getattr(recorder, "persistence_worker", None)
-            _put_control(
+            self._emit_control(
                 control_q,
                 {
                     "type": "STATE",
                     "state": "NEW_SESSION_READY",
                     "finalize_result": finalize_res,
+                    "error": error_text,
                     "prev_bm": browser_manager,
                     "prev_worker": prev_worker,
                     "stop_thread": stop_thread,
@@ -487,13 +581,18 @@ class AppGUI:
         prev_browser_manager=None,
         prev_worker=None,
         stop_thread=None,
+        msg_error=None,
     ):
         self._resetting_session = False
         if self._closing:
             return
         self.btn_new_session.config(state=tk.NORMAL)
-        if finalize_res is not None and not finalize_res.ok:
-            err_msg = "; ".join(finalize_res.storage_errors) or "Storage finalization failed"
+        if (finalize_res is not None and not finalize_res.ok) or msg_error:
+            err_msg = (
+                "; ".join(finalize_res.storage_errors)
+                if (finalize_res is not None and finalize_res.storage_errors)
+                else (msg_error or "Storage finalization failed")
+            )
             self._last_error = err_msg
             self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
             self.lbl_stats.config(text=f"Storage error: {self._last_error}")
@@ -513,10 +612,7 @@ class AppGUI:
             return
         self._stopping = False
         self._stop_thread = None
-        self._tree_order.clear()
-        self.tree_item_map.clear()
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        self._clear_tree()
         self.btn_launch.config(state=tk.NORMAL)
         self.cmb_mode.config(state="readonly")
         self.launch_browser()
@@ -524,94 +620,109 @@ class AppGUI:
     def poll_queues(self):
         if self._destroyed:
             return
-        # Poll Browser & coordinator control messages
+        # Poll Browser & coordinator control messages (latched terminal messages first)
+        control_msgs = self._drain_pending_control_msgs()
         try:
             while True:
-                msg = self.gui_msg_queue.get_nowait()
-                if msg["type"] == "STATE":
-                    state = msg["state"]
-                    if state == "READY_TO_DESTROY":
-                        self._finish_destroy()
-                        return
-                    elif state == "RECORDING_STOPPED":
-                        self._stopping = False
-                        self._stop_thread = None
-                        if self._closing or self._resetting_session:
-                            continue
-                        self._handle_recording_stopped(msg)
-                    elif state == "NEW_SESSION_READY":
-                        self._reset_ui_for_new_session(
-                            finalize_res=msg.get("finalize_result"),
-                            prev_browser_manager=msg.get("prev_bm"),
-                            prev_worker=msg.get("prev_worker"),
-                            stop_thread=msg.get("stop_thread"),
-                        )
-                    elif state == "WAITING_FOR_CHROME_DEBUG":
-                        if self._closing or self._resetting_session:
-                            continue
-                        self._show_debug_banner()
-                        self.lbl_browser_status.config(text="Browser: Enable Remote Debugging in Chrome", fg="#e65100")
-                        self.lbl_stats.config(
-                            text=(
-                                "Waiting for Chrome remote debugging...\n"
-                                "Open chrome://inspect/#remote-debugging in Chrome and check 'Allow remote debugging for this browser instance'."
-                            )
-                        )
-                    elif state == "CONNECTING_CHROME":
-                        if self._closing or self._resetting_session:
-                            continue
-                        self._show_debug_banner()
-                        self.lbl_browser_status.config(text="Browser: Click 'Allow' in Chrome...", fg="#ff9800")
-                        self.lbl_stats.config(text="Connecting to Chrome... If Chrome prompts 'Allow remote debugging?', click Allow.")
-                    elif state == "READY":
-                        if self._closing or self._resetting_session:
-                            continue
-                        self._last_error = None
-                        self._hide_debug_banner()
-                        self.lbl_browser_status.config(text="Browser: Running", fg="#4caf50")
-                        if not self._stopping:
-                            self.btn_start.config(state=tk.NORMAL)
-                        if not self.recorder or not self.recorder.recording:
-                            self.lbl_stats.config(text="Browser attached and ready. Click 'Start Recording' to capture traffic.")
-                    elif state == "ERROR":
-                        self._hide_debug_banner()
-                        if self._closing:
-                            continue
-                        self._last_error = msg.get("error") or "Browser error"
-                        self.lbl_browser_status.config(text="Browser: ERROR", fg="#f44336")
-                        self.lbl_stats.config(text=f"Error: {self._last_error}")
-                        if self._resetting_session:
-                            continue
-                        if (
-                            self.recorder is not None
-                            and self.recorder.state in (CaptureState.RECORDING, CaptureState.DRAINING)
-                            and not self._stopping
-                        ):
-                            self._begin_async_stop(from_browser_exit=True)
-                        elif not self._stopping:
-                            self.btn_launch.config(state=tk.NORMAL)
-                            self.cmb_mode.config(state="readonly")
-                            self.btn_start.config(state=tk.DISABLED)
-                            self.btn_stop.config(state=tk.DISABLED)
-                    elif state == "CLOSED":
-                        self._hide_debug_banner()
-                        if self._closing or self._resetting_session:
-                            continue
-                        if not self._last_error:
-                            self.lbl_browser_status.config(text="Browser: CLOSED", fg="#f44336")
-                        if (
-                            self.recorder is not None
-                            and self.recorder.state in (CaptureState.RECORDING, CaptureState.DRAINING)
-                            and not self._stopping
-                        ):
-                            self._begin_async_stop(from_browser_exit=True)
-                        elif not self._stopping:
-                            self.btn_launch.config(state=tk.NORMAL)
-                            self.cmb_mode.config(state="readonly")
-                            self.btn_start.config(state=tk.DISABLED)
-                            self.btn_stop.config(state=tk.DISABLED)
+                control_msgs.append(self.gui_msg_queue.get_nowait())
         except queue.Empty:
             pass
+
+        for msg in control_msgs:
+            if msg["type"] == "STATE":
+                state = msg["state"]
+                if state == "READY_TO_DESTROY":
+                    self._finish_destroy()
+                    return
+                elif state == "RECORDING_STOPPED":
+                    msg_gen = msg.get("session_gen")
+                    msg_storage = msg.get("storage")
+                    if (msg_gen is not None and msg_gen != self._session_gen) or (
+                        msg_storage is not None and msg_storage is not self.storage
+                    ):
+                        logger.debug(
+                            "Ignoring stale RECORDING_STOPPED (msg_gen=%s, current=%s)",
+                            msg_gen,
+                            self._session_gen,
+                        )
+                        continue
+                    self._stopping = False
+                    self._stop_thread = None
+                    if self._closing or self._resetting_session:
+                        continue
+                    self._handle_recording_stopped(msg)
+                elif state == "NEW_SESSION_READY":
+                    self._reset_ui_for_new_session(
+                        finalize_res=msg.get("finalize_result"),
+                        prev_browser_manager=msg.get("prev_bm"),
+                        prev_worker=msg.get("prev_worker"),
+                        stop_thread=msg.get("stop_thread"),
+                        msg_error=msg.get("error"),
+                    )
+                elif state == "WAITING_FOR_CHROME_DEBUG":
+                    if self._closing or self._resetting_session:
+                        continue
+                    self._show_debug_banner()
+                    self.lbl_browser_status.config(text="Browser: Enable Remote Debugging in Chrome", fg="#e65100")
+                    self.lbl_stats.config(
+                        text=(
+                            "Waiting for Chrome remote debugging...\n"
+                            "Open chrome://inspect/#remote-debugging in Chrome and check 'Allow remote debugging for this browser instance'."
+                        )
+                    )
+                elif state == "CONNECTING_CHROME":
+                    if self._closing or self._resetting_session:
+                        continue
+                    self._show_debug_banner()
+                    self.lbl_browser_status.config(text="Browser: Click 'Allow' in Chrome...", fg="#ff9800")
+                    self.lbl_stats.config(text="Connecting to Chrome... If Chrome prompts 'Allow remote debugging?', click Allow.")
+                elif state == "READY":
+                    if self._closing or self._resetting_session:
+                        continue
+                    self._last_error = None
+                    self._hide_debug_banner()
+                    self.lbl_browser_status.config(text="Browser: Running", fg="#4caf50")
+                    if not self._stopping:
+                        self.btn_start.config(state=tk.NORMAL)
+                    if not self.recorder or not self.recorder.recording:
+                        self.lbl_stats.config(text="Browser attached and ready. Click 'Start Recording' to capture traffic.")
+                elif state == "ERROR":
+                    self._hide_debug_banner()
+                    if self._closing:
+                        continue
+                    self._last_error = msg.get("error") or "Browser error"
+                    self.lbl_browser_status.config(text="Browser: ERROR", fg="#f44336")
+                    self.lbl_stats.config(text=f"Error: {self._last_error}")
+                    if self._resetting_session:
+                        continue
+                    if (
+                        self.recorder is not None
+                        and self.recorder.state in (CaptureState.RECORDING, CaptureState.DRAINING)
+                        and not self._stopping
+                    ):
+                        self._begin_async_stop(from_browser_exit=True)
+                    elif not self._stopping:
+                        self.btn_launch.config(state=tk.NORMAL)
+                        self.cmb_mode.config(state="readonly")
+                        self.btn_start.config(state=tk.DISABLED)
+                        self.btn_stop.config(state=tk.DISABLED)
+                elif state == "CLOSED":
+                    self._hide_debug_banner()
+                    if self._closing or self._resetting_session:
+                        continue
+                    if not self._last_error:
+                        self.lbl_browser_status.config(text="Browser: CLOSED", fg="#f44336")
+                    if (
+                        self.recorder is not None
+                        and self.recorder.state in (CaptureState.RECORDING, CaptureState.DRAINING)
+                        and not self._stopping
+                    ):
+                        self._begin_async_stop(from_browser_exit=True)
+                    elif not self._stopping:
+                        self.btn_launch.config(state=tk.NORMAL)
+                        self.cmb_mode.config(state="readonly")
+                        self.btn_start.config(state=tk.DISABLED)
+                        self.btn_stop.config(state=tk.DISABLED)
 
         if self._closing and self._close_deadline is not None and time.monotonic() >= self._close_deadline:
             self._finish_destroy()
@@ -673,6 +784,8 @@ class AppGUI:
                 size_str = ""
                 if txn.resource:
                     size_str = f"{txn.resource.size} B"
+                elif getattr(event, "body_size", None) is not None:
+                    size_str = f"{event.body_size} B"
                 
                 status_str = str(txn.status) if txn.status else ""
                 
@@ -755,6 +868,6 @@ class AppGUI:
             elif browser_manager is not None and browser_manager.is_alive():
                 browser_manager.stop()
                 browser_manager.join(timeout=10.0)
-            _put_control(control_q, {"type": "STATE", "state": "READY_TO_DESTROY"})
+            self._emit_control(control_q, {"type": "STATE", "state": "READY_TO_DESTROY"})
 
         threading.Thread(target=_close_worker, daemon=True).start()

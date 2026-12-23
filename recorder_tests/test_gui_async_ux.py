@@ -520,3 +520,93 @@ def test_on_closing_cancels_poll_timer_and_destroys_on_ready(tk_app):
     finally:
         root.after_cancel = orig_cancel
         root.destroy = orig_destroy
+
+
+@pytest.mark.unit
+def test_h03_new_session_worker_forwards_finalize_exception(tk_app):
+    """H-03: exception in finalize_capture_session during new_session reports Storage ERROR and skips relaunch."""
+    app, _root, _storage, _recorder = tk_app
+    app.browser_manager = SimpleNamespace(is_alive=lambda: False, stop=lambda: None, join=lambda timeout=None: None)
+    launch_calls = []
+
+    with patch.object(gui, "finalize_capture_session", side_effect=RuntimeError("disk exploded")), \
+         patch.object(app, "launch_browser", side_effect=lambda: launch_calls.append(True)):
+        app.new_session()
+        assert _wait_until(lambda: not app.gui_msg_queue.empty(), timeout=2.0)
+        app.poll_queues()
+
+    assert app.lbl_browser_status.cget("text") == "Browser: Storage ERROR"
+    assert "disk exploded" in app.lbl_stats.cget("text")
+    assert launch_calls == []
+
+
+@pytest.mark.unit
+def test_m01_stale_recording_stopped_ignored_for_new_session_gen(tk_app):
+    """M-01: late RECORDING_STOPPED from a prior session_gen cannot clobber Session 2 UI."""
+    app, _root, storage, recorder = tk_app
+    app._session_gen = 2
+    app._stopping = True
+    app.storage = storage
+    app.btn_stop.config(state=tk.NORMAL)
+    app.lbl_browser_status.config(text="Browser: Running")
+
+    app.gui_msg_queue.put_nowait({
+        "type": "STATE",
+        "state": "RECORDING_STOPPED",
+        "session_gen": 1,
+        "storage": object(),
+        "finalize_result": None,
+        "from_browser_exit": False,
+    })
+    app.poll_queues()
+
+    assert app._stopping is True
+    assert app.lbl_browser_status.cget("text") == "Browser: Running"
+    assert str(app.btn_stop.cget("state")) == "normal"
+
+
+@pytest.mark.unit
+def test_m02_start_recording_clears_tree_after_sealed_session(tk_app, isolated_capture_dir: str):
+    """M-02: Start Recording after SEALED clears Treeview before Session 2 resets seq_counter."""
+    app, _root, _storage, recorder = tk_app
+    recorder.start_recording()
+    app.handle_gui_event(GUIEvent(type="STARTED", transaction=_make_txn(1)))
+    assert len(app.tree_item_map) == 1
+    assert len(app._tree_order) == 1
+
+    recorder.seal_and_flush()
+    app.dir_var.set(isolated_capture_dir)
+    app.start_recording()
+
+    assert len(app.tree_item_map) == 0
+    assert len(app._tree_order) == 0
+    assert len(app.tree.get_children()) == 0
+    assert recorder.recording is True
+    recorder.seal_and_flush()
+
+
+@pytest.mark.unit
+def test_m03_handle_gui_event_uses_event_body_size(tk_app):
+    """M-03: Treeview Size column populates from GUIEvent.body_size when txn.resource is None."""
+    app, _root, _storage, _recorder = tk_app
+    txn = _make_txn(7)
+    txn.resource = None
+    app.handle_gui_event(GUIEvent(type="STARTED", transaction=txn))
+    app.handle_gui_event(GUIEvent(type="COMPLETED", transaction=txn, body_size=4321))
+    item = app.tree_item_map[7]
+    values = app.tree.item(item, "values")
+    assert values[5] == "4321 B"
+
+
+@pytest.mark.unit
+def test_h02_gui_emit_control_latches_and_poll_drains(tk_app):
+    """H-02: AppGUI._emit_control latches terminal states when full and poll_queues drains them."""
+    app, _root, _storage, _recorder = tk_app
+    tiny_q: queue.Queue = queue.Queue(maxsize=1)
+    tiny_q.put_nowait({"type": "STATE", "state": "CLOSED"})
+    app.gui_msg_queue = tiny_q
+    assert app._emit_control(tiny_q, {"type": "STATE", "state": "ERROR", "error": "latched-err"}) is False
+
+    app.poll_queues()
+    assert app._last_error == "latched-err"
+

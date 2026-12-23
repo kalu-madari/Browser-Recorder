@@ -11,6 +11,8 @@ import time
 import tracemalloc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -21,7 +23,7 @@ import record_cli
 import storage as storage_mod
 from conftest import FakeFrame, FakePage, FakeRequest, FakeResponse
 from config import AppConfig
-from models import BodyStatus, CaptureState, GUIEvent, SCHEMA_VERSION
+from models import BodyStatus, CaptureState, GUIEvent, SCHEMA_VERSION, TransactionState, WebSocketState
 from network_recorder import (
     NetworkRecorder,
     _parse_content_length,
@@ -993,3 +995,228 @@ def test_live_playwright_burst_40_requests_async_persistence(isolated_capture_di
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.unit
+class TestPhase3ReviewFixes:
+    def test_h01_seal_and_page_close_preserve_staged_resource(self, isolated_capture_dir: str):
+        """H-01: staged response bodies remain SAVED when seal_and_flush or page_close runs first."""
+        for mode in ("seal", "page_close"):
+            sub_dir = os.path.join(isolated_capture_dir, mode)
+            os.makedirs(sub_dir, exist_ok=True)
+            cfg = AppConfig()
+            storage = StorageManager(sub_dir, cfg=cfg)
+            recorder = NetworkRecorder(storage, None, cfg=cfg)
+            recorder.start_recording()
+
+            cdp_id = f"cdp-h01-{mode}"
+            recorder.attach_cdp_request(
+                f"http://h01.test/{mode}", "GET", cdp_id, {}, {"frameId": "F1"}, "page-001"
+            )
+            with recorder.lock:
+                cdp_rec = recorder.pending_cdp.pop(cdp_id)
+                txn = TransactionState(
+                    id=cdp_id,
+                    sequence=cdp_rec.sequence,
+                    url=cdp_rec.url,
+                    method="GET",
+                    request_headers={},
+                    request_time=cdp_rec.request_time,
+                    resource_type="fetch",
+                    page_id="page-001",
+                    frame_id="F1",
+                    frame_url="",
+                    status=200,
+                    content_type="text/plain",
+                    correlation_state="CDP_CORRELATED",
+                    schema_version=SCHEMA_VERSION,
+                )
+                recorder.active_transactions[cdp_id] = txn
+
+            payload = b"staged-body-bytes"
+            fake_req = FakeRequest(f"pw-h01-{mode}", txn.url, frame=FakeFrame("F1", FakePage("page-001")))
+            recorder._finalize_response_body(txn, FakeResponse(fake_req, status=200, body=payload))
+            assert txn.sequence in recorder._staged_body_seqs
+
+            if mode == "page_close":
+                recorder.handle_page_close("page-001")
+                assert recorder.flush_persistence() is True
+                recorder.seal_and_flush()
+            else:
+                recorder.seal_and_flush()
+
+            rows = _read_jsonl(storage.manifest_path)
+            assert len(rows) == 1
+            assert rows[0]["body_status"] == BodyStatus.SAVED.value
+            assert rows[0]["resource"] is not None
+            assert rows[0]["resource"]["size"] == len(payload)
+            assert (Path(storage.capture_dir) / rows[0]["resource"]["file_path"]).read_bytes() == payload
+
+    def test_h02_put_control_latches_terminal_overflow_and_preserves_fifo(
+        self, isolated_capture_dir: str
+    ):
+        """H-02: _put_control latches overflow terminal states and drain_pending_terminal_states drains them."""
+        storage = StorageManager(isolated_capture_dir)
+        recorder = NetworkRecorder(storage, None)
+        ctrl_q: queue.Queue = queue.Queue(maxsize=2)
+        bm = bm_mod.BrowserManager(recorder, ctrl_q)
+        ctrl_q.put_nowait({"type": "STATE", "state": "ERROR", "error": "e1"})
+        ctrl_q.put_nowait({"type": "STATE", "state": "CLOSED"})
+
+        assert bm._put_control({"type": "STATE", "state": "ERROR", "error": "e2"}) is False
+        pending = bm.drain_pending_terminal_states()
+        assert [m.get("error") for m in pending] == ["e2"]
+        assert bm.drain_pending_terminal_states() == []
+
+        # Non-terminal evicted without reordering surviving terminal items
+        q2: queue.Queue = queue.Queue(maxsize=3)
+        q2.put_nowait({"type": "STATE", "state": "ERROR", "error": "first"})
+        q2.put_nowait({"type": "STATE", "state": "READY"})
+        q2.put_nowait({"type": "STATE", "state": "STARTING"})
+        bm.control_queue = q2
+        assert bm._put_control({"type": "STATE", "state": "CLOSED"}) is True
+        states = [q2.get_nowait()["state"] for _ in range(3)]
+        assert states == ["ERROR", "STARTING", "CLOSED"]
+        recorder.seal_and_flush()
+
+    def test_h04_wait_for_inflight_tracks_popped_submission_window(self, isolated_capture_dir: str):
+        """H-04: wait_for_inflight() returns False while a popped txn is still finalizing off-lock."""
+        storage = StorageManager(isolated_capture_dir)
+        recorder = NetworkRecorder(storage, None)
+        recorder.start_recording()
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_finalize_resp = recorder._finalize_response_body
+
+        def _slow_body(txn, resp):
+            entered.set()
+            release.wait(timeout=2.0)
+            return orig_finalize_resp(txn, resp)
+
+        recorder._finalize_response_body = _slow_body
+        page = FakePage("page-001")
+        frame = FakeFrame("F1", page)
+        req = FakeRequest("pw-h04", "http://h04.test/data", frame=frame)
+        req._response = FakeResponse(req, status=200, body=b"ok")
+        recorder.handle_request(req, "page-001")
+        recorder.begin_drain()
+
+        t = threading.Thread(target=recorder.handle_request_finished, args=(req,), daemon=True)
+        t.start()
+        assert entered.wait(timeout=2.0)
+        assert recorder.active_transactions == {}
+        assert recorder.pending_pw == {}
+        assert recorder.wait_for_inflight(timeout=0.05) is False
+
+        release.set()
+        t.join(timeout=2.0)
+        assert recorder.wait_for_inflight(timeout=1.0) is True
+        recorder.seal_and_flush()
+        rows = _read_jsonl(storage.manifest_path)
+        assert len(rows) == 1
+        assert rows[0]["url"] == "http://h04.test/data"
+
+    def test_m03_m04_m05_m06_m07_fixes(self, isolated_capture_dir: str):
+        """M-03 body_size on GUIEvent, M-04 no double-count on WS retry & closed skip, M-05 encoded len bound, M-06 worker leak, M-07 command metrics."""
+        # M-03: GUIEvent(COMPLETED) carries body_size before worker attaches txn.resource
+        ui_q: queue.Queue = queue.Queue(maxsize=16)
+        cfg = AppConfig(max_ws_frame_size=4096, max_persist_queue_bytes=512, save_response_bodies=True)
+        storage = StorageManager(isolated_capture_dir, cfg=cfg)
+        recorder = NetworkRecorder(storage, ui_q, cfg=cfg)
+        recorder.start_recording()
+
+        page = FakePage("page-001")
+        frame = FakeFrame("F1", page)
+        req = FakeRequest("pw-m03", "http://m03.test/item", frame=frame)
+        req._response = FakeResponse(req, status=200, body=b"1234567")
+        recorder.handle_request(req, "page-001")
+        recorder.handle_request_finished(req)
+        completed_events = []
+        while not ui_q.empty():
+            ev = ui_q.get_nowait()
+            if hasattr(ev, "type") and ev.type == "COMPLETED":
+                completed_events.append(ev)
+        assert len(completed_events) == 1
+        assert completed_events[0].body_size == 7
+
+        # M-05: Untracked request_id does not grow _cdp_encoded_lengths
+        recorder.attach_cdp_loading_finished("cdp-untracked-999", encoded_data_length=1234)
+        assert "cdp-untracked-999" not in recorder._cdp_encoded_lengths
+
+        # M-04: WS overflow retry does not double-count worker.dropped_ws_frames
+        recorder.attach_cdp_websocket("ws://m04.test/ws", "ws-m04", "page-001", {})
+        recorder.attach_cdp_websocket_frame("ws-m04", "RECEIVED", {"opcode": 1, "payloadData": "x" * 1200})
+        assert recorder.flush_persistence() is True
+        assert recorder.persistence_worker.get_metrics()["dropped_ws_frames"] == 1
+        assert recorder.counters["dropped_ws_frames"] == 1
+
+        # M-04: Closed worker does NOT trigger metadata retry with required=True
+        recorder.seal_and_flush()
+        with recorder.lock:
+            recorder._state = CaptureState.RECORDING
+            recorder.active_websockets["ws-m04-closed"] = WebSocketState(
+                id="ws-m04-closed", page_id="page-001", url="ws://m04.test/closed", created_time="2026-01-01T00:00:00"
+            )
+        recorder.attach_cdp_websocket_frame("ws-m04-closed", "RECEIVED", {"opcode": 1, "payloadData": "y" * 1200})
+        assert storage.has_required_write_failure is False
+        with recorder.lock:
+            recorder._state = CaptureState.SEALED
+
+        # M-06: prepare_next_session stops new_worker if re-check fails
+        new_storage = StorageManager(os.path.join(isolated_capture_dir, "m06"), cfg=cfg)
+        created_workers = []
+        orig_pw_cls = nr_mod.PersistenceWorker
+
+        class _SpyWorker(orig_pw_cls):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created_workers.append(self)
+
+        # Flip state to RECORDING right after new_worker.start() via subclass hook
+        class _FlipWorker(_SpyWorker):
+            def start(self):
+                super().start()
+                with recorder.lock:
+                    recorder._state = CaptureState.RECORDING
+
+        with patch.object(nr_mod, "PersistenceWorker", _FlipWorker):
+            with pytest.raises(RuntimeError, match="prepare_next_session"):
+                recorder.prepare_next_session(new_storage)
+        assert len(created_workers) == 1
+        assert created_workers[0].is_alive() is False
+
+        # M-07: take_command_metrics snapshots & resets counters and finalize_capture_session persists them
+        with recorder.lock:
+            recorder._state = CaptureState.SEALED
+        m07_storage = StorageManager(os.path.join(isolated_capture_dir, "m07"), cfg=cfg)
+        m07_rec = NetworkRecorder(m07_storage, None, cfg=cfg)
+        m07_rec.start_recording()
+        bm = bm_mod.BrowserManager(m07_rec, queue.Queue(maxsize=16), cfg=cfg)
+        bm.dropped_commands = 3
+        bm.dropped_critical_commands = 2
+        res = finalize_capture_session(m07_rec, bm, m07_storage, stop_browser=False)
+        assert res.ok is True
+        assert bm.dropped_commands == 0
+        assert bm.dropped_critical_commands == 0
+        assert m07_storage.runtime_metrics["dropped_commands"] == 3
+        assert m07_storage.runtime_metrics["dropped_critical_commands"] == 2
+
+        # Shutdown drain & L-05 priority drain checks
+        ran = []
+        bm.command_queue.put_nowait({"action": "evaluate", "js": "1+1"})
+        bm.primary_page = SimpleNamespace(
+            is_closed=lambda: False,
+            evaluate=lambda _js: ran.append(True),
+        )
+        bm.running = False
+        bm._drain_commands()
+        assert ran == []
+
+        done_ev = threading.Event()
+        err_box = {}
+        bm._priority_commands.put_nowait({"action": "snapshot_cookies", "event": done_ev, "result": err_box})
+        bm._drain_priority_commands(exiting=True)
+        assert done_ev.is_set() is True
+        assert "exiting" in err_box.get("error", "").lower()
+

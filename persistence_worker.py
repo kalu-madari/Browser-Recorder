@@ -155,7 +155,13 @@ class PersistenceWorker:
             return raw_bytes is not None
         return False
 
-    def submit(self, task: WriteTask, *, block_timeout: Optional[float] = None) -> SubmitResult:
+    def submit(
+        self,
+        task: WriteTask,
+        *,
+        block_timeout: Optional[float] = None,
+        record_drop: bool = True,
+    ) -> SubmitResult:
         """Enqueue a WriteTask with bounded item and byte backpressure.
 
         Never holds self._cond while calling any StorageManager method.
@@ -176,7 +182,8 @@ class PersistenceWorker:
             on_worker_thread = threading.current_thread() is self._thread
             if self._worker_error is not None:
                 reject_reason = "WORKER_CRASHED"
-                self._increment_drop_locked(task)
+                if record_drop:
+                    self._increment_drop_locked(task)
                 if task.required:
                     record_error_msg = (
                         f"PersistenceWorker crashed before accepting {task.kind}: "
@@ -185,13 +192,15 @@ class PersistenceWorker:
                     record_error_required = True
             elif not self._accepting:
                 reject_reason = "CLOSED"
-                self._increment_drop_locked(task)
+                if record_drop:
+                    self._increment_drop_locked(task)
                 if task.required:
                     record_error_msg = f"PersistenceWorker closed before accepting {task.kind}"
                     record_error_required = True
             elif is_binary and task_bytes > self.max_bytes:
                 reject_reason = "TOO_LARGE"
-                self._increment_drop_locked(task)
+                if record_drop:
+                    self._increment_drop_locked(task)
             else:
                 while (
                     self._accepting
@@ -213,7 +222,8 @@ class PersistenceWorker:
                 if reject_reason is None:
                     if self._worker_error is not None:
                         reject_reason = "WORKER_CRASHED"
-                        self._increment_drop_locked(task)
+                        if record_drop:
+                            self._increment_drop_locked(task)
                         if task.required:
                             record_error_msg = (
                                 f"PersistenceWorker crashed while waiting to accept {task.kind}: "
@@ -222,7 +232,8 @@ class PersistenceWorker:
                             record_error_required = True
                     elif not self._accepting:
                         reject_reason = "CLOSED"
-                        self._increment_drop_locked(task)
+                        if record_drop:
+                            self._increment_drop_locked(task)
                         if task.required:
                             record_error_msg = (
                                 f"PersistenceWorker closed while waiting to accept {task.kind}"
@@ -238,7 +249,8 @@ class PersistenceWorker:
                             self.peak_queue_bytes = self._queued_bytes
                         self._cond.notify_all()
                 else:
-                    self._increment_drop_locked(task)
+                    if record_drop:
+                        self._increment_drop_locked(task)
                     if not is_binary and task.required:
                         record_error_msg = (
                             f"PersistenceWorker queue overflow dropping required task {task.kind}"

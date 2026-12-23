@@ -5,8 +5,9 @@ import socket
 import subprocess
 import threading
 import logging
+from collections import deque
 import queue
-from typing import Optional
+from typing import Dict, List, Optional
 from network_recorder import NetworkRecorder
 from persistence_worker import WriteTask
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
@@ -109,9 +110,11 @@ class BrowserManager(threading.Thread):
         self.command_queue: queue.Queue = queue.Queue(maxsize=8192)
         self._priority_commands: queue.Queue = queue.Queue(maxsize=32)
         self._cmd_stats_lock = threading.Lock()
+        self._control_lock = threading.Lock()
         self.dropped_commands: int = 0
         self.dropped_critical_commands: int = 0
         self._pending_terminal_state: Optional[dict] = None
+        self._pending_terminal_states: deque = deque()
         self.nav_counter = 0
         self.frame_urls = {} # frame_id -> url
         self.recent_navs = {} # nav_id -> NavigationRecord
@@ -120,6 +123,25 @@ class BrowserManager(threading.Thread):
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
+
+    def take_command_metrics(self) -> Dict[str, int]:
+        """Atomically snapshot and reset dropped command counters for session metrics."""
+        with self._cmd_stats_lock:
+            metrics = {
+                "dropped_commands": self.dropped_commands,
+                "dropped_critical_commands": self.dropped_critical_commands,
+            }
+            self.dropped_commands = 0
+            self.dropped_critical_commands = 0
+        return metrics
+
+    def drain_pending_terminal_states(self) -> List[dict]:
+        """Return and clear terminal state messages latched when control_queue was full."""
+        with self._cmd_stats_lock:
+            items = list(self._pending_terminal_states)
+            self._pending_terminal_states.clear()
+            self._pending_terminal_state = None
+        return items
 
     def _put_control(self, msg: dict) -> bool:
         """Non-blocking emit onto bounded control_queue; preserves terminal states."""
@@ -135,37 +157,51 @@ class BrowserManager(threading.Thread):
                 and msg.get("state") in _TERMINAL_CONTROL_STATES
             )
             if is_terminal:
-                evicted = []
-                dropped_non_terminal = False
-                while True:
-                    try:
-                        item = q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if (
-                        not dropped_non_terminal
-                        and isinstance(item, dict)
-                        and item.get("state") not in _TERMINAL_CONTROL_STATES
-                    ):
-                        dropped_non_terminal = True
-                        break
-                    evicted.append(item)
-                for item in evicted:
-                    try:
-                        q.put_nowait(item)
-                    except queue.Full:
-                        break
-                try:
-                    q.put_nowait(msg)
-                    return True
-                except queue.Full:
-                    with self._cmd_stats_lock:
-                        self._pending_terminal_state = msg
-                    logger.warning(
-                        "control_queue full; latched terminal state %s",
-                        msg.get("state"),
+                with self._control_lock:
+                    existing = []
+                    while True:
+                        try:
+                            existing.append(q.get_nowait())
+                        except queue.Empty:
+                            break
+                    # Drop the oldest non-terminal item while keeping FIFO order of everything else.
+                    dropped_idx = next(
+                        (
+                            i
+                            for i, item in enumerate(existing)
+                            if isinstance(item, dict)
+                            and item.get("state") not in _TERMINAL_CONTROL_STATES
+                        ),
+                        None,
                     )
-                    return False
+                    if dropped_idx is not None:
+                        del existing[dropped_idx]
+                    overflow_terminals = []
+                    for item in existing:
+                        try:
+                            q.put_nowait(item)
+                        except queue.Full:
+                            if (
+                                isinstance(item, dict)
+                                and item.get("state") in _TERMINAL_CONTROL_STATES
+                            ):
+                                overflow_terminals.append(item)
+                    sent = False
+                    try:
+                        q.put_nowait(msg)
+                        sent = True
+                    except queue.Full:
+                        overflow_terminals.append(msg)
+                    if overflow_terminals:
+                        with self._cmd_stats_lock:
+                            self._pending_terminal_states.extend(overflow_terminals)
+                            self._pending_terminal_state = overflow_terminals[-1]
+                        logger.warning(
+                            "control_queue full; latched %d terminal state(s) (latest=%s)",
+                            len(overflow_terminals),
+                            overflow_terminals[-1].get("state"),
+                        )
+                    return sent
             logger.warning(
                 "control_queue full; dropping non-terminal message %s",
                 msg.get("state") if isinstance(msg, dict) else type(msg).__name__,
@@ -312,6 +348,12 @@ class BrowserManager(threading.Thread):
             endpoint = channel
 
         self.browser = p.chromium.connect_over_cdp(endpoint, no_defaults=True, timeout=60000)
+        if not self.running:
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+            return False
         if not self.browser.contexts:
             raise RuntimeError("Connected to Chrome over CDP, but no browser context was exposed.")
         self._cdp_attached = True
@@ -615,15 +657,17 @@ class BrowserManager(threading.Thread):
                 # Track the primary page so command handlers always target the right page
                 self.primary_page = page
 
-                if self.start_url:
+                if self.start_url and self.running:
                     # Give callers/tests a short window after READY to start recording before initial navigation
                     page.wait_for_timeout(1000)
-                    logger.debug("Navigating to %s", self.start_url)
-                    page.goto(self.start_url)
-                    logger.debug("Navigated successfully")
-                elif not self._cdp_attached:
+                    if self.running:
+                        logger.debug("Navigating to %s", self.start_url)
+                        page.goto(self.start_url)
+                        logger.debug("Navigated successfully")
+                elif not self._cdp_attached and self.running:
                     page.wait_for_timeout(1000)
-                    page.goto("about:blank")
+                    if self.running:
+                        page.goto("about:blank")
 
                 while self.running:
                     if self._cdp_attached:
@@ -633,6 +677,9 @@ class BrowserManager(threading.Thread):
                         break
 
                     self._drain_commands()
+
+                    if not self.running:
+                        break
 
                     try:
                         pg = self.primary_page
@@ -648,15 +695,18 @@ class BrowserManager(threading.Thread):
                         if not self._cdp_attached and not self.context.pages:
                             break
                         time.sleep(0.1)
-                # Flush any remaining queued events (e.g. final navigation/mutation) before teardown
-                self._drain_commands()
+                # Only drain priority commands on stop so queued capture_dom backlog never stalls teardown
+                if self.running:
+                    self._drain_commands()
+                else:
+                    self._drain_priority_commands()
             except Exception as e:
                 logger.error(f"Browser thread error: {e}")
                 self._put_control({"type": "STATE", "state": "ERROR", "error": str(e)})
             finally:
                 try:
                     if self.context:
-                        if self.cfg.enable_dom_snapshots and self.recorder.can_admit_new():
+                        if self.running and self.cfg.enable_dom_snapshots and self.recorder.can_admit_new():
                             for page in list(self.context.pages):
                                 page_id = getattr(page, '_page_id', 'unknown')
                                 try:
@@ -665,6 +715,7 @@ class BrowserManager(threading.Thread):
                                     pass
 
                         self._collect_cookies_now()
+                        self._drain_priority_commands(exiting=True)
 
                         if self._cdp_attached:
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
@@ -674,21 +725,24 @@ class BrowserManager(threading.Thread):
                                     pass
                         else:
                             self.context.close()
+                    else:
+                        self._drain_priority_commands(exiting=True)
                     if self.browser:
                         self.browser.close()
                 except Exception:
-                    pass
+                    self._drain_priority_commands(exiting=True)
                 storage = getattr(self.recorder, "storage", None)
                 if storage is not None:
-                    with self._cmd_stats_lock:
-                        cmd_metrics = {
-                            "dropped_commands": self.dropped_commands,
-                            "dropped_critical_commands": self.dropped_critical_commands,
+                    cmd_metrics = self.take_command_metrics()
+                    with storage.lock:
+                        merged_cmd = {
+                            k: int(storage.runtime_metrics.get(k, 0) or 0) + int(v or 0)
+                            for k, v in cmd_metrics.items()
                         }
-                    storage.update_runtime_metrics(cmd_metrics)
+                    storage.update_runtime_metrics(merged_cmd)
                 self._put_control({"type": "STATE", "state": "CLOSED"})
                 
-    def _drain_priority_commands(self):
+    def _drain_priority_commands(self, exiting: bool = False):
         while True:
             try:
                 cmd = self._priority_commands.get_nowait()
@@ -699,7 +753,11 @@ class BrowserManager(threading.Thread):
                 done = cmd.get("event")
                 result = cmd.get("result")
                 try:
-                    self._collect_cookies_now()
+                    if exiting:
+                        if isinstance(result, dict):
+                            result["error"] = "Browser thread exiting"
+                    else:
+                        self._collect_cookies_now()
                 except Exception as exc:
                     if isinstance(result, dict):
                         result["error"] = str(exc)
@@ -712,6 +770,8 @@ class BrowserManager(threading.Thread):
         while True:
             if not self._priority_commands.empty():
                 self._drain_priority_commands()
+            if not self.running:
+                break
             try:
                 cmd = self.command_queue.get_nowait()
             except queue.Empty:
@@ -957,9 +1017,20 @@ class BrowserManager(threading.Thread):
             logger.error(f"Error handling page close in recorder for {page_id}: {e}")
 
     def capture_frame_dom(self, frame, page_id, reason, nav_frame_id=None, dom_snapshot_id=None):
-        if not self.recorder.can_admit_new():
+        if not self.running or not self.recorder.can_admit_new():
             return
         if not self.cfg.enable_dom_snapshots:
+            return
+        try:
+            if callable(getattr(frame, "is_detached", None)) and frame.is_detached():
+                return
+        except Exception:
+            return
+        try:
+            pg = getattr(frame, "page", None)
+            if pg is not None and callable(getattr(pg, "is_closed", None)) and pg.is_closed():
+                return
+        except Exception:
             return
         frame_url = getattr(frame, "url", "") or ""
         if frame_url.startswith(("chrome://", "chrome-extension://", "devtools://", "edge://")):
@@ -985,7 +1056,16 @@ class BrowserManager(threading.Thread):
                 } catch(e) {}
                 return clone.outerHTML;
             })()"""
+            eval_start = time.monotonic()
             html = frame.evaluate(sync_js)
+            eval_elapsed = time.monotonic() - eval_start
+            if eval_elapsed >= 2.0:
+                logger.warning(
+                    "Slow DOM capture for %s (%s) took %.2fs",
+                    page_id,
+                    frame_url,
+                    eval_elapsed,
+                )
             if html:
                 html_bytes = html.encode('utf-8')
                 import datetime
@@ -1028,12 +1108,16 @@ class BrowserManager(threading.Thread):
             logger.error(f"DOM capture failed for {page_id}: {e}")
 
     def capture_all_frames(self, page, page_id, reason, nav_frame_id=None, dom_snapshot_id=None):
-        if not self.recorder.can_admit_new():
+        if not self.running or not self.recorder.can_admit_new():
             return
         if not self.cfg.enable_dom_snapshots:
             return
         try:
+            if callable(getattr(page, "is_closed", None)) and page.is_closed():
+                return
             for frame in page.frames:
+                if not self.running or not self.recorder.can_admit_new():
+                    return
                 self.capture_frame_dom(frame, page_id, reason, nav_frame_id=nav_frame_id, dom_snapshot_id=dom_snapshot_id)
         except Exception as e:
             logger.error(f"Failed to capture all frames for {page_id}: {e}")

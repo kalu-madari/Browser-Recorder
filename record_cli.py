@@ -201,6 +201,15 @@ def main(argv=None) -> int:
             bm.join(timeout=10.0)
         if _drain_state_errors(state_queue) and not browser_failed:
             runtime_browser_error = True
+        if callable(getattr(bm, "drain_pending_terminal_states", None)):
+            for pending_msg in bm.drain_pending_terminal_states():
+                if (
+                    isinstance(pending_msg, dict)
+                    and pending_msg.get("type") == "STATE"
+                    and pending_msg.get("state") == "ERROR"
+                    and not browser_failed
+                ):
+                    runtime_browser_error = True
         finalize_result = finalize_capture_session(
             recorder,
             bm,
