@@ -32,6 +32,10 @@ class AppConfig:
         - When ``save_request_bodies=False``, request body text/files are not
           persisted, though ``post_data_sha256`` is still computed (bounded by
           ``max_request_body_size``) for strict replay request matching (L-02).
+        - For downloads in ``isolated`` mode, ``max_resource_size`` is enforced
+          after ``download.save_as()`` completes (Playwright Sync API exposes no
+          streaming abort hook), and ``save_as()`` pauses draining subsequent
+          ``command_queue`` items until the download completes or is cancelled.
 
     Removed dead/misleading flags (had no effect in older configs):
         ``save_headers``, ``save_initiators``, ``save_images``, ``save_fonts``,
