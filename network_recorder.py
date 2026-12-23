@@ -828,17 +828,18 @@ class NetworkRecorder:
             fp = compute_cdp_timing_fingerprint(t)
             if fp:
                 with self.lock:
-                    if self._state == CaptureState.RECORDING:
-                        pass
-                    elif self._state == CaptureState.DRAINING and request_id in self.pending_cdp:
-                        pass
-                    else:
+                    if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING):
                         return
-                    if fp in self.cdp_timing_fps and len(self.cdp_timing_fps[fp]) > 0:
+                    cdp_rec = self.pending_cdp.get(request_id)
+                    if cdp_rec is None:
+                        return
+                    bucket = self.cdp_timing_fps.get(fp)
+                    if bucket and request_id in bucket:
+                        return
+                    if bucket:
                         self.counters["fp_duplicate_registrations"] += 1
                     self.cdp_timing_fps[fp].append(request_id)
-                    if request_id in self.pending_cdp:
-                        self.pending_cdp[request_id].fp = fp
+                    cdp_rec.fp = fp
 
     # -----------------------------------------------------------------------
     # Playwright event handlers

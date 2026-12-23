@@ -617,3 +617,40 @@ class TestFailureGroupsAndPostDataSha256:
         assert _read_manifest(st3) == []
         req_bodies_dir = os.path.join(st3.capture_dir, "request_bodies")
         assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []
+
+    def test_attach_cdp_response_skips_unknown_and_deduplicates_request_id(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        # Unknown requestId must be ignored without registering a fingerprint
+        recorder.attach_cdp_response(
+            {"requestId": "cdp-unknown", "response": {"timing": _same_cdp_timing()}}
+        )
+        assert recorder.cdp_timing_fps == {}
+        assert recorder.counters["fp_duplicate_registrations"] == 0
+
+        # Duplicate responseReceived for the same known requestId must not collide with itself
+        recorder.attach_cdp_request(
+            "http://ex.com/dup-cdp", "GET", "cdp-same", {}, {"frameId": "F1"}, "page-001"
+        )
+        recorder.attach_cdp_response(
+            {"requestId": "cdp-same", "response": {"timing": _same_cdp_timing()}}
+        )
+        recorder.attach_cdp_response(
+            {"requestId": "cdp-same", "response": {"timing": _same_cdp_timing()}}
+        )
+        assert recorder.counters["fp_duplicate_registrations"] == 0
+        assert sum(len(v) for v in recorder.cdp_timing_fps.values()) == 1
+
+        req = FakeRequest("pw-same", "http://ex.com/dup-cdp", frame=frame, timing=_same_pw_timing())
+        recorder.handle_request(req, "page-001")
+        recorder.handle_response(FakeResponse(req, body=b"ok"))
+        recorder.handle_request_finished(req)
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        assert rows[0]["id"] == "cdp-same"
+        assert rows[0]["correlation_state"] == "CDP_CORRELATED"
+        assert recorder.counters["fingerprint_collisions"] == 0
