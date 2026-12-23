@@ -194,7 +194,15 @@ class AppGUI:
         
         base_dir = self.dir_var.get()
         selected_mode = self._mode_label_to_key.get(self.mode_var.get(), "main_chrome")
-        self.storage = StorageManager(base_dir)
+        try:
+            self.storage = StorageManager(base_dir)
+        except OSError as exc:
+            self._last_error = f"Failed to initialize storage: {exc}"
+            self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
+            self.lbl_stats.config(text=f"Error: {self._last_error}")
+            self.btn_launch.config(state=tk.NORMAL)
+            self.cmb_mode.config(state="readonly")
+            return
         self.recorder = NetworkRecorder(self.storage, self.gui_queue)
         self.browser_manager = BrowserManager(self.recorder, self.gui_msg_queue, browser_mode=selected_mode)
         self.browser_manager.start()
@@ -202,7 +210,13 @@ class AppGUI:
     def start_recording(self):
         if self.recorder:
             if self.recorder.state == CaptureState.SEALED:
-                new_storage = StorageManager(self.dir_var.get())
+                try:
+                    new_storage = StorageManager(self.dir_var.get())
+                except OSError as exc:
+                    self._last_error = f"Failed to initialize storage: {exc}"
+                    self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
+                    self.lbl_stats.config(text=f"Error: {self._last_error}")
+                    return
                 self.storage = new_storage
                 self.recorder.prepare_next_session(new_storage)
             self._last_error = None
@@ -214,9 +228,14 @@ class AppGUI:
         if self.recorder and self.recorder.recording:
             res = self.recorder.stop_recording()
             if res is not None and not res.ok:
-                self._last_error = "; ".join(res.storage_errors) or "Storage finalization failed"
-                self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
-                self.lbl_stats.config(text=f"Storage error: {self._last_error}")
+                err_msg = "; ".join(res.storage_errors) or "Storage finalization failed"
+                if self._last_error:
+                    self._last_error = f"{self._last_error} | Storage error: {err_msg}"
+                    self.lbl_stats.config(text=f"Error: {self._last_error}")
+                else:
+                    self._last_error = err_msg
+                    self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
+                    self.lbl_stats.config(text=f"Storage error: {self._last_error}")
         is_alive = bool(self.browser_manager and self.browser_manager.is_alive())
         self.btn_start.config(state=tk.NORMAL if is_alive else tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
