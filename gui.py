@@ -43,6 +43,7 @@ class AppGUI:
         self.recorder = None
         self.browser_manager = None
         self._last_error = None
+        self._resetting_session = False
         self._mode_label_to_key = {
             "Main Chrome (Your Logins & Cookies)": "main_chrome",
             "Isolated Chromium (Fresh Profile)": "isolated",
@@ -62,7 +63,8 @@ class AppGUI:
         self.btn_start.pack(side=tk.LEFT, padx=5)
         self.btn_stop = ttk.Button(top_frame, text="Stop Recording", command=self.stop_recording, state=tk.DISABLED, width=15)
         self.btn_stop.pack(side=tk.LEFT, padx=5)
-        ttk.Button(top_frame, text="New Session", command=self.new_session, width=15).pack(side=tk.LEFT, padx=5)
+        self.btn_new_session = ttk.Button(top_frame, text="New Session", command=self.new_session, width=15)
+        self.btn_new_session.pack(side=tk.LEFT, padx=5)
         
         # Status indicator
         self.lbl_browser_status = tk.Label(top_frame, text="Browser: Stopped", fg="#666666", bg=self.bg_color, font=("Segoe UI", 10, "bold"))
@@ -241,8 +243,14 @@ class AppGUI:
         self.btn_stop.config(state=tk.DISABLED)
             
     def new_session(self):
+        if self._resetting_session:
+            return
+        self._resetting_session = True
+        self.btn_launch.config(state=tk.DISABLED)
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
+        self.btn_new_session.config(state=tk.DISABLED)
+        self.cmb_mode.config(state=tk.DISABLED)
         recorder = self.recorder
         browser_manager = self.browser_manager
         storage = self.storage
@@ -260,11 +268,19 @@ class AppGUI:
             elif browser_manager is not None and browser_manager.is_alive():
                 browser_manager.stop()
                 browser_manager.join(timeout=3.0)
-            self.root.after(0, lambda res=finalize_res: self._reset_ui_for_new_session(res))
+            try:
+                self.root.after(
+                    0,
+                    lambda res=finalize_res, bm=browser_manager: self._reset_ui_for_new_session(res, bm),
+                )
+            except (RuntimeError, tk.TclError):
+                pass
 
         threading.Thread(target=wait_and_restart, daemon=True).start()
 
-    def _reset_ui_for_new_session(self, finalize_res=None):
+    def _reset_ui_for_new_session(self, finalize_res=None, prev_browser_manager=None):
+        self._resetting_session = False
+        self.btn_new_session.config(state=tk.NORMAL)
         if finalize_res is not None and not finalize_res.ok:
             err_msg = "; ".join(finalize_res.storage_errors) or "Storage finalization failed"
             self._last_error = err_msg
@@ -273,10 +289,18 @@ class AppGUI:
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
             return
+        if prev_browser_manager is not None and prev_browser_manager.is_alive():
+            self._last_error = "Previous browser did not exit in time; close it and retry."
+            self.lbl_browser_status.config(text="Browser: Still Closing", fg="#f44336")
+            self.lbl_stats.config(text=f"Error: {self._last_error}")
+            self.btn_launch.config(state=tk.NORMAL)
+            self.cmb_mode.config(state="readonly")
+            return
         self.tree_item_map.clear()
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.btn_launch.config(state=tk.NORMAL)
+        self.cmb_mode.config(state="readonly")
         self.launch_browser()
         
     def poll_queues(self):
@@ -311,12 +335,15 @@ class AppGUI:
                         self._last_error = msg.get("error") or "Browser error"
                         self.lbl_browser_status.config(text="Browser: ERROR", fg="#f44336")
                         self.lbl_stats.config(text=f"Error: {self._last_error}")
-                        self.btn_launch.config(state=tk.NORMAL)
-                        self.cmb_mode.config(state="readonly")
-                        self.stop_recording()
-                        self.btn_start.config(state=tk.DISABLED)
+                        if not self._resetting_session:
+                            self.btn_launch.config(state=tk.NORMAL)
+                            self.cmb_mode.config(state="readonly")
+                            self.stop_recording()
+                            self.btn_start.config(state=tk.DISABLED)
                     elif state == "CLOSED":
                         self._hide_debug_banner()
+                        if self._resetting_session:
+                            continue
                         if not self._last_error:
                             self.lbl_browser_status.config(text="Browser: CLOSED", fg="#f44336")
                         self.btn_launch.config(state=tk.NORMAL)
