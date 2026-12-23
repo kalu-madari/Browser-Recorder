@@ -710,7 +710,12 @@ class NetworkRecorder:
         pw_id: str,
         raw_post: Optional[bytes],
     ) -> None:
-        """Persist raw binary fallback POST body off-lock only after txn admission."""
+        """Persist raw binary fallback POST body off-lock only after txn admission.
+
+        Disk I/O intentionally stays outside self.lock to avoid blocking event
+        threads; a concurrent seal_and_flush() can still race this write after
+        admission (see IN-06). WR-04 eliminated pre-admission eager writes.
+        """
         if (
             self.cfg.save_request_bodies
             and not txn.post_data
@@ -769,6 +774,9 @@ class NetworkRecorder:
                     txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
             return
         ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
+        # Intentional off-lock write trade-off (IN-06): keeps disk I/O off
+        # self.lock; a concurrent seal_and_flush() may finalize txn before the
+        # re-check below, leaving an unreferenced file on disk.
         res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
         with self.lock:
             if txn.finalized:
@@ -892,6 +900,9 @@ class NetworkRecorder:
             except Exception:
                 pass
             if not post_data and raw_post_bytes and self.storage and self.can_admit_new():
+                # Intentional off-lock write trade-off (IN-06): keeps disk I/O
+                # off self.lock; a concurrent seal_and_flush() may drop the
+                # manifest entry at the second lock check below.
                 try:
                     res = self.storage.save_request_body(pw_id, raw_post_bytes)
                     post_data_file = res.path if res and res.ok else None
@@ -1672,6 +1683,9 @@ class NetworkRecorder:
         if self.cfg.save_response_bodies:
             if not is_text or payload_size >= 1000:
                 if self.storage and self.can_admit_new():
+                    # Intentional off-lock write trade-off (IN-06): keeps disk
+                    # I/O off self.lock; a concurrent begin_drain()/seal_and_flush()
+                    # drops the frame record at the second lock check below.
                     res = self.storage.save_websocket_frame(
                         request_id, seq, raw_bytes, is_text
                     )
