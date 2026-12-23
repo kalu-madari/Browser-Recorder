@@ -106,21 +106,35 @@ class PageManager:
     def all_recorded_page_ids(self) -> List[str]:
         return list(self._recorded_page_ids)
 
+    def set_discovered_page_ids(
+        self, page_ids: List[str], nav_records=None
+    ) -> List[str]:
+        """Populate recorded page_ids in first-appearance order (O(1) dedup)."""
+        seen: List[str] = []
+        seen_set: set[str] = set()
+        for pid in page_ids:
+            if pid and pid not in seen_set:
+                seen_set.add(pid)
+                seen.append(pid)
+                logger.debug("Discovered page_id: %s", pid)
+        if nav_records is not None:
+            for nav in nav_records:
+                pid = nav.get("page_id")
+                if pid and pid not in seen_set:
+                    seen_set.add(pid)
+                    seen.append(pid)
+                    logger.debug("Discovered page_id from navigation: %s", pid)
+        self._recorded_page_ids = seen
+        return seen
+
     def discover_page_ids(self, loader) -> List[str]:
         """Scan the recording's manifest for all unique page_ids in sequence order.
 
         Returns a deduplicated list preserving first-appearance order.
         """
-        seen = []
-        for txn in loader.iter_transactions():
-            pid = txn.get("page_id")
-            if pid and pid not in seen:
-                seen.append(pid)
-                logger.debug("Discovered page_id: %s", pid)
-        # Also scan navigations which may reference popup page_ids
-        for nav in loader.iter_navigations():
-            pid = nav.get("page_id")
-            if pid and pid not in seen:
-                seen.append(pid)
-        self._recorded_page_ids = seen
-        return seen
+        txn_page_ids = [
+            txn.get("page_id")
+            for txn in loader.iter_transactions()
+            if txn.get("page_id")
+        ]
+        return self.set_discovered_page_ids(txn_page_ids, loader.iter_navigations())

@@ -75,6 +75,9 @@ class ReplaySession:
         self._fatal_mismatches: List[ReplayFatal] = []
         self._warnings: List[ReplayWarning] = []
 
+        # Cached navigation records from single-pass recording load
+        self._nav_records: List[dict] = []
+
         # Playwright handles (set during run())
         self._playwright = None
         self._browser = None
@@ -122,16 +125,23 @@ class ReplaySession:
             session.get("browser"),
         )
 
-        sequences = []
-        for txn in self.loader.iter_transactions():
-            sequences.append(txn["sequence"])
+        sequences: List[int] = []
+        seen_pages: List[str] = []
+        seen_pages_set: set[str] = set()
 
-        # Reload for matcher — RecordingLoader streams; we need a second pass
-        self.matcher.load_transactions(self.loader.iter_transactions())
+        def _ingest(txn_iter):
+            for txn in txn_iter:
+                sequences.append(txn["sequence"])
+                pid = txn.get("page_id")
+                if pid and pid not in seen_pages_set:
+                    seen_pages_set.add(pid)
+                    seen_pages.append(pid)
+                yield txn
+
+        self.matcher.load_transactions(_ingest(self.loader.iter_transactions()))
         self.coordinator.load_sequences(sequences)
-
-        # Discover all page_ids
-        self.page_manager.discover_page_ids(self.loader)
+        self._nav_records = list(self.loader.iter_navigations())
+        self.page_manager.set_discovered_page_ids(seen_pages, self._nav_records)
         logger.info(
             "Loaded %d sequences, %d page_ids",
             len(sequences),
@@ -168,8 +178,8 @@ class ReplaySession:
 
     def _replay_navigations(self) -> None:
         """Replay the navigation history in recorded order."""
-        # Determine initial page and URL from the first navigation record
-        nav_records = list(self.loader.iter_navigations())
+        # Determine initial page and URL from cached navigation records
+        nav_records = self._nav_records
         if not nav_records:
             logger.warning("No navigation records found — nothing to replay")
             return
