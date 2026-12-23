@@ -377,6 +377,8 @@ class NetworkRecorder:
             # Flush in-flight CDP_CORRELATED transactions (requestfinished never arrived)
             for txn in list(self.active_transactions.values()):
                 if not txn.finalized:
+                    if txn.body_status == BodyStatus.PENDING.value:
+                        txn.body_status = BodyStatus.UNAVAILABLE.value
                     txn.error = "INCOMPLETE (Recording stopped before requestfinished)"
                     txn.completed = True
                     txn.completion_time = datetime.now().isoformat()
@@ -406,6 +408,7 @@ class NetworkRecorder:
                     correlation_state="FINALIZED",
                     finalized=True,
                     schema_version=SCHEMA_VERSION,
+                    body_status=BodyStatus.UNAVAILABLE.value,
                 )
                 if self.storage:
                     self.storage.finalize_transaction(txn)
@@ -435,6 +438,7 @@ class NetworkRecorder:
                     correlation_state="FINALIZED",
                     finalized=True,
                     schema_version=SCHEMA_VERSION,
+                    body_status=BodyStatus.UNAVAILABLE.value,
                 )
                 if self.storage:
                     self.storage.finalize_transaction(txn)
@@ -500,6 +504,8 @@ class NetworkRecorder:
                         if mapped_cdp_id == cdp_id:
                             del self.pw_to_active[mapped_pw_id]
                     if not txn.finalized:
+                        if txn.body_status == BodyStatus.PENDING.value:
+                            txn.body_status = BodyStatus.UNAVAILABLE.value
                         txn.error = "INCOMPLETE (Page Closed)"
                         txn.completed = True
                         txn.completion_time = datetime.now().isoformat()
@@ -779,6 +785,7 @@ class NetworkRecorder:
                         schema_version=SCHEMA_VERSION,
                         failure_group_id=gid,
                         failure_ambiguity=is_amb,
+                        body_status=BodyStatus.NOT_APPLICABLE.value,
                     )
                     txn.completed = True
                     txn.completion_time = datetime.now().isoformat()
@@ -1426,6 +1433,8 @@ class NetworkRecorder:
             txn.correlation_state = "PLAYWRIGHT_ONLY_FAILED"
             
         txn.error = failure_reason
+        if txn.body_status == BodyStatus.PENDING.value:
+            txn.body_status = BodyStatus.NOT_APPLICABLE.value
 
         self._finalize_txn(txn)
 

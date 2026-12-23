@@ -376,3 +376,67 @@ class TestFailureGroupsAndPostDataSha256:
         assert "request.headers" in checked
         assert "request.response()" in checked
         assert len(_read_manifest(storage)) == 2
+
+    def test_failed_and_incomplete_finalizations_never_leave_body_status_pending(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        page2 = FakePage("page-002")
+        f1 = FakeFrame("f1", page)
+        f2 = FakeFrame("f2", page2)
+
+        # 1. CDP failure
+        recorder.attach_cdp_request("http://ex.com/cdp-fail", "GET", "cdp-fail-1", {}, {"frameId": "F1"}, "page-001")
+        recorder.attach_cdp_loading_finished("cdp-fail-1", error="net::ERR_FAILED")
+
+        # 2. PW failure
+        pw_fail = FakeRequest("pw-fail-1", "http://ex.com/pw-fail", frame=f1, failure="net::ERR_ABORTED")
+        recorder.handle_request(pw_fail, "page-001")
+        recorder.handle_request_failed(pw_fail)
+
+        # 3. Active transaction finalized by page close
+        from models import TransactionState
+        active_close_txn = TransactionState(
+            id="cdp-close-1",
+            sequence=100,
+            url="http://ex.com/page-close",
+            method="GET",
+            request_headers={},
+            request_time="2026-01-01T00:00:00",
+            resource_type="xhr",
+            page_id="page-002",
+            frame_id="F2",
+            frame_url="http://ex.com/",
+        )
+        recorder.active_transactions["cdp-close-1"] = active_close_txn
+        recorder.pw_to_active["pw-close-1"] = "cdp-close-1"
+        recorder.handle_page_close("page-002")
+
+        # 4. Active transaction, CDP orphan, and PW orphan flushed on seal_and_flush
+        active_seal_txn = TransactionState(
+            id="cdp-seal-1",
+            sequence=101,
+            url="http://ex.com/active-seal",
+            method="GET",
+            request_headers={},
+            request_time="2026-01-01T00:00:00",
+            resource_type="xhr",
+            page_id="page-001",
+            frame_id="F1",
+            frame_url="http://ex.com/",
+        )
+        recorder.active_transactions["cdp-seal-1"] = active_seal_txn
+        recorder.attach_cdp_request("http://ex.com/cdp-orphan", "GET", "cdp-orphan-1", {}, {"frameId": "F1"}, "page-001")
+        pw_orphan = FakeRequest("pw-orphan-1", "http://ex.com/pw-orphan", frame=f1)
+        recorder.handle_request(pw_orphan, "page-001")
+        recorder.seal_and_flush()
+
+        rows_by_url = {row["url"]: row for row in _read_manifest(storage)}
+        assert rows_by_url["http://ex.com/cdp-fail"]["body_status"] == BodyStatus.NOT_APPLICABLE.value
+        assert rows_by_url["http://ex.com/pw-fail"]["body_status"] == BodyStatus.NOT_APPLICABLE.value
+        assert rows_by_url["http://ex.com/page-close"]["body_status"] == BodyStatus.UNAVAILABLE.value
+        assert rows_by_url["http://ex.com/active-seal"]["body_status"] == BodyStatus.UNAVAILABLE.value
+        assert rows_by_url["http://ex.com/cdp-orphan"]["body_status"] == BodyStatus.UNAVAILABLE.value
+        assert rows_by_url["http://ex.com/pw-orphan"]["body_status"] == BodyStatus.UNAVAILABLE.value
+        assert all(r["body_status"] != BodyStatus.PENDING.value for r in rows_by_url.values())
