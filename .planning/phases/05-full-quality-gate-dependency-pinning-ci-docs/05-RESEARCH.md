@@ -387,18 +387,18 @@ New files (`requirements.lock`, `.github/workflows/ci.yml`, `extensions/cookie-e
 | A2 | Cookie-Editor `v1.13.0` upstream commit hash `0d88685` came from web search summary (not directly fetched from GitHub API) | DOC-03 | Minor provenance inaccuracy if search snippet truncated/mismatched commit; verify against `https://github.com/Moustachauve/cookie-editor/releases/tag/v1.13.0` when writing `PROVENANCE.md`, or explicitly state if full 40-char SHA could not be fetched. |
 | A3 | Official GPL-3.0 text (`gnu.org/licenses/gpl-3.0.txt`) is not present locally and must be fetched verbatim at execution time (with zero paraphrasing) | DOC-03 | If execution environment has no outbound network, executor must flag a checkpoint rather than writing GPL-3.0 from memory. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **Retire `run_all.bat` — delete or replace with deprecation stub?**
+1. **Retire `run_all.bat` — delete or replace with deprecation stub?** — **RESOLVED (05-01):** Retire via `git rm run_all.bat` alongside the 4 broken `test_reliability_*.py` scripts; `README.md`/`SKILL.md` point users to `pytest -c pytest-recorder.ini`.
    - What we know: `run_all.bat` is git-tracked and deceptive (`ALL TESTS PASSED!` printed before 4 unchecked, 0-assert scripts).
-   - Recommendation: Either `git rm run_all.bat` (cleanest) or replace with a 2-line stub (`echo Deprecated: use pytest -c pytest-recorder.ini & exit /b 1` — actually prefer `pytest -c pytest-recorder.ini` forwarding or `git rm`). Deleting removes a broken artifact entirely while `README.md`/`SKILL.md` point users to `pytest -c pytest-recorder.ini`.
+   - Decision implemented in `05-01-PLAN.md`: `git rm run_all.bat` removes the deceptive script cleanly from both working tree and git index (reversible from git history).
 
-2. **Git-tracked legacy `test_reliability_*.py` (4 files) — delete or leave with notice?**
+2. **Git-tracked legacy `test_reliability_*.py` (4 files) — delete or leave with notice?** — **RESOLVED (05-01):** Retire all 4 broken zero-assert tracked files via `git rm`; leave the 22 untracked scratch scripts and 14 other tracked legacy scripts untouched.
    - What we know: All 4 have 0 assertions, hardcoded ports (`8201–8204`), and `test_reliability_websockets.py:55` has a JS SyntaxError. Their scenarios are covered by `recorder_tests/` (once the live ephemeral WS test is added).
-   - Recommendation: Remove the 4 broken `test_reliability_*.py` files (or clearly leave untouched? Check with user/planner — retiring them alongside `run_all.bat` prevents future agents from running fake checks; never touch the 22 *untracked* scratch scripts or the 14 other tracked legacy scripts unless scoped explicitly).
+   - Decision implemented in `05-01-PLAN.md`: `git rm test_reliability_page_close.py test_reliability_post_bodies.py test_reliability_tx_id.py test_reliability_websockets.py` after `recorder_tests/test_websocket_lifecycle_live.py` passes; hard boundary protects all 22 untracked scratch scripts and 14 other tracked legacy scripts.
 
-3. **Full `test_replay_foundation.py` / `test_recorder_unit.py` disposition:**
-   - Recommendation: Keep root `test_recorder_unit.py` and `test_replay_foundation.py` OR migrate their assertions into `recorder_tests/` (`test_migrated_unit.py`, `test_migrated_replay_foundation.py` using `tmp_path` + `127.0.0.1:0`, eliminating `ResourceWarning`). Migrating into `recorder_tests/` guarantees CI executes all 46 assertions automatically.
+3. **Full `test_replay_foundation.py` / `test_recorder_unit.py` disposition:** — **RESOLVED (05-01):** Keep root `test_recorder_unit.py` and `test_replay_foundation.py` intact for backwards compatibility AND port all 46 tests into `recorder_tests/` (`test_recorder_unit_ported.py`, `test_replay_foundation_ported.py`) using `tmp_path`, local `AppConfig(...)` via `cfg=`, `127.0.0.1:0`, and `storage.close_handles()`.
+   - Decision implemented in `05-01-PLAN.md`: All 6 unit tests and all 40 replay foundation tests run automatically inside CI via `pytest -c pytest-recorder.ini` with zero `ResourceWarning`s and zero global `config` mutation.
 
 ## Environment Availability
 
