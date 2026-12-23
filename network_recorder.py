@@ -552,6 +552,8 @@ class NetworkRecorder:
         if not self.can_admit_new():
             return
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             self.seq_counter += 1
             seq = self.seq_counter
             ts = datetime.now().isoformat()
@@ -821,9 +823,10 @@ class NetworkRecorder:
         Does NOT perform FIFO queue lookup. Playwright data stays isolated
         until the timing fingerprint proves which CDP requestId it belongs to.
         """
-        if not self.can_admit_new():
-            return
-        pw_id = self.get_pw_request_id(request)
+        with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
+            pw_id = self.get_pw_request_id(request)
         ts = datetime.now().isoformat()
 
         # Read post_data here, in the Playwright event callback thread,
@@ -842,7 +845,7 @@ class NetworkRecorder:
                 post_data = request.post_data
             except Exception:
                 pass
-            if not post_data and raw_post_bytes and self.storage:
+            if not post_data and raw_post_bytes and self.storage and self.can_admit_new():
                 try:
                     res = self.storage.save_request_body(pw_id, raw_post_bytes)
                     post_data_file = res.path if res and res.ok else None
@@ -854,8 +857,15 @@ class NetworkRecorder:
             hashlib.sha256(raw_post_bytes).hexdigest() if raw_post_bytes else None
         )
 
+        req_headers = dict(request.headers)
+        req_frame = request.frame
+        req_frame_url = req_frame.url if req_frame else ""
+        req_url = request.url
+        req_method = request.method
+        req_resource_type = request.resource_type
+
         cookies = []
-        cookie_header = request.headers.get("cookie", "")
+        cookie_header = req_headers.get("cookie", "")
         if cookie_header:
             cookies = [
                 {
@@ -866,15 +876,17 @@ class NetworkRecorder:
             ]
 
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             record = PendingPWRecord(
                 pw_id=pw_id,
                 page_id=page_id,
-                pw_frame=request.frame,
-                url=request.url,
-                method=request.method,
-                request_headers=dict(request.headers),
-                resource_type=request.resource_type,
-                frame_url=request.frame.url if request.frame else "",
+                pw_frame=req_frame,
+                url=req_url,
+                method=req_method,
+                request_headers=req_headers,
+                resource_type=req_resource_type,
+                frame_url=req_frame_url,
                 request_cookies=cookies,
                 post_data=post_data,
                 post_data_file=post_data_file,
@@ -1445,9 +1457,9 @@ class NetworkRecorder:
     # -----------------------------------------------------------------------
 
     def attach_cdp_websocket(self, url: str, request_id: str, page_id: str, event: dict):
-        if not self.can_admit_new():
-            return
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             ts = datetime.now().isoformat()
             ws_state = WebSocketState(
                 id=request_id, page_id=page_id, url=url, created_time=ts
@@ -1464,9 +1476,9 @@ class NetworkRecorder:
         status: int = None,
         status_text: str = None,
     ):
-        if not self.can_admit_new():
-            return
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
                 return
@@ -1504,9 +1516,9 @@ class NetworkRecorder:
             del self.active_websockets[request_id]
 
     def attach_cdp_websocket_frame(self, request_id: str, direction: str, response: dict):
-        if not self.can_admit_new():
-            return
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
                 return
@@ -1537,7 +1549,7 @@ class NetworkRecorder:
         payload_file = None
         if self.cfg.save_response_bodies:
             if not is_text or payload_size >= 1000:
-                if self.storage:
+                if self.storage and self.can_admit_new():
                     res = self.storage.save_websocket_frame(
                         request_id, seq, raw_bytes, is_text
                     )
@@ -1557,6 +1569,8 @@ class NetworkRecorder:
         )
 
         with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
                 return

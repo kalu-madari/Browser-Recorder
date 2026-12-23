@@ -300,3 +300,44 @@ class TestCaptureStateMachine:
         # Calling finalize_capture_session again is idempotent
         result2 = finalize_capture_session(recorder, browser_manager=None, storage=storage)
         assert result2.already_finalized is True
+
+    def test_handle_request_and_ws_frame_recheck_state_under_lock(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        recorder.start_recording()
+        recorder.attach_cdp_websocket("ws://race.test/ws", "ws-race", "page-001", {})
+
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+
+        class _RacingRequest(FakeRequest):
+            @property
+            def post_data_buffer(self):
+                # Simulate seal_and_flush() racing while post_data is read off-lock
+                recorder.seal_and_flush()
+                return b"\x00\x01binary"
+
+            @post_data_buffer.setter
+            def post_data_buffer(self, _value):
+                pass
+
+        req = _RacingRequest("r-race", "http://race.test/upload", method="POST", frame=frame)
+        recorder.handle_request(req, "page-001")
+
+        assert recorder.state == CaptureState.SEALED
+        assert recorder.pending_pw == {}
+        req_bodies_dir = os.path.join(storage.capture_dir, "request_bodies")
+        assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []
+
+        # Also verify WS frame rejects admission when transitioning to DRAINING/SEALED
+        recorder2, storage2, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        recorder2.start_recording()
+        recorder2.attach_cdp_websocket("ws://race.test/ws2", "ws-race-2", "page-001", {})
+        recorder2.begin_drain()
+        recorder2.attach_cdp_websocket_frame(
+            "ws-race-2", "received", {"opcode": 1, "payloadData": "x" * 1200}
+        )
+        assert recorder2.active_websockets["ws-race-2"].frames == []
+        ws_dir = os.path.join(storage2.capture_dir, "websocket")
+        assert not os.path.exists(ws_dir) or os.listdir(ws_dir) == []
