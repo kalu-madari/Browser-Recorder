@@ -23,7 +23,7 @@ covered_files:
   - "recorder_tests/test_record_cli_contract.py"
   - "recorder_tests/test_resource_bounds.py"
   - "storage.py"
-covered_digest: "v4:sha256:feabf19b11d6c7b4a93921b09016e55553beb45058d2a8d1cc5859a4e493d9ed"
+covered_digest: "v4:sha256:e3c1c51c0c20985b9f425b1a69418529eb82ec0cc12de32a3a9d736f7b8900ac"
 behavior_unverified: 0
 overrides_applied: 0
 ---
