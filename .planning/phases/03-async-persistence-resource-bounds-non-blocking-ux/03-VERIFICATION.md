@@ -21,7 +21,7 @@ covered_files:
   - "recorder_tests/test_persistence_worker.py"
   - "recorder_tests/test_resource_bounds.py"
   - "storage.py"
-covered_digest: "v4:sha256:e297c22d0f61f88e5d22dd431eb37f3f9c0920cae2f962fb32fd2c843d502e36"
+covered_digest: "v4:sha256:5aa533231f8cdad2a565a3bbb4b60e85fd05ec4ce3df18aed98fc6623f294fb3"
 behavior_unverified: 0
 overrides_applied: 0
 human_verification:
