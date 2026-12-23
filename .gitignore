@@ -62,3 +62,12 @@ stress_test_script.py
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Unrelated gcode / gemini_code CLI tool sharing this directory
+/GCODE.md
+/gcode.cmd
+/gcode.py
+/gemini_code/
+/pyproject.toml
+/requirements-gcode.txt
+/tests/
