@@ -343,6 +343,7 @@ class FrameRegistry:
         self.lock = threading.RLock()
         self._mapping: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
         self._page_frames: Dict[str, "weakref.WeakSet[Any]"] = {}
+        self._frame_to_page: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
 
     def map_frame(self, pw_frame, cdp_frame_id: str):
         if not pw_frame or not cdp_frame_id:
@@ -353,6 +354,7 @@ class FrameRegistry:
             try:
                 self._mapping[pw_frame] = cdp_frame_id
                 if page_id:
+                    self._frame_to_page[pw_frame] = page_id
                     frame_set = self._page_frames.get(page_id)
                     if frame_set is None:
                         frame_set = weakref.WeakSet()
@@ -367,6 +369,16 @@ class FrameRegistry:
         with self.lock:
             try:
                 self._mapping.pop(pw_frame, None)
+                page_id = self._frame_to_page.pop(pw_frame, None)
+                if not page_id:
+                    page = getattr(pw_frame, "page", None)
+                    page_id = getattr(page, "_page_id", None) if page else None
+                if page_id:
+                    frame_set = self._page_frames.get(page_id)
+                    if frame_set is not None:
+                        frame_set.discard(pw_frame)
+                        if not frame_set:
+                            del self._page_frames[page_id]
             except TypeError:
                 pass
 
@@ -376,6 +388,7 @@ class FrameRegistry:
             if frames:
                 for frame in list(frames):
                     self._mapping.pop(frame, None)
+                    self._frame_to_page.pop(frame, None)
 
     def get_cdp_frame_id(self, pw_frame):
         if not pw_frame:

@@ -282,3 +282,262 @@ def test_shadow_dom_fallback_when_init_script_absent(tmp_path):
     assert '<div id="closed-host"></div>' in content
     no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", content, flags=re.S | re.I)
     assert "CLOSED_SHADOW_SECRET" not in no_scripts
+
+
+# ---------------------------------------------------------------------------
+# REC-09: FrameRegistry.remove_frame / handle_page_close leak cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_frame_registry_remove_frame_clears_page_frames_when_page_none():
+    from conftest import FakeFrame, FakePage
+    from network_recorder import FrameRegistry
+
+    registry = FrameRegistry()
+    page = FakePage("page-001")
+    frame = FakeFrame("f-1", page)
+    registry.map_frame(frame, "CDP-F1")
+
+    assert frame in registry._page_frames["page-001"]
+    assert registry._frame_to_page.get(frame) == "page-001"
+
+    # Simulate detached frame whose .page reference has already been cleared
+    frame.page = None
+    registry.remove_frame(frame)
+
+    assert "page-001" not in registry._page_frames
+    assert frame not in registry._mapping
+    assert frame not in registry._frame_to_page
+    # Existing FrameRegistry contract returns "unknown" for unmapped truthy frames
+    assert registry.get_cdp_frame_id(frame) == "unknown"
+
+
+@pytest.mark.unit
+def test_frame_registry_keeps_weakset_and_other_frames():
+    import weakref
+    from conftest import FakeFrame, FakePage
+    from network_recorder import FrameRegistry
+
+    registry = FrameRegistry()
+    page = FakePage("page-001")
+    f1 = FakeFrame("f-1", page)
+    f2 = FakeFrame("f-2", page)
+    registry.map_frame(f1, "CDP-F1")
+    registry.map_frame(f2, "CDP-F2")
+
+    f1.page = None
+    registry.remove_frame(f1)
+
+    assert "page-001" in registry._page_frames
+    assert isinstance(registry._page_frames["page-001"], weakref.WeakSet)
+    assert list(registry._page_frames["page-001"]) == [f2]
+    assert f1 not in registry._frame_to_page
+    assert registry._frame_to_page.get(f2) == "page-001"
+
+    f2.page = None
+    registry.remove_frame(f2)
+    assert "page-001" not in registry._page_frames
+    assert f2 not in registry._frame_to_page
+
+
+@pytest.mark.unit
+def test_frame_registry_handle_page_close_clears_frame_to_page():
+    from conftest import FakeFrame, FakePage
+    from network_recorder import FrameRegistry
+
+    registry = FrameRegistry()
+    p1 = FakePage("page-001")
+    p2 = FakePage("page-002")
+    f1 = FakeFrame("f-1", p1)
+    f2 = FakeFrame("f-2", p1)
+    f3 = FakeFrame("f-3", p2)
+    registry.map_frame(f1, "CDP-F1")
+    registry.map_frame(f2, "CDP-F2")
+    registry.map_frame(f3, "CDP-F3")
+
+    registry.handle_page_close("page-001")
+
+    assert "page-001" not in registry._page_frames
+    assert f1 not in registry._mapping
+    assert f2 not in registry._mapping
+    assert f1 not in registry._frame_to_page
+    assert f2 not in registry._frame_to_page
+    # Unrelated page intact
+    assert registry._mapping.get(f3) == "CDP-F3"
+    assert registry._frame_to_page.get(f3) == "page-002"
+    assert f3 in registry._page_frames["page-002"]
+
+
+# ---------------------------------------------------------------------------
+# REC-10: Dead recent_navs removal & frame/nav/DOM map purging
+# ---------------------------------------------------------------------------
+
+
+def _make_bm_unit(tmp_path):
+    from conftest import FakePage
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "captures"),
+        headless=True,
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud"),
+        enable_dom_snapshots=True,
+        enable_interactions=False,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    ctrl_q: queue.Queue = queue.Queue(maxsize=32)
+    bm = bm_mod.BrowserManager(recorder, ctrl_q, browser_mode="isolated", cfg=cfg)
+    return bm, recorder, storage, FakePage
+
+
+class _EvalFakeFrame:
+    """Weakref-capable frame double supporting evaluate() for capture_frame_dom()."""
+
+    def __init__(self, guid, page, url="http://example.test/", html="<!DOCTYPE html><html><body>hi</body></html>"):
+        from conftest import FakeImpl
+        self._impl_obj = FakeImpl(guid)
+        self.page = page
+        self.url = url
+        self._html = html
+
+    def is_detached(self):
+        return False
+
+    def evaluate(self, js):
+        return self._html
+
+
+@pytest.mark.unit
+def test_nav_cleanup_no_recent_navs_and_purge_on_detach(tmp_path):
+    bm, recorder, storage, FakePage = _make_bm_unit(tmp_path)
+    try:
+        assert not hasattr(bm, "recent_navs")
+
+        page = FakePage("page-001")
+        page.title = lambda: "Title"
+        main_frame = _EvalFakeFrame("mf-1", page, "http://example.test/")
+        iframe = _EvalFakeFrame("if-1", page, "http://example.test/sub")
+        page.main_frame = main_frame
+        bm.pages_by_id["page-001"] = page
+
+        recorder.frame_registry.map_frame(main_frame, "CDP-MAIN")
+        recorder.frame_registry.map_frame(iframe, "CDP-SUB")
+
+        bm._handle_navigation_event(
+            "page-001",
+            {"frame": {"id": "CDP-MAIN", "url": "http://example.test/"}, "type": "nav"},
+            is_within_document=False,
+        )
+        bm._handle_navigation_event(
+            "page-001",
+            {"frame": {"id": "CDP-SUB", "parentId": "CDP-MAIN", "url": "http://example.test/sub"}, "type": "nav"},
+            is_within_document=False,
+        )
+        bm.capture_frame_dom(main_frame, "page-001", "test")
+        bm.capture_frame_dom(iframe, "page-001", "test")
+
+        assert "CDP-MAIN" in bm.frame_urls and "CDP-SUB" in bm.frame_urls
+        assert "CDP-MAIN" in bm.latest_nav_id and "CDP-SUB" in bm.latest_nav_id
+        assert "CDP-MAIN" in bm.latest_dom_id and "CDP-SUB" in bm.latest_dom_id
+
+        # Detach iframe (simulate page cleared before callback too)
+        iframe.page = None
+        bm._on_frame_detached("page-001", iframe)
+
+        assert "CDP-SUB" not in bm.frame_urls
+        assert "CDP-SUB" not in bm.latest_nav_id
+        assert "CDP-SUB" not in bm.latest_dom_id
+        assert iframe not in recorder.frame_registry._mapping
+
+        # Main frame completely untouched
+        assert "CDP-MAIN" in bm.frame_urls
+        assert "CDP-MAIN" in bm.latest_nav_id
+        assert "CDP-MAIN" in bm.latest_dom_id
+        assert main_frame in recorder.frame_registry._mapping
+    finally:
+        recorder.seal_and_flush()
+        storage.finalize()
+
+
+@pytest.mark.unit
+def test_nav_cleanup_purge_on_page_close(tmp_path):
+    bm, recorder, storage, FakePage = _make_bm_unit(tmp_path)
+    try:
+        p1 = FakePage("page-001")
+        p1.title = lambda: "P1"
+        p1_main = _EvalFakeFrame("p1m", p1, "http://one.test/")
+        p1_sub = _EvalFakeFrame("p1s", p1, "http://one.test/sub")
+        p1.main_frame = p1_main
+        bm.pages_by_id["page-001"] = p1
+        recorder.frame_registry.map_frame(p1_main, "CDP-P1-M")
+        recorder.frame_registry.map_frame(p1_sub, "CDP-P1-S")
+
+        p2 = FakePage("page-002")
+        p2.title = lambda: "P2"
+        p2_main = _EvalFakeFrame("p2m", p2, "http://two.test/")
+        p2.main_frame = p2_main
+        bm.pages_by_id["page-002"] = p2
+        recorder.frame_registry.map_frame(p2_main, "CDP-P2-M")
+
+        bm._handle_navigation_event(
+            "page-001",
+            {"frame": {"id": "CDP-P1-M", "url": "http://one.test/"}, "type": "nav"},
+            is_within_document=False,
+        )
+        bm._handle_navigation_event(
+            "page-001",
+            {"frame": {"id": "CDP-P1-S", "parentId": "CDP-P1-M", "url": "http://one.test/sub"}, "type": "nav"},
+            is_within_document=False,
+        )
+        bm._handle_navigation_event(
+            "page-002",
+            {"frame": {"id": "CDP-P2-M", "url": "http://two.test/"}, "type": "nav"},
+            is_within_document=False,
+        )
+        bm.capture_frame_dom(p1_main, "page-001", "test")
+        bm.capture_frame_dom(p1_sub, "page-001", "test")
+        bm.capture_frame_dom(p2_main, "page-002", "test")
+
+        bm._on_page_close("page-001")
+
+        for fid in ("CDP-P1-M", "CDP-P1-S"):
+            assert fid not in bm.frame_urls
+            assert fid not in bm.latest_nav_id
+            assert fid not in bm.latest_dom_id
+        assert "page-001" not in bm._page_frame_ids
+
+        # Unrelated open page intact
+        assert "CDP-P2-M" in bm.frame_urls
+        assert "CDP-P2-M" in bm.latest_nav_id
+        assert "CDP-P2-M" in bm.latest_dom_id
+        assert "CDP-P2-M" in bm._page_frame_ids["page-002"]
+    finally:
+        recorder.seal_and_flush()
+        storage.finalize()
+
+
+@pytest.mark.unit
+def test_nav_cleanup_unknown_frame_id_ignored(tmp_path):
+    bm, recorder, storage, FakePage = _make_bm_unit(tmp_path)
+    try:
+        bm.frame_urls["unknown"] = "http://keep-unrelated/"
+        bm.latest_nav_id["unknown"] = "nav-keep"
+        bm.latest_dom_id["unknown"] = "dom-keep"
+
+        bm._track_frame_id("page-001", None)
+        bm._track_frame_id("page-001", "")
+        bm._track_frame_id("page-001", "unknown")
+        assert "page-001" not in bm._page_frame_ids
+
+        bm._purge_frame_state(None, page_id="page-001")
+        bm._purge_frame_state("", page_id="page-001")
+        bm._purge_frame_state("unknown", page_id="page-001")
+        assert bm.frame_urls["unknown"] == "http://keep-unrelated/"
+        assert bm.latest_nav_id["unknown"] == "nav-keep"
+        assert bm.latest_dom_id["unknown"] == "dom-keep"
+    finally:
+        recorder.seal_and_flush()
+        storage.finalize()

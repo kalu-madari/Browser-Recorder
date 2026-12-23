@@ -234,9 +234,9 @@ class BrowserManager(threading.Thread):
         self._pending_terminal_states: deque = deque()
         self.nav_counter = 0
         self.frame_urls = {} # frame_id -> url
-        self.recent_navs = {} # nav_id -> NavigationRecord
         self.latest_nav_id = {}
         self.latest_dom_id = {}
+        self._page_frame_ids: Dict[str, set] = {}
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -993,6 +993,30 @@ class BrowserManager(threading.Thread):
         except Exception as e:
             logger.warning(f"Could not attach CDP session to {page_id}: {e}")
 
+    def _track_frame_id(self, page_id: Optional[str], frame_id: Optional[str]):
+        if not page_id or not frame_id or frame_id == "unknown":
+            return
+        self._page_frame_ids.setdefault(page_id, set()).add(frame_id)
+
+    def _purge_frame_state(self, frame_id: Optional[str], page_id: Optional[str] = None):
+        if not frame_id or frame_id == "unknown":
+            return
+        self.frame_urls.pop(frame_id, None)
+        self.latest_nav_id.pop(frame_id, None)
+        self.latest_dom_id.pop(frame_id, None)
+        if page_id is not None:
+            frame_ids = self._page_frame_ids.get(page_id)
+            if frame_ids is not None:
+                frame_ids.discard(frame_id)
+                if not frame_ids:
+                    del self._page_frame_ids[page_id]
+
+    def _on_frame_detached(self, page_id: str, frame):
+        # Look up canonical CDP frame_id BEFORE removing from FrameRegistry.
+        cdp_frame_id = self.recorder.frame_registry.get_cdp_frame_id(frame)
+        self.recorder.frame_registry.remove_frame(frame)
+        self._purge_frame_state(cdp_frame_id, page_id=page_id)
+
     def on_page(self, page):
         if getattr(page, '_page_id', None):
             return
@@ -1010,7 +1034,7 @@ class BrowserManager(threading.Thread):
         page.on("requestfailed", lambda r: self.recorder.handle_request_failed(r))
         page.on("close", lambda p: self._on_page_close(page_id))
         page.on("load", lambda p: self._enqueue_command({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}, critical=False))
-        page.on("framedetached", lambda f: self.recorder.frame_registry.remove_frame(f))
+        page.on("framedetached", lambda f: self._on_frame_detached(page_id, f))
         page.on("download", lambda d: self._on_download(page_id, d))
         
         # Schedule CDP attachment outside the on("page") callback
@@ -1037,6 +1061,7 @@ class BrowserManager(threading.Thread):
         nav_type_cdp = event.get("type", "unknown") if not is_within_document else "navigatedWithinDocument"
         from_url = self.frame_urls.get(frame_id)
         self.frame_urls[frame_id] = to_url
+        self._track_frame_id(page_id, frame_id)
         
         self.nav_counter += 1
         nav_id = f"nav-{self.nav_counter:06d}"
@@ -1074,7 +1099,6 @@ class BrowserManager(threading.Thread):
             dom_snapshot_id=dom_snapshot_id,
             error=None
         )
-        self.recent_navs[nav_id] = record
         self.recorder.submit_storage_task(
             WriteTask(
                 kind="navigation",
@@ -1085,6 +1109,7 @@ class BrowserManager(threading.Thread):
             )
         )
         self.latest_nav_id[frame_id] = nav_id
+        self._track_frame_id(page_id, frame_id)
         
         # Request DOM snapshot for this navigation
         self._enqueue_command({"action": "capture_dom", "reason": "Navigation", "nav_id": nav_id, "nav_frame_id": frame_id, "dom_snapshot_id": dom_snapshot_id, "page_id": page_id}, critical=False)
@@ -1094,6 +1119,9 @@ class BrowserManager(threading.Thread):
 
     def _on_page_close(self, page_id):
         self.pages_by_id.pop(page_id, None)
+        frame_ids = self._page_frame_ids.pop(page_id, set())
+        for fid in frame_ids:
+            self._purge_frame_state(fid)
         if page_id in self.cdp_sessions:
             try:
                 # Playwright automatically detaches CDP on page close, 
@@ -1182,6 +1210,7 @@ class BrowserManager(threading.Thread):
                     )
                 )
                 self.latest_dom_id[f_id] = record.snapshot_id
+                self._track_frame_id(page_id, f_id)
         except Exception as e:
             logger.error(f"DOM capture failed for {page_id}: {e}")
 
