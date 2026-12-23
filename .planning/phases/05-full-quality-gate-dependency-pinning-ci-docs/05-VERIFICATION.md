@@ -4,6 +4,7 @@ verified: 2026-12-23T12:31:18Z
 status: human_needed
 score: 19/20 must-haves verified
 covered_files:
+  - .gitattributes
   - .github/workflows/ci.yml
   - .planning/phases/05-full-quality-gate-dependency-pinning-ci-docs/05-01-PLAN.md
   - .planning/phases/05-full-quality-gate-dependency-pinning-ci-docs/05-01-SUMMARY.md
@@ -16,6 +17,7 @@ covered_files:
   - extensions/cookie-editor/LICENSE
   - extensions/cookie-editor/NOTICE
   - extensions/cookie-editor/PROVENANCE.md
+  - recorder_tests/conftest.py
   - recorder_tests/test_phase5_repo_gates.py
   - recorder_tests/test_recorder_unit_ported.py
   - recorder_tests/test_replay_foundation_ported.py
@@ -23,7 +25,7 @@ covered_files:
   - requirements-dev.txt
   - requirements.lock
   - requirements.txt
-covered_digest: "v4:sha256:883b6ab6e236edfe83d5c7769438acda8e7461b3864d68b26ee5867ca4c09268"
+covered_digest: "v4:sha256:e8f674fcfd03bbbcb611f8f269d2c16b9ca4d5dd19224c0bb6d07a50292797db"
 behavior_unverified: 1
 overrides_applied: 0
 behavior_unverified_items:
