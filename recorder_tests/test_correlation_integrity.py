@@ -441,3 +441,33 @@ class TestFailureGroupsAndPostDataSha256:
         assert rows_by_url["http://ex.com/cdp-orphan"]["body_status"] == BodyStatus.UNAVAILABLE.value
         assert rows_by_url["http://ex.com/pw-orphan"]["body_status"] == BodyStatus.UNAVAILABLE.value
         assert all(r["body_status"] != BodyStatus.PENDING.value for r in rows_by_url.values())
+
+    def test_handle_request_failed_path3_saves_binary_post_data_buffer(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        raw_payload = b"\x00\x02failed-binary\xfe\xff"
+
+        # Call handle_request_failed directly without prior handle_request (Path 3 fallback)
+        req = FakeRequest(
+            "pw-fail-bin",
+            "http://ex.com/fail-upload",
+            method="POST",
+            frame=frame,
+            failure="net::ERR_CONNECTION_RESET",
+            post_data=None,
+            post_data_buffer=raw_payload,
+        )
+        recorder.handle_request_failed(req)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["correlation_state"] == "PLAYWRIGHT_ONLY_FAILED"
+        assert row["post_data_sha256"] == hashlib.sha256(raw_payload).hexdigest()
+        assert row["post_data_file"] is not None
+        assert os.path.isfile(os.path.join(storage.capture_dir, row["post_data_file"]))
+        with open(os.path.join(storage.capture_dir, row["post_data_file"]), "rb") as fh:
+            assert fh.read() == raw_payload

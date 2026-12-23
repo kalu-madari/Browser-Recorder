@@ -1284,6 +1284,7 @@ class NetworkRecorder:
         fallback_frame_url = ""
         fallback_resource_type = "other"
         fallback_post_data: Optional[str] = None
+        fallback_post_data_file: Optional[str] = None
         fallback_post_data_sha256: Optional[str] = None
         if need_pw_fallback:
             fallback_headers = dict(request.headers)
@@ -1295,6 +1296,18 @@ class NetworkRecorder:
                 except Exception:
                     pass
             raw_post = _extract_post_data_bytes(request, fallback_post_data)
+            if (
+                self.cfg.save_request_bodies
+                and not fallback_post_data
+                and raw_post
+                and self.storage
+                and self.can_admit_new()
+            ):
+                try:
+                    res = self.storage.save_request_body(pw_id, raw_post)
+                    fallback_post_data_file = res.path if res and res.ok else None
+                except Exception as e:
+                    logger.error(f"Request body save error on failed request: {e}")
             fallback_post_data_sha256 = (
                 hashlib.sha256(raw_post).hexdigest() if raw_post else None
             )
@@ -1406,6 +1419,7 @@ class NetworkRecorder:
                         frame_id=self.frame_registry.get_cdp_frame_id(req_frame) if req_frame else "unknown",
                         frame_url=fallback_frame_url,
                         post_data=fallback_post_data,
+                        post_data_file=fallback_post_data_file,
                         post_data_sha256=fallback_post_data_sha256,
                         correlation_state=corr_state,
                         schema_version=SCHEMA_VERSION,
