@@ -1,0 +1,31 @@
+THIRD-PARTY SOFTWARE NOTICE — Cookie-Editor
+
+This directory (`extensions/cookie-editor/`) contains third-party software:
+
+  Component:            Cookie-Editor
+  Author / Copyright:   Moustachauve
+  Version:              1.13.0
+  Release Tag:          v1.13.0
+  Upstream Commit SHA:  0d88685ac6fac0768205772023191136cf295caf
+  License:              GPL-3.0-only
+  Upstream Repository:  https://github.com/Moustachauve/cookie-editor
+  Corresponding Source: https://github.com/Moustachauve/cookie-editor/tree/v1.13.0
+
+License Separation Notice:
+  Cookie-Editor is distributed under the GNU General Public License, Version 3
+  only (`GPL-3.0-only`). The full verbatim text of the GPL-3.0 license is
+  provided in `LICENSE` in this same directory.
+
+  The repository root `LICENSE` (MIT License) covers Browser Recorder and does
+  NOT apply to `extensions/cookie-editor/`.
+
+Artifact & Modification Status:
+  The 67 pre-existing files in `extensions/cookie-editor/` are vendored
+  runtime Chrome extension build artifacts from Cookie-Editor v1.13.0. No
+  Browser Recorder modifications have been made to the vendored extension code.
+  The corresponding source code for Cookie-Editor v1.13.0 is available at:
+  https://github.com/Moustachauve/cookie-editor/tree/v1.13.0
+
+  The files `LICENSE`, `NOTICE`, and `PROVENANCE.md` in this directory are
+  documentation and license-compliance files added alongside the vendored
+  extension.
