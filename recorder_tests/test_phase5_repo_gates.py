@@ -1,7 +1,8 @@
-"""Repository-level quality gates for Phase 5 (TST-01, SAF-10, SAF-11)."""
+"""Repository-level quality gates for Phase 5 (TST-01, SAF-10, SAF-11, DOC-01..04)."""
 
 import configparser
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -109,3 +110,114 @@ def test_ci_workflow_schema_and_safety() -> None:
     assert all(
         "github.event." not in block for block in run_blocks
     ), "CI run blocks must not interpolate untrusted github.event.* expressions"
+
+
+STORAGE_ARTIFACTS = (
+    "manifest.jsonl",
+    "network_log.txt",
+    "session.json",
+    "resources/",
+    "request_bodies/",
+    "dom.jsonl",
+    "dom/",
+    "navigation.jsonl",
+    "navigation_log.txt",
+    "interaction.jsonl",
+    "interaction_log.txt",
+    "mutations.jsonl",
+    "websocket.jsonl",
+    "websocket_log.txt",
+    "websocket/",
+    "downloads.jsonl",
+    "downloads/",
+)
+
+
+@pytest.mark.unit
+def test_docs_replay_flags_and_exit_codes() -> None:
+    """Confirm README.md and SKILL.md document accurate CLI flags and exit codes (DOC-01)."""
+    obsolete_flag = "--no" + "-strict"
+    for name in ("README.md", "SKILL.md"):
+        text = _read_lf_text(REPO_ROOT / name)
+        assert obsolete_flag not in text, f"{name} must not mention obsolete {obsolete_flag}"
+        for token in (
+            "--non-strict",
+            "--log-level",
+            "--main-chrome",
+            "PARTIAL",
+            "PASS",
+            "FAIL",
+        ):
+            assert token in text, f"{name} missing {token!r}"
+        for code in ("`0`", "`1`", "`2`", "`3`"):
+            assert code in text, f"{name} missing exit code {code}"
+
+
+@pytest.mark.unit
+def test_docs_storage_artifacts_and_gui_honesty() -> None:
+    """Confirm docs list exact storage.py filenames and drop false GUI claims (DOC-02)."""
+    for name in ("README.md", "SKILL.md"):
+        text = _read_lf_text(REPO_ROOT / name)
+        for artifact in STORAGE_ARTIFACTS:
+            assert artifact in text, f"{name} missing storage artifact {artifact!r}"
+        assert not re.search(r"\bmanifest\.json\b", text), f"{name} must not reference manifest.json"
+        assert not re.search(r"(?<!request_)bodies/", text), f"{name} must not reference bare bodies/"
+        assert "dom_snapshots/" not in text, f"{name} must not reference dom_snapshots/"
+        assert "interactions.jsonl" not in text, f"{name} must not reference interactions.jsonl"
+        assert "replay launcher" not in text.lower(), f"{name} must not claim a GUI replay launcher"
+
+
+@pytest.mark.unit
+def test_docs_script_run_only_and_policy() -> None:
+    """Confirm docs state script-run-only boundary, testing workflow, and Phase 4 limits (DOC-04)."""
+    for name in ("README.md", "SKILL.md"):
+        text = _read_lf_text(REPO_ROOT / name)
+        for token in (
+            "script-run-only",
+            "pyproject.toml",
+            "gcode",
+            "requirements.lock",
+            "requirements-dev.txt",
+            "pytest -c pytest-recorder.ini",
+            "open",
+            "closed",
+            "no_defaults=True",
+            "full unredacted capture",
+        ):
+            assert token.lower() in text.lower(), f"{name} missing {token!r}"
+
+
+@pytest.mark.unit
+def test_cookie_editor_gpl3_provenance() -> None:
+    """Confirm vendored Cookie-Editor carries verbatim GPL-3.0 LICENSE, NOTICE, and PROVENANCE.md (DOC-03)."""
+    base = REPO_ROOT / "extensions" / "cookie-editor"
+    license_text = _read_lf_text(base / "LICENSE")
+    notice_text = _read_lf_text(base / "NOTICE")
+    provenance_text = _read_lf_text(base / "PROVENANCE.md")
+
+    assert len(license_text) >= 30_000, f"GPL-3.0 LICENSE unexpectedly short: {len(license_text)}"
+    for marker in (
+        "GNU GENERAL PUBLIC LICENSE",
+        "Version 3, 29 June 2007",
+        "END OF TERMS AND CONDITIONS",
+    ):
+        assert marker in license_text, f"LICENSE missing {marker!r}"
+
+    for doc_name, doc_text in (("NOTICE", notice_text), ("PROVENANCE.md", provenance_text)):
+        for required in (
+            "Moustachauve",
+            "1.13.0",
+            "v1.13.0",
+            "GPL-3.0-only",
+            "https://github.com/Moustachauve/cookie-editor",
+        ):
+            assert required in doc_text, f"{doc_name} missing {required!r}"
+
+    readme_text = _read_lf_text(REPO_ROOT / "README.md")
+    for ref in (
+        "GPL-3.0-only",
+        "extensions/cookie-editor/LICENSE",
+        "extensions/cookie-editor/NOTICE",
+        "extensions/cookie-editor/PROVENANCE.md",
+    ):
+        assert ref in readme_text, f"README.md missing Cookie-Editor reference {ref!r}"
