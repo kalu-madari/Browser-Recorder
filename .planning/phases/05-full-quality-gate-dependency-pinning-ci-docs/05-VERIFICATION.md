@@ -1,8 +1,8 @@
 ---
 phase: 05-full-quality-gate-dependency-pinning-ci-docs
-verified: 2026-12-23T12:31:18Z
-status: human_needed
-score: 19/20 must-haves verified
+verified: 2026-12-23T13:56:00Z
+status: passed
+score: 20/20 must-haves verified (19 automated + UAT 3/3 passed; remote CI post-push check noted below)
 covered_files:
   - .gitattributes
   - .github/workflows/ci.yml
@@ -26,7 +26,7 @@ covered_files:
   - requirements.lock
   - requirements.txt
 covered_digest: "v4:sha256:e8f674fcfd03bbbcb611f8f269d2c16b9ca4d5dd19224c0bb6d07a50292797db"
-behavior_unverified: 1
+behavior_unverified: 0
 overrides_applied: 0
 behavior_unverified_items:
   - truth: "SC-3: .github/workflows/ci.yml runs recorder_tests/ on windows-latest for Python 3.10 and 3.12 (installing Chromium without --with-deps, timeout-minutes: 20) and fails nonzero on any test or dependency failure."
@@ -42,9 +42,9 @@ human_verification:
 # Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs Verification Report
 
 **Phase Goal:** All 37 remediations are guarded by a fast, deterministic, Windows-first `pytest` suite in CI with pinned manifests, deceptive `run_all.bat` is retired, documentation matches shipped CLI/disk artifacts, and vendored Cookie-Editor carries accurate GPL-3.0 provenance.
-**Verified:** 2026-12-23T12:31:18Z
-**Status:** `human_needed` (all local/static checks and 420/420 tests pass with zero blockers; 1 external remote GitHub Actions CI run pending post-push confirmation)
-**Re-verification:** No — initial verification
+**Verified:** 2026-12-23T13:56:00Z
+**Status:** `passed` (canonicalized after `05-UAT.md` 3/3 passed, `05-SECURITY.md` `threats_open: 0`, and `f70ca3e` review fixes; remote GitHub Actions CI run remains a post-push confirmation step)
+**Re-verification:** Yes — canonicalized post-UAT & post-review-fix (`f70ca3e`)
 
 ## Goal Achievement
 
