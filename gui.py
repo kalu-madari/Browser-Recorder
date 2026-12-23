@@ -4,7 +4,7 @@ import queue
 import os
 import threading
 from browser_manager import BrowserManager
-from network_recorder import NetworkRecorder
+from network_recorder import NetworkRecorder, finalize_capture_session
 from storage import StorageManager
 from config import config
 import logging
@@ -224,18 +224,36 @@ class AppGUI:
     def new_session(self):
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
-        
+        recorder = self.recorder
+        browser_manager = self.browser_manager
+        storage = self.storage
+
         def wait_and_restart():
-            if self.recorder and self.recorder.recording:
-                self.recorder.stop_recording()
-            if self.browser_manager and self.browser_manager.is_alive():
-                self.browser_manager.stop()
-                self.browser_manager.join(timeout=3)
-            self.root.after(0, self._reset_ui_for_new_session)
-            
+            finalize_res = None
+            if recorder is not None:
+                finalize_res = finalize_capture_session(
+                    recorder,
+                    browser_manager,
+                    storage,
+                    stop_browser=True,
+                    join_timeout=3.0,
+                )
+            elif browser_manager is not None and browser_manager.is_alive():
+                browser_manager.stop()
+                browser_manager.join(timeout=3.0)
+            self.root.after(0, lambda res=finalize_res: self._reset_ui_for_new_session(res))
+
         threading.Thread(target=wait_and_restart, daemon=True).start()
 
-    def _reset_ui_for_new_session(self):
+    def _reset_ui_for_new_session(self, finalize_res=None):
+        if finalize_res is not None and not finalize_res.ok:
+            err_msg = "; ".join(finalize_res.storage_errors) or "Storage finalization failed"
+            self._last_error = err_msg
+            self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
+            self.lbl_stats.config(text=f"Storage error: {self._last_error}")
+            self.btn_launch.config(state=tk.NORMAL)
+            self.cmb_mode.config(state="readonly")
+            return
         self.tree_item_map.clear()
         for item in self.tree.get_children():
             self.tree.delete(item)
