@@ -198,9 +198,16 @@ class StorageManager:
                     )
                 )
 
+    def _dom_sequence_key(self, page_id, frame_id):
+        safe_page_id = sanitize_filename_component(page_id, fallback="page")
+        safe_frame_id = (
+            sanitize_filename_component(frame_id, fallback="frame") if frame_id else ""
+        )
+        return (safe_page_id, safe_frame_id)
+
     def get_next_dom_snapshot_id(self, page_id, frame_id):
         with self.lock:
-            key = (page_id, frame_id)
+            key = self._dom_sequence_key(page_id, frame_id)
             if key not in self.dom_sequence:
                 self.dom_sequence[key] = 1
             seq = self.dom_sequence[key]

@@ -216,6 +216,41 @@ class TestConfigInjectionAndSanitization:
         assert dom_rec.html_path == "dom/_PRN.html/_COM1.ads/000001.html"
         assert (Path(mgr.capture_dir) / dom_rec.html_path).read_bytes() == b"<html>ok</html>"
 
+    def test_dom_snapshot_colliding_sanitized_ids_do_not_overwrite(
+        self, isolated_capture_dir: str
+    ) -> None:
+        mgr = StorageManager(isolated_capture_dir)
+        rec1 = DOMSnapshotRecord(
+            snapshot_id="",
+            page_id="a:b",
+            frame_id="f/1",
+            url="http://example.com/1",
+            timestamp="2026-01-01T00:00:00Z",
+            reason="load",
+            title="One",
+            html_path="",
+            html_sha256="",
+            html_size=0,
+        )
+        rec2 = DOMSnapshotRecord(
+            snapshot_id="",
+            page_id="a/b",
+            frame_id="f:1",
+            url="http://example.com/2",
+            timestamp="2026-01-01T00:00:01Z",
+            reason="load",
+            title="Two",
+            html_path="",
+            html_sha256="",
+            html_size=0,
+        )
+        assert mgr.save_dom_snapshot(rec1, b"<html>one</html>").ok is True
+        assert mgr.save_dom_snapshot(rec2, b"<html>two</html>").ok is True
+        assert rec1.html_path == "dom/a_b/f_1/000001.html"
+        assert rec2.html_path == "dom/a_b/f_1/000002.html"
+        assert (Path(mgr.capture_dir) / rec1.html_path).read_bytes() == b"<html>one</html>"
+        assert (Path(mgr.capture_dir) / rec2.html_path).read_bytes() == b"<html>two</html>"
+
 
 class TestStickyErrorsAndFinalize:
     def test_required_manifest_write_failure_is_sticky_and_fails_finalize(
