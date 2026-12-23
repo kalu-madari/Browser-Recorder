@@ -205,6 +205,7 @@ class AppGUI:
                 new_storage = StorageManager(self.dir_var.get())
                 self.storage = new_storage
                 self.recorder.prepare_next_session(new_storage)
+            self._last_error = None
             self.recorder.start_recording()
             self.btn_start.config(state=tk.DISABLED)
             self.btn_stop.config(state=tk.NORMAL)
@@ -214,6 +215,7 @@ class AppGUI:
             res = self.recorder.stop_recording()
             if res is not None and not res.ok:
                 self._last_error = "; ".join(res.storage_errors) or "Storage finalization failed"
+                self.lbl_browser_status.config(text="Browser: Storage ERROR", fg="#f44336")
                 self.lbl_stats.config(text=f"Storage error: {self._last_error}")
         is_alive = bool(self.browser_manager and self.browser_manager.is_alive())
         self.btn_start.config(state=tk.NORMAL if is_alive else tk.DISABLED)
@@ -289,15 +291,18 @@ class AppGUI:
 
         # Poll Network events
         updates = 0
+        txn_updates = 0
         try:
             while updates < 100:
                 event: GUIEvent = self.gui_queue.get_nowait()
+                if not isinstance(event, dict):
+                    txn_updates += 1
                 self.handle_gui_event(event)
                 updates += 1
         except queue.Empty:
             pass
         finally:
-            if updates > 0 and self.storage:
+            if txn_updates > 0 and self.storage and not self._last_error:
                 self.update_stats()
             self.root.after(50, self.poll_queues)
             
