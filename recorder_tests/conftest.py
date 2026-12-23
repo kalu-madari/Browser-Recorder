@@ -4,10 +4,11 @@ Fakes intentionally avoid ``__slots__`` so ``weakref.WeakKeyDictionary`` identit
 tracking works identically to Playwright's real ``Frame`` and ``Request`` objects.
 """
 
+from contextlib import suppress
 import queue
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -126,3 +127,38 @@ def isolated_capture_dir(tmp_path: Path) -> str:
     capture_dir = tmp_path / "captures"
     capture_dir.mkdir(parents=True, exist_ok=True)
     return str(capture_dir)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_persistence_workers(monkeypatch: pytest.MonkeyPatch):
+    """Drain and stop any PersistenceWorker threads left alive by a test.
+
+    Prevents dozens of lingering daemon threads from colliding with CPython 3.12
+    GC (observed as intermittent Windows fatal exception 0x80000003).
+    """
+    from persistence_worker import PersistenceWorker
+
+    started: List[Any] = []
+    orig_start = PersistenceWorker.start
+
+    def _tracked_start(self: Any) -> None:
+        if self not in started:
+            started.append(self)
+        orig_start(self)
+
+    monkeypatch.setattr(PersistenceWorker, "start", _tracked_start)
+    try:
+        yield
+    finally:
+        for worker in reversed(started):
+            was_alive = False
+            with suppress(Exception):
+                was_alive = bool(worker.is_alive())
+            if was_alive:
+                with suppress(Exception):
+                    worker.drain_and_stop(timeout=5.0)
+                storage = getattr(worker, "storage", None)
+                close_handles = getattr(storage, "close_handles", None)
+                if callable(close_handles):
+                    with suppress(Exception):
+                        close_handles()

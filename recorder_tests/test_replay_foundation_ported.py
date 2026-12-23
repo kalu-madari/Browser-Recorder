@@ -711,11 +711,16 @@ class TestReplayIntegration:
 
                 time.sleep(2)
             finally:
-                recorder.stop_recording()
-                bm.stop()
-                bm.join(timeout=8)
-                recorder.flush_persistence()
-                storage.close_handles()
+                recorder.begin_drain()
+                try:
+                    bm.stop()
+                    bm.join(timeout=8)
+                finally:
+                    try:
+                        recorder.seal_and_flush()
+                        storage.finalize()
+                    finally:
+                        storage.close_handles()
 
             session_dir = storage.capture_dir
             manifest = os.path.join(session_dir, "manifest.jsonl")
@@ -735,10 +740,7 @@ class TestReplayIntegration:
             assert result.fulfilled_count + result.aborted_count >= 1, (
                 "Replay must have processed at least one transaction"
             )
-            fatal_details = [str(f) for f in result.fatal_mismatches]
-            assert len(result.fatal_mismatches) == 0, (
-                f"Fatal mismatches during replay: {fatal_details}"
-            )
+            assert result.verdict == "PASS", f"Expected strict replay PASS, got:\n{result}"
         finally:
             srv.shutdown()
             srv.server_close()

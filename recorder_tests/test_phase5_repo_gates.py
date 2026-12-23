@@ -1,6 +1,8 @@
 """Repository-level quality gates for Phase 5 (TST-01, SAF-10, SAF-11, DOC-01..04)."""
 
 import configparser
+import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -8,6 +10,11 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+COOKIE_EDITOR_LICENSE_SHA256 = (
+    "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+)
+_SHA_PIN_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 RETIRED_SCRIPTS = (
     "run_all.bat",
@@ -51,8 +58,13 @@ def test_manifests_pinned_and_minimal() -> None:
     """Confirm runtime/dev manifests are pinned, minimal, and LF-ended (SAF-10)."""
     texts = {name: _read_lf_text(REPO_ROOT / name) for name in MANIFEST_FILES}
 
+    req_non_comment = [
+        line.strip()
+        for line in texts["requirements.txt"].splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert req_non_comment == ["playwright>=1.60.0,<1.66"]
     req_lines = [line.strip() for line in texts["requirements.txt"].splitlines() if line.strip()]
-    assert "playwright>=1.60.0,<1.66" in req_lines
     assert "# playwright-stealth>=1.0.6" in req_lines
 
     lock_lines = [
@@ -65,15 +77,18 @@ def test_manifests_pinned_and_minimal() -> None:
     for forbidden in ("pyee", "typing_extensions", "pyyaml"):
         assert forbidden not in lock_lower, f"{forbidden} must not appear in requirements.lock"
 
-    dev_lines = [line.strip() for line in texts["requirements-dev.txt"].splitlines() if line.strip()]
-    for expected in (
+    dev_non_comment = [
+        line.strip()
+        for line in texts["requirements-dev.txt"].splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert dev_non_comment == [
         "-r requirements.txt",
         "pytest>=8.4.2,<10",
         "pytest-timeout==2.4.0",
         "websockets==15.0.1",
         "PyYAML>=6.0.2,<7",
-    ):
-        assert expected in dev_lines, f"missing {expected!r} in requirements-dev.txt"
+    ]
 
 
 @pytest.mark.unit
@@ -88,6 +103,11 @@ def test_ci_workflow_schema_and_safety() -> None:
     assert isinstance(data, dict)
     assert data.get("permissions") == {"contents": "read"}
 
+    concurrency = data.get("concurrency")
+    assert isinstance(concurrency, dict), "CI must declare a concurrency group"
+    assert concurrency.get("cancel-in-progress") is True
+    assert isinstance(concurrency.get("group"), str) and concurrency["group"].strip()
+
     triggers = data.get("on", data.get(True))
     assert triggers is not None
     assert {"push", "pull_request", "workflow_dispatch"}.issubset(set(triggers))
@@ -98,7 +118,24 @@ def test_ci_workflow_schema_and_safety() -> None:
     assert job["strategy"]["fail-fast"] is False
     assert job["strategy"]["matrix"]["python-version"] == ["3.10", "3.12"]
 
-    run_blocks = [step["run"] for step in job["steps"] if "run" in step]
+    steps = job["steps"]
+    for step in steps:
+        if "uses" in step:
+            assert _SHA_PIN_RE.match(step["uses"]), (
+                f"CI action must be pinned to a 40-hex commit SHA: {step['uses']!r}"
+            )
+            if step["uses"].startswith("actions/setup-python@"):
+                cache_paths = str(step.get("with", {}).get("cache-dependency-path", ""))
+                for dep_file in ("requirements.txt", "requirements.lock", "requirements-dev.txt"):
+                    assert dep_file in cache_paths, (
+                        f"setup-python cache-dependency-path missing {dep_file}"
+                    )
+        if "run" in step:
+            assert step.get("shell") == "pwsh", (
+                f"CI run step must explicitly specify shell: pwsh: {step.get('name')!r}"
+            )
+
+    run_blocks = [step["run"] for step in steps if "run" in step]
     assert any(
         "pip install" in block
         and "requirements.lock" in block
@@ -149,8 +186,15 @@ def test_docs_replay_flags_and_exit_codes() -> None:
             "FAIL",
         ):
             assert token in text, f"{name} missing {token!r}"
+        exit_sections = text.split("Exit codes:")
+        assert len(exit_sections) >= 3, f"{name} must document Exit codes for both record and replay CLIs"
+        record_exit_section = exit_sections[1].lstrip().split("\n\n", 1)[0]
+        replay_exit_section = exit_sections[2].lstrip().split("\n\n", 1)[0]
         for code in ("`0`", "`1`", "`2`", "`3`"):
-            assert code in text, f"{name} missing exit code {code}"
+            assert code in record_exit_section, f"{name} record Exit codes missing {code}"
+        for code in ("`0`", "`1`", "`2`"):
+            assert code in replay_exit_section, f"{name} replay Exit codes missing {code}"
+        assert "`3`" not in replay_exit_section, f"{name} replay Exit codes must not claim exit code `3`"
 
 
 @pytest.mark.unit
@@ -191,9 +235,17 @@ def test_docs_script_run_only_and_policy() -> None:
 def test_cookie_editor_gpl3_provenance() -> None:
     """Confirm vendored Cookie-Editor carries verbatim GPL-3.0 LICENSE, NOTICE, and PROVENANCE.md (DOC-03)."""
     base = REPO_ROOT / "extensions" / "cookie-editor"
-    license_text = _read_lf_text(base / "LICENSE")
+    license_raw = (base / "LICENSE").read_bytes()
+    assert b"\r" not in license_raw, "extensions/cookie-editor/LICENSE must use LF line endings"
+    assert hashlib.sha256(license_raw).hexdigest() == COOKIE_EDITOR_LICENSE_SHA256, (
+        "extensions/cookie-editor/LICENSE does not match canonical verbatim FSF GPL-3.0 SHA-256"
+    )
+    license_text = license_raw.decode("utf-8")
     notice_text = _read_lf_text(base / "NOTICE")
     provenance_text = _read_lf_text(base / "PROVENANCE.md")
+    manifest = json.loads((base / "manifest.json").read_text(encoding="utf-8"))
+    ext_version = str(manifest["version"])
+    ext_author = str(manifest["author"])
 
     assert len(license_text) >= 30_000, f"GPL-3.0 LICENSE unexpectedly short: {len(license_text)}"
     for marker in (
@@ -205,19 +257,21 @@ def test_cookie_editor_gpl3_provenance() -> None:
 
     for doc_name, doc_text in (("NOTICE", notice_text), ("PROVENANCE.md", provenance_text)):
         for required in (
-            "Moustachauve",
-            "1.13.0",
-            "v1.13.0",
+            ext_author,
+            ext_version,
+            f"v{ext_version}",
             "GPL-3.0-only",
             "https://github.com/Moustachauve/cookie-editor",
         ):
             assert required in doc_text, f"{doc_name} missing {required!r}"
 
-    readme_text = _read_lf_text(REPO_ROOT / "README.md")
-    for ref in (
-        "GPL-3.0-only",
-        "extensions/cookie-editor/LICENSE",
-        "extensions/cookie-editor/NOTICE",
-        "extensions/cookie-editor/PROVENANCE.md",
-    ):
-        assert ref in readme_text, f"README.md missing Cookie-Editor reference {ref!r}"
+    for doc_name in ("README.md", "SKILL.md"):
+        doc_text = _read_lf_text(REPO_ROOT / doc_name)
+        for ref in (
+            "Cookie-Editor",
+            "GPL-3.0-only",
+            "extensions/cookie-editor/LICENSE",
+            "extensions/cookie-editor/NOTICE",
+            "extensions/cookie-editor/PROVENANCE.md",
+        ):
+            assert ref in doc_text, f"{doc_name} missing Cookie-Editor reference {ref!r}"

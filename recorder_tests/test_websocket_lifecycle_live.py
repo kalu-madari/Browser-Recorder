@@ -190,19 +190,37 @@ def test_websocket_lifecycle_live_cdp_capture(tmp_path: Path) -> None:
             assert echoed_binary.wait(timeout=10.0), "WS server never echoed binary payload"
             assert closed_event.wait(timeout=10.0), "WS client never closed connection"
 
-            # Wait deterministically for CDP Network.webSocketClosed to be processed.
+            # Wait deterministically for CDP Network.webSocketCreated -> Network.webSocketClosed.
+            # Track saw_ws first so we cannot exit early before the socket is registered,
+            # and keep dropped_ws_frames out of the loop predicate so drops fail loudly below.
             close_deadline = time.time() + 5.0
+            saw_ws = False
             while time.time() < close_deadline:
                 with recorder.lock:
-                    if not recorder.active_websockets and recorder.counters.get("dropped_ws_frames", 0) == 0:
-                        break
+                    active_urls = {
+                        getattr(ws, "url", None) for ws in recorder.active_websockets.values()
+                    }
+                    if ws_url in active_urls:
+                        saw_ws = True
+                    closed_in_memory = saw_ws and (ws_url not in active_urls)
+                if closed_in_memory:
+                    break
                 time.sleep(0.05)
+
+            assert recorder.counters.get("dropped_ws_frames", 0) == 0, (
+                f"Unexpected dropped WebSocket frames: {recorder.counters}"
+            )
         finally:
-            recorder.stop_recording()
-            bm.stop()
-            bm.join(timeout=8.0)
-            recorder.flush_persistence()
-            storage.close_handles()
+            recorder.begin_drain()
+            try:
+                bm.stop()
+                bm.join(timeout=8.0)
+            finally:
+                try:
+                    recorder.seal_and_flush()
+                    storage.finalize()
+                finally:
+                    storage.close_handles()
     finally:
         http_server.shutdown()
         http_server.server_close()

@@ -1,0 +1,13 @@
+# Enforce LF line endings for cross-platform consistency and Phase 5 repo gate tests.
+# Windows batch/command scripts retain CRLF compatibility.
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.lock text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ini text eol=lf
+extensions/cookie-editor/LICENSE text eol=lf
+extensions/cookie-editor/NOTICE text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
