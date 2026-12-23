@@ -514,7 +514,8 @@ class BrowserManager(threading.Thread):
                                     pass
 
                         if self._cdp_attached:
-                            recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
+                            with self.recorder.lock:
+                                recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
                             if getattr(self.cfg, "save_cookies", True) and recorded_hosts:
                                 all_cookies = self.context.cookies()
                                 self.recorder.storage.final_cookies = [
