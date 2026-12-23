@@ -17,7 +17,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 - Integer phases (1, 2, 3, 4, 5): Planned milestone work
 - Decimal phases (e.g., 2.1, 2.2): Urgent insertions (created via `/gsd-phase --insert`)
 
-- [ ] **Phase 1: Capture Contract, Lifecycle & Test Bootstrap** - Lock the `CaptureState` lifecycle, correlation/body/failure integrity, `schema_version=2` on-disk contract, collision-proof storage with error propagation, safe Windows extensions, and incremental `recorder_tests/` bootstrap.
+- [x] **Phase 1: Capture Contract, Lifecycle & Test Bootstrap** - Lock the `CaptureState` lifecycle, correlation/body/failure integrity, `schema_version=2` on-disk contract, collision-proof storage with error propagation, safe Windows extensions, and incremental `recorder_tests/` bootstrap. (completed 2026-12-23)
 - [ ] **Phase 2: Replay Truthfulness, Strict Isolation & Path Safety** - Enforce capture-root path containment, strict offline isolation (`service_workers="block"`, `route_web_socket`, TLS policy), binary `post_data_sha256` matching, two-phase consume-after-dispatch, sequence notification, EOF corruption handling, single-pass streaming load, and honest `PASS`/`PARTIAL` verdicts.
 - [ ] **Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX** - Move disk I/O onto a bounded single-consumer `PersistenceWorker`, cap request/response/WS memory, separate control vs UI/command queues, and make Tkinter Stop/New Session non-blocking with O(1) Treeview eviction.
 - [ ] **Phase 4: Capture Completeness, Cleanup & Honest Config** - Fix Shadow DOM serialization, persist real downloads to disk, close frame/nav memory leaks, add bounded CDP-only reconciliation, validate `DevToolsActivePort`, and audit/document `AppConfig` flags.
@@ -40,7 +40,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   - Lands all on-disk schema additions (`schema_version=2`, `body_status`, `failure_group_id`, `post_data_sha256`) together so Phase 2 never revises the format a second time.
   - Adds non-breaking optional `cfg: Optional[AppConfig] = None` constructor injection (full flag audit completed under `REC-13` in Phase 4).
   - Keeps drain timeouts configurable so existing fast unit tests (e.g., `test_stop_recording_preserves_frame_mapping_while_flushing_pending_pw`) stay fast, and preserves uncommitted `main_chrome`/`recorded_hosts` behavior.
-**Plans**: 4/4 plans executed
+**Plans**: 4/4 plans complete
 - [x] 01-01-PLAN.md
 - [x] 01-02-PLAN.md
 - [x] 01-03-PLAN.md
@@ -104,7 +104,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | In Progress | - |
+| 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | Complete    | 2026-12-23 |
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 0/TBD | Not started | - |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0/TBD | Not started | - |
 | 4. Capture Completeness, Cleanup & Honest Config | 0/TBD | Not started | - |
