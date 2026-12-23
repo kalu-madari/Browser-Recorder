@@ -2,32 +2,33 @@
 phase: 01
 source: 01-REVIEW.md
 review_path: C:/Users/Naveen Jajra/browser_recorder/.planning/phases/01-capture-contract-lifecycle-test-bootstrap/01-REVIEW.md
-fixed_at: 2026-12-23T06:17:02Z
-fix_scope: critical_warning
-iteration: 1
-findings_in_scope: 10
-fixed: 10
-skipped: 0
-status: all_fixed
+fixed_at: 2026-12-23T06:22:48Z
+fix_scope: all
+iteration: 2
+findings_in_scope: 20
+fixed: 19
+skipped: 1
+status: partial
 ---
 
 # Phase 01: Code Review Fix Report
 
-**Fixed at:** 2026-12-23T06:17:02Z
+**Fixed at:** 2026-12-23T06:22:48Z
 **Source review:** C:/Users/Naveen Jajra/browser_recorder/.planning/phases/01-capture-contract-lifecycle-test-bootstrap/01-REVIEW.md
-**Iteration:** 1
-**Fix scope:** `critical_warning` (Info findings `IN-01..IN-10` intentionally left out of scope)
+**Iteration:** 2
+**Fix scope:** `all` (CR-01, WR-01..WR-09 fixed in iteration 1; IN-01..IN-05 and IN-07..IN-10 fixed in iteration 2; IN-06 skipped/deferred to Phase 4 / REC-13)
 
 **Summary:**
-- Findings in scope: 10
-- Fixed: 10
-- Skipped: 0
+- Findings in scope: 20
+- Fixed: 19
+- Skipped: 1
 
 **Verification environment:**
-- Per-finding syntax checks (`ast.parse`) and targeted pytest runs executed inside an isolated git worktree (`gsd-reviewfix/01-12432`, fast-forwarded to `main` at `dd077b9` and removed cleanly). Note that `test_record_cli_contract.py` and the `gui.py` smoke check in the worktree preloaded the main checkout's pre-existing uncommitted `config.py` (which provides `chrome_user_data_dir` and `find_chrome_executable`) without copying or modifying `config.py`.
-- Full post-merge verification ran in the **main checkout** (`C:/Users/Naveen Jajra/browser_recorder`, commit `dd077b9`):
-  - `pytest -c pytest-recorder.ini`: **152 passed in 4.27s** (0 failed, 0 errors)
-  - `python -m unittest test_recorder_unit.py`: **6 tests ran in 0.440s — OK**
+- Iteration 1 (`f59f9f9..dd077b9`): per-finding syntax checks (`ast.parse`) and targeted pytest runs executed inside an isolated git worktree (`gsd-reviewfix/01-12432`, fast-forwarded to `main` and removed cleanly); full main-checkout run achieved 152 passed (`pytest -c pytest-recorder.ini`) and 6 passed (`test_recorder_unit.py`).
+- Iteration 2 (`e6c353b..0b9124c`): per-finding syntax checks (`ast.parse`) and targeted pytest runs executed inside an isolated git worktree (`gsd-reviewfix/01-5228-i2`, fast-forwarded to `main` at `0b9124c` and removed cleanly). Note that `test_record_cli_contract.py` and the `gui.py` smoke check in the worktree preloaded the main checkout's pre-existing uncommitted `config.py` without copying or modifying `config.py`.
+- Full post-merge verification ran in the **main checkout** (`C:/Users/Naveen Jajra/browser_recorder`, commit `0b9124c`):
+  - `pytest -c pytest-recorder.ini`: **156 passed in 5.15s** (0 failed, 0 errors)
+  - `python -m unittest test_recorder_unit.py`: **6 tests ran in 0.920s — OK**
 
 ## Fixed Issues
 
@@ -91,8 +92,70 @@ status: all_fixed
 **Commit:** `dd077b9`
 **Applied fix:** Wrapped both `StorageManager(...)` calls in `launch_browser()` and `start_recording()` with `try ... except OSError as exc:`, updating `_last_error`, `lbl_browser_status`, and `lbl_stats` and restoring `btn_launch`/`cmb_mode` in `launch_browser()`. Updated `stop_recording()` to append storage errors to an existing `self._last_error` (`| Storage error: ...`) and preserve the browser `ERROR` status label rather than clobbering it. Verified with a headless mocked-widget smoke check.
 
+### IN-01: `record_cli.py` sets `extension_path=None` against `str` annotation
+
+**Files modified:** `record_cli.py`
+**Commit:** `e6c353b`
+**Applied fix:** Changed `extension_path=None` to `extension_path=""` to match `AppConfig.extension_path: str`.
+
+### IN-02: `record_cli.py` omits `storage_errors` on stderr when `browser_failed` is `True`
+
+**Files modified:** `record_cli.py`, `recorder_tests/test_record_cli_contract.py`
+**Commit:** `7f73a55`
+**Applied fix:** Printed any `finalize_result.storage_errors` to stderr before returning `1` on `browser_failed or runtime_browser_error`. Added `test_browser_failure_also_prints_storage_errors_to_stderr`.
+
+### IN-03: Double-counting of `fingerprint_collisions`
+
+**Files modified:** `network_recorder.py`, `recorder_tests/test_correlation_integrity.py`
+**Commit:** `9c50c05`
+**Applied fix:** Added `"fp_duplicate_registrations": 0` to `self.counters` and incremented it in `attach_cdp_response()` when registering a duplicate fingerprint, reserving `fingerprint_collisions` for actual ambiguous matches in `_match_cdp_by_fingerprint()`. Tightened assertion in `test_correlation_integrity.py` to check `fingerprint_collisions == 1` and `fp_duplicate_registrations == 1`.
+
+### IN-04: `handle_request_failed()` Path 3 skips saving binary `post_data_buffer`
+
+**Files modified:** `network_recorder.py`, `recorder_tests/test_correlation_integrity.py`
+**Commit:** `dbc6fad`
+**Applied fix:** In `handle_request_failed()` off-lock fallback (`need_pw_fallback`), saved raw binary `post_data_buffer` via `self.storage.save_request_body(pw_id, raw_post)` when `self.cfg.save_request_bodies and not fallback_post_data and raw_post and self.storage and self.can_admit_new()`, and passed `post_data_file=fallback_post_data_file` into `TransactionState(...)`. Added `test_handle_request_failed_path3_saves_binary_post_data_buffer`.
+
+### IN-05: Unsynchronized snapshot of `self.recorder.recorded_hosts` in `BrowserManager.run()`
+
+**Files modified:** `browser_manager.py`
+**Commit:** `9a36e5f`
+**Applied fix:** Wrapped `recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))` in `with self.recorder.lock:`.
+
+### IN-07: Summary write error omitted from `session.json`
+
+**Files modified:** `storage.py`, `recorder_tests/test_storage_contract.py`
+**Commit:** `e2725f8`
+**Applied fix:** Reordered `StorageManager.finalize()` to call `self._write_session_summary()` before `self.write_session_info(session_status_override=session_status_override)` so summary write errors appear in `session.json["storage_errors"]` as well as `SessionFinalizeResult.storage_errors`. Added assertion in `test_non_required_log_write_failure_does_not_fail_finalize`.
+
+### IN-08: Duplicate `handle_response()` calls for an already-correlated `pw_id`
+
+**Files modified:** `network_recorder.py`, `recorder_tests/test_correlation_integrity.py`
+**Commit:** `9d8be7a`
+**Applied fix:** Added `if pw_id in self.pw_to_active: return` inside Lock #2 of `handle_response()` so duplicate calls cannot overwrite `pw_to_active[pw_id]` or orphan an active transaction. Added `test_duplicate_handle_response_for_correlated_pw_id_is_ignored`.
+
+### IN-09: Unguarded `int(record.snapshot_id)` in `save_dom_snapshot()`
+
+**Files modified:** `storage.py`, `recorder_tests/test_storage_contract.py`
+**Commit:** `6631533`
+**Applied fix:** Wrapped `seq = int(record.snapshot_id)` in `try ... except (TypeError, ValueError)` and returned `self._record_write_result(StorageWriteResult(ok=False, path="dom.jsonl", error=..., required=True))` instead of raising an unhandled exception. Added `test_save_dom_snapshot_rejects_non_numeric_snapshot_id_as_write_failure`.
+
+### IN-10: `gui.py` reads `storage.stats` unlocked and runs `stop_recording()` drain on UI thread
+
+**Files modified:** `gui.py`
+**Commit:** `0b9124c`
+**Applied fix:** Snapshotted `self.storage.stats` via `with self.storage.lock: s = dict(self.storage.stats)` in `update_stats()` (verified with a mocked-lock smoke check). Note: the second sub-item (moving `stop_recording()` drain off the Tkinter UI thread) was intentionally deferred to avoid unverified cross-thread state races across `start_recording()`, `new_session()`, and `on_closing()` until a GUI harness is introduced.
+
+## Skipped Issues
+
+### IN-06: Remaining global `config` singleton reads in `browser_manager.py`
+
+**File:** `browser_manager.py:124, 193, 199-215, 219, 223, 621, 641, 687`
+**Reason:** Deferred to Phase 4 (`REC-13`) as explicitly noted in `01-REVIEW.md`. Remaining reads are currently mitigated by unconditional mirroring onto `config.config` in `record_cli.py`, and replacing them cleanly belongs to Phase 4's config-isolation scope.
+**Original issue:** Several launch and CDP-attach checks still read global `config` instead of `self.cfg` (explicitly deferred to Phase 4 / REC-13 and mitigated by mirroring in `record_cli.py`).
+
 ---
 
-_Fixed: 2026-12-23T06:17:02Z_
+_Fixed: 2026-12-23T06:22:48Z_
 _Fixer: the agent (gsd-code-fixer)_
-_Iteration: 1_
+_Iteration: 2_
