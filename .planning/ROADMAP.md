@@ -19,7 +19,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 
 - [x] **Phase 1: Capture Contract, Lifecycle & Test Bootstrap** - Lock the `CaptureState` lifecycle, correlation/body/failure integrity, `schema_version=2` on-disk contract, collision-proof storage with error propagation, safe Windows extensions, and incremental `recorder_tests/` bootstrap. (completed 2026-12-23)
 - [x] **Phase 2: Replay Truthfulness, Strict Isolation & Path Safety** - Enforce capture-root path containment, strict offline isolation (`service_workers="block"`, `route_web_socket`, TLS policy), binary `post_data_sha256` matching, two-phase consume-after-dispatch, sequence notification, EOF corruption handling, single-pass streaming load, and honest `PASS`/`PARTIAL` verdicts. (completed 2026-12-23)
-- [ ] **Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX** - Move disk I/O onto a bounded single-consumer `PersistenceWorker`, cap request/response/WS memory, separate control vs UI/command queues, and make Tkinter Stop/New Session non-blocking with O(1) Treeview eviction.
+- [x] **Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX** - Move disk I/O onto a bounded single-consumer `PersistenceWorker`, cap request/response/WS memory, separate control vs UI/command queues, and make Tkinter Stop/New Session non-blocking with O(1) Treeview eviction. (completed 2026-12-23)
 - [ ] **Phase 4: Capture Completeness, Cleanup & Honest Config** - Fix Shadow DOM serialization, persist real downloads to disk, close frame/nav memory leaks, add bounded CDP-only reconciliation, validate `DevToolsActivePort`, and audit/document `AppConfig` flags.
 - [ ] **Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs** - Complete the `recorder_tests/` regression suite and retire `run_all.bat`, pin Playwright runtime/dev manifests, enable Windows GitHub Actions CI, align `README.md`/`SKILL.md`, and bundle Cookie-Editor GPL-3.0 notices.
 
@@ -109,6 +109,6 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 |-------|----------------|--------|-----------|
 | 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | Complete    | 2026-12-23 |
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 3/3 | Complete    | 2026-12-23 |
-| 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0/TBD | Not started | - |
+| 3. Async Persistence, Resource Bounds & Non-Blocking UX | 3/3 | Complete    | 2026-12-23 |
 | 4. Capture Completeness, Cleanup & Honest Config | 0/TBD | Not started | - |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/TBD | Not started | - |

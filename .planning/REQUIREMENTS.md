@@ -14,7 +14,7 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 - [x] **REC-03** *(R3)*: Route every completed transaction with a response and no saved resource through one shared response-body finalization routine so Path-2 (and Path-1/Path-3) correlations preserve bodies.
 - [x] **REC-04** *(R4)*: Track `body_status` separately from body length so valid empty `200`, `HEAD`, `204`, and `304` responses are recorded explicitly as `EMPTY` rather than flagged as `Body unavailable`.
 - [x] **REC-05** *(R5)*: Assign deterministic `failure_group_id` / ambiguity links connecting uncorrelatable duplicate CDP + Playwright failures within `(page_id, method, normalised_url, failure_time_window)` so strict replay consumes one physical failure per group without collapsing distinct retries.
-- [ ] **REC-06** *(R6)*: Move blocking disk I/O off `NetworkRecorder.lock` and Playwright event callbacks onto a bounded single-consumer `PersistenceWorker` while keeping Playwright Sync API reads strictly on the Playwright thread (off-lock).
+- [x] **REC-06** *(R6)*: Move blocking disk I/O off `NetworkRecorder.lock` and Playwright event callbacks onto a bounded single-consumer `PersistenceWorker` while keeping Playwright Sync API reads strictly on the Playwright thread (off-lock).
 - [ ] **REC-07** *(R7)*: Invoke fixed `__recorder_serializeDOM` with correct HTML escaping and void-element handling so DOM snapshots capture open shadow roots (documenting closed shadow roots as unavailable).
 - [ ] **REC-08** *(R8)*: Persist downloads to disk via `download.save_as()` into synthetic `downloads/<dl_id><safe_ext>` paths with real SHA-256 hash, byte size, and `download.failure()` / completion status (never fake `success=True`), handling `isolated` vs `main_chrome` remote CDP modes honestly.
 - [ ] **REC-09** *(R9)*: Fix `FrameRegistry.remove_frame` leak by discarding GUIDs from `_page_frames` and deleting empty sets.
@@ -27,26 +27,26 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 ### Capture Safety, Storage, CLI & GUI (`SAF`)
 
 - [x] **SAF-01** *(S1)*: Generate collision-proof session directory IDs using microseconds + UUID with `exist_ok=False`, refusing to reinitialize or truncate an existing capture directory.
-- [ ] **SAF-02** *(S2)*: Enforce size limits before unbounded RAM accumulation via preflight `Content-Length`/`encodedDataLength` cutoff, post-read response cap, explicit request-body cap, chunked worker disk write/hash, and path/ID sanitization.
-- [ ] **SAF-03** *(S3)*: Persist WebSocket frames incrementally to disk and drop unbounded in-memory `WebSocketState.frames` retention (`O(1)` memory per connection).
-- [ ] **SAF-04** *(S4)*: Separate `control_queue` (low-volume lifecycle), bounded `ui_event_queue` (`maxsize=4096` with drop counter in GUI; `None` null sink in CLI), and bounded `command_queue` (`maxsize=8192`); replace O(N) GUI Treeview eviction with O(1) `deque`.
+- [x] **SAF-02** *(S2)*: Enforce size limits before unbounded RAM accumulation via preflight `Content-Length`/`encodedDataLength` cutoff, post-read response cap, explicit request-body cap, chunked worker disk write/hash, and path/ID sanitization.
+- [x] **SAF-03** *(S3)*: Persist WebSocket frames incrementally to disk and drop unbounded in-memory `WebSocketState.frames` retention (`O(1)` memory per connection).
+- [x] **SAF-04** *(S4)*: Separate `control_queue` (low-volume lifecycle), bounded `ui_event_queue` (`maxsize=4096` with drop counter in GUI; `None` null sink in CLI), and bounded `command_queue` (`maxsize=8192`); replace O(N) GUI Treeview eviction with O(1) `deque`.
 - [x] **SAF-05** *(S5)*: Return structured `StorageWriteResult` / `SessionFinalizeResult` from `StorageManager`, maintain sticky session error state, fail finalize on required write failures, and exit `record_cli.py` with code `3` (`1` browser/startup failure, `2` bad args).
-- [ ] **SAF-06** *(S6)*: Enforce capture-root containment in `replay/loader.py` `resolve_path` via pre-join Windows syntactic rejection (`""`, `\x00`, absolute, drive-relative, UNC, leading slashes, `..`) plus `Path.resolve(strict=False).is_relative_to(base_real)`.
+- [x] **SAF-06** *(S6)*: Enforce capture-root containment in `replay/loader.py` `resolve_path` via pre-join Windows syntactic rejection (`""`, `\x00`, absolute, drive-relative, UNC, leading slashes, `..`) plus `Path.resolve(strict=False).is_relative_to(base_real)`.
 - [x] **SAF-07** *(S7)*: Fix CLI startup failure cleanup, validate `--duration` (`isfinite` and `>= 0`), wrap execution in `try/finally`, fix `duration.total_seconds()` 24h wrap, remove `print("DEBUG: ...")` stdout leaks in `browser_manager.py`, and route Stop/CLI through a single idempotent `finalize_capture_session()` owner.
-- [ ] **SAF-08** *(S8)*: Make Tkinter Stop and New Session non-blocking by offloading stop/flush wait off the Tk thread while gating `new_session()` on full drain + thread exit and keeping cookie snapshots on the Playwright thread via `command_queue`.
+- [x] **SAF-08** *(S8)*: Make Tkinter Stop and New Session non-blocking by offloading stop/flush wait off the Tk thread while gating `new_session()` on full drain + thread exit and keeping cookie snapshots on the Playwright thread via `command_queue`.
 - [x] **SAF-09** *(S9)*: Restrict `determine_extension` to strict `^\.[a-z0-9]{1,9}$` allowlist on both URL suffix and MIME-guessed extensions with `.bin` fallback and Windows reserved-name safety.
 - [ ] **SAF-10** *(S10)*: Raise `requirements.txt` floor to `playwright>=1.60.0,<1.66` (for `no_defaults=True`) and lock `playwright==1.65.2` + `greenlet==3.5.6` in `requirements.lock`.
 - [ ] **SAF-11** *(S11)*: Add `.github/workflows/ci.yml` running `recorder_tests/` via `pytest -c pytest-recorder.ini` on `windows-latest` (Python `3.10` and `3.12`, `playwright install chromium` without `--with-deps` on Windows, `timeout-minutes: 20`).
 
 ### Replay Engine Truthfulness & Isolation (`RPL`)
 
-- [ ] **RPL-01** *(P1)*: Define strict `PASS` to require 0 fatal mismatches, 0 pending required transactions, 0 required unsupported features (popups/secondary pages, nav errors, zero-nav sessions, un-replayed WS/interactions/mutations/downloads), and 0 truncated JSONL tails; define explicit `--non-strict` `PARTIAL` policy.
-- [ ] **RPL-02** *(P2)*: Wire `SequenceCoordinator.notify()` after confirmed fulfill/abort dispatch (preventing double-notify) and enforce expected sequence ordering.
-- [ ] **RPL-03** *(P3)*: Enforce strict offline replay isolation via `service_workers="block"`, context-level `route_web_socket(re.compile(r"^wss?://", re.IGNORECASE))` closing without `connect_to_server()`, and `ignore_https_errors=False` default, proven against live local HTTP+WS servers with zero outbound packets.
-- [ ] **RPL-04** *(P4)*: Require exact binary `post_data_sha256` request-body equality and full response identity (status, headers per explicit documented normalization policy, body hash, error) in `RequestMatcher` and interchangeability checks.
-- [ ] **RPL-05** *(P5)*: Implement two-phase `peek -> dispatch -> commit` in `NetworkInterceptor`; treat `route.fulfill` / `route.abort` failures as fatal, never coerce missing/zero status to `200`, validate int status in `100..599`, and handle `204`/`304` cleanly with no body.
-- [ ] **RPL-06** *(P6)*: Surface malformed final JSONL lines as corruption warning/fatal per policy rather than silently skipping, and fix blank-line `None` yields in `replay/loader.py`.
-- [ ] **RPL-07** *(P7)*: Replace multi-pass full-memory replay loading with a single streaming pass populating a compact matcher index, documenting memory limits and keeping `tracemalloc` under 10 MB on 100k manifest lines.
+- [x] **RPL-01** *(P1)*: Define strict `PASS` to require 0 fatal mismatches, 0 pending required transactions, 0 required unsupported features (popups/secondary pages, nav errors, zero-nav sessions, un-replayed WS/interactions/mutations/downloads), and 0 truncated JSONL tails; define explicit `--non-strict` `PARTIAL` policy.
+- [x] **RPL-02** *(P2)*: Wire `SequenceCoordinator.notify()` after confirmed fulfill/abort dispatch (preventing double-notify) and enforce expected sequence ordering.
+- [x] **RPL-03** *(P3)*: Enforce strict offline replay isolation via `service_workers="block"`, context-level `route_web_socket(re.compile(r"^wss?://", re.IGNORECASE))` closing without `connect_to_server()`, and `ignore_https_errors=False` default, proven against live local HTTP+WS servers with zero outbound packets.
+- [x] **RPL-04** *(P4)*: Require exact binary `post_data_sha256` request-body equality and full response identity (status, headers per explicit documented normalization policy, body hash, error) in `RequestMatcher` and interchangeability checks.
+- [x] **RPL-05** *(P5)*: Implement two-phase `peek -> dispatch -> commit` in `NetworkInterceptor`; treat `route.fulfill` / `route.abort` failures as fatal, never coerce missing/zero status to `200`, validate int status in `100..599`, and handle `204`/`304` cleanly with no body.
+- [x] **RPL-06** *(P6)*: Surface malformed final JSONL lines as corruption warning/fatal per policy rather than silently skipping, and fix blank-line `None` yields in `replay/loader.py`.
+- [x] **RPL-07** *(P7)*: Replace multi-pass full-memory replay loading with a single streaming pass populating a compact matcher index, documenting memory limits and keeping `tracemalloc` under 10 MB on 100k manifest lines.
 
 ### Tests & Quality Gate (`TST`)
 
@@ -92,7 +92,7 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | REC-03 | Phase 1 | Complete |
 | REC-04 | Phase 1 | Complete |
 | REC-05 | Phase 1 | Complete |
-| REC-06 | Phase 3 | Pending |
+| REC-06 | Phase 3 | Complete |
 | REC-07 | Phase 4 | Pending |
 | REC-08 | Phase 4 | Pending |
 | REC-09 | Phase 4 | Pending |
@@ -102,23 +102,23 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | REC-13 | Phase 4 | Pending |
 | REC-14 | Phase 1 | Complete |
 | SAF-01 | Phase 1 | Complete |
-| SAF-02 | Phase 3 | Pending |
-| SAF-03 | Phase 3 | Pending |
-| SAF-04 | Phase 3 | Pending |
+| SAF-02 | Phase 3 | Complete |
+| SAF-03 | Phase 3 | Complete |
+| SAF-04 | Phase 3 | Complete |
 | SAF-05 | Phase 1 | Complete |
-| SAF-06 | Phase 2 | Pending |
+| SAF-06 | Phase 2 | Complete |
 | SAF-07 | Phase 1 | Complete |
-| SAF-08 | Phase 3 | Pending |
+| SAF-08 | Phase 3 | Complete |
 | SAF-09 | Phase 1 | Complete |
 | SAF-10 | Phase 5 | Pending |
 | SAF-11 | Phase 5 | Pending |
-| RPL-01 | Phase 2 | Pending |
-| RPL-02 | Phase 2 | Pending |
-| RPL-03 | Phase 2 | Pending |
-| RPL-04 | Phase 2 | Pending |
-| RPL-05 | Phase 2 | Pending |
-| RPL-06 | Phase 2 | Pending |
-| RPL-07 | Phase 2 | Pending |
+| RPL-01 | Phase 2 | Complete |
+| RPL-02 | Phase 2 | Complete |
+| RPL-03 | Phase 2 | Complete |
+| RPL-04 | Phase 2 | Complete |
+| RPL-05 | Phase 2 | Complete |
+| RPL-06 | Phase 2 | Complete |
+| RPL-07 | Phase 2 | Complete |
 | TST-01 | Phase 5 | Pending |
 | DOC-01 | Phase 5 | Pending |
 | DOC-02 | Phase 5 | Pending |
