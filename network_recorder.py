@@ -290,6 +290,7 @@ class NetworkRecorder:
             "cross_wired": 0,
             # Non-zero means multiple CDP requests produced an identical timing fingerprint.
             "fingerprint_collisions": 0,
+            "fp_duplicate_registrations": 0,
         }
 
     # -----------------------------------------------------------------------
@@ -813,7 +814,7 @@ class NetworkRecorder:
                     else:
                         return
                     if fp in self.cdp_timing_fps and len(self.cdp_timing_fps[fp]) > 0:
-                        self.counters["fingerprint_collisions"] += 1
+                        self.counters["fp_duplicate_registrations"] += 1
                     self.cdp_timing_fps[fp].append(request_id)
                     if request_id in self.pending_cdp:
                         self.pending_cdp[request_id].fp = fp

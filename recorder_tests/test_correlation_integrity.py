@@ -127,7 +127,8 @@ class TestFingerprintCorrelationSafety:
         assert row["collision_candidates"] == [1, 2]
         assert row["body_status"] == BodyStatus.SAVED.value
         assert row["schema_version"] == SCHEMA_VERSION
-        assert recorder.counters["fingerprint_collisions"] >= 1
+        assert recorder.counters["fingerprint_collisions"] == 1
+        assert recorder.counters["fp_duplicate_registrations"] == 1
 
 
 @pytest.mark.unit
