@@ -719,6 +719,10 @@ class NetworkRecorder:
             for request_id, cdp_rec in list(self.pending_cdp.items()):
                 if cdp_rec.loading_finished:
                     txn = self._build_cdp_only_txn(cdp_rec, finalized=True)
+                    if txn.url:
+                        host = urlparse(txn.url).hostname
+                        if host:
+                            self.recorded_hosts.add(host.lower())
                 else:
                     txn = TransactionState(
                         id=request_id,
@@ -905,6 +909,7 @@ class NetworkRecorder:
     
     def handle_page_close(self, page_id: str):
         tasks_to_submit: List[WriteTask] = []
+        ui_completed_txns: List[TransactionState] = []
         with self.lock:
             storage = self.storage
             # Clean up pending CDP requests (preserve completed CDP-only records)
@@ -913,17 +918,24 @@ class NetworkRecorder:
                     del self.pending_cdp[req_id]
                     self._cdp_encoded_lengths.pop(req_id, None)
                     self._remove_cdp_fp_locked(rec)
-                    if rec.loading_finished and storage:
+                    if rec.loading_finished:
                         txn = self._build_cdp_only_txn(rec, finalized=True)
-                        tasks_to_submit.append(
-                            WriteTask(
-                                kind="finalize_transaction",
-                                payload=txn,
-                                estimated_bytes=1024,
-                                required=True,
-                                seq=txn.sequence,
+                        if txn.url:
+                            host = urlparse(txn.url).hostname
+                            if host:
+                                self.recorded_hosts.add(host.lower())
+                        if storage:
+                            tasks_to_submit.append(
+                                WriteTask(
+                                    kind="finalize_transaction",
+                                    payload=txn,
+                                    estimated_bytes=1024,
+                                    required=True,
+                                    seq=txn.sequence,
+                                )
                             )
-                        )
+                        if self.gui_queue is not None:
+                            ui_completed_txns.append(txn)
 
             # Clean up active correlated transactions belonging to the closed page
             for cdp_id, txn in list(self.active_transactions.items()):
@@ -990,6 +1002,10 @@ class NetworkRecorder:
             finally:
                 with self.lock:
                     self._inflight_submissions = max(0, self._inflight_submissions - 1)
+        for txn_snap in ui_completed_txns:
+            self._emit_ui_event(
+                lambda s=txn_snap: GUIEvent(type="COMPLETED", transaction=s)
+            )
 
     def stop_recording(
         self,
@@ -1330,11 +1346,14 @@ class NetworkRecorder:
         *,
         finalized: bool = False,
     ) -> TransactionState:
-        body_status = (
-            BodyStatus.NOT_APPLICABLE.value
-            if not _should_expect_body(cdp_rec.method, cdp_rec.response_status)
-            else BodyStatus.UNAVAILABLE.value
-        )
+        if (cdp_rec.method or "").upper() == "HEAD":
+            body_status = BodyStatus.NOT_APPLICABLE.value
+        elif cdp_rec.response_status is None:
+            body_status = BodyStatus.UNAVAILABLE.value
+        elif not _should_expect_body(cdp_rec.method, cdp_rec.response_status):
+            body_status = BodyStatus.NOT_APPLICABLE.value
+        else:
+            body_status = BodyStatus.UNAVAILABLE.value
         return TransactionState(
             id=cdp_rec.request_id,
             sequence=cdp_rec.sequence,
@@ -1388,6 +1407,20 @@ class NetworkRecorder:
                     < self.cdp_only_grace_sec
                 ):
                     continue
+                # Defer non-forced reconciliation when an in-flight Playwright record
+                # matches (page_id, method, url) so delayed PW callbacks can still
+                # correlate instead of splitting into duplicate CDP_ONLY_UNCORRELATED
+                # + PLAYWRIGHT_ONLY entries in Replay's FIFO matcher pool (H-03).
+                if not force and self.pending_pw:
+                    cdp_method = (cdp_rec.method or "").upper()
+                    has_matching_pw = any(
+                        pw_rec.page_id == cdp_rec.page_id
+                        and (pw_rec.method or "").upper() == cdp_method
+                        and pw_rec.url == cdp_rec.url
+                        for pw_rec in self.pending_pw.values()
+                    )
+                    if has_matching_pw:
+                        continue
                 del self.pending_cdp[req_id]
                 self._cdp_encoded_lengths.pop(req_id, None)
                 self._remove_cdp_fp_locked(cdp_rec)
@@ -1453,6 +1486,7 @@ class NetworkRecorder:
             self._cdp_encoded_lengths.pop(request_id, None)
             cdp_rec = self.pending_cdp.pop(request_id, None)
             if cdp_rec:
+                self._remove_cdp_fp_locked(cdp_rec)
                 gid, is_amb = self._assign_failure_group(
                     cdp_rec.page_id,
                     cdp_rec.method,
@@ -1532,6 +1566,8 @@ class NetworkRecorder:
                 bucket = self.cdp_timing_fps.get(fp)
                 if bucket and request_id in bucket:
                     return
+                if cdp_rec.fp and cdp_rec.fp != fp:
+                    self._remove_cdp_fp_locked(cdp_rec)
                 if bucket:
                     self.counters["fp_duplicate_registrations"] += 1
                 self.cdp_timing_fps[fp].append(request_id)

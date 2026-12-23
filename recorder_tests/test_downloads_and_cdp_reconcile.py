@@ -902,3 +902,180 @@ def test_cdp_only_reconcile_cleans_timing_fp_and_not_failure_state(tmp_path):
     assert fp not in recorder.cdp_timing_fps
     assert "cdp-fp" not in recorder.pending_cdp
     assert "cdp-fp" not in recorder._cdp_encoded_lengths
+
+
+@pytest.mark.unit
+def test_h01_download_save_as_outliving_session_does_not_leak_to_session_2(tmp_path):
+    """H-01: download_finalize routes strictly to originating session's worker/storage."""
+    cfg_a = AppConfig(output_dir=str(tmp_path / "sess_a"))
+    cfg_b = AppConfig(output_dir=str(tmp_path / "sess_b"))
+    storage_a = StorageManager(cfg_a.output_dir, cfg=cfg_a)
+    storage_b = StorageManager(cfg_b.output_dir, cfg=cfg_b)
+    recorder = NetworkRecorder(storage_a, None, cfg=cfg_a)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), cfg=cfg_a)
+
+    class _CrossSessionDownload:
+        url = "http://127.0.0.1/file.bin"
+        suggested_filename = "file.bin"
+        page = None
+
+        def save_as(self, dest):
+            # Simulate Stop Session A -> Start Session B mid-download.
+            Path(dest).write_bytes(b"session-a-bytes")
+            recorder.seal_and_flush()
+            recorder.prepare_next_session(storage_b)
+            recorder.start_recording()
+
+        def failure(self):
+            return None
+
+        def delete(self):
+            pass
+
+    try:
+        bm._handle_download("page-001", _CrossSessionDownload())
+    finally:
+        recorder.seal_and_flush()
+        storage_a.finalize()
+        storage_b.finalize()
+
+    assert not (Path(storage_b.capture_dir) / "downloads.jsonl").exists()
+    assert list((Path(storage_b.capture_dir) / "downloads").iterdir()) == []
+    assert list((Path(storage_a.capture_dir) / "downloads").glob("*.tmp")) == []
+
+
+@pytest.mark.unit
+def test_h02_apply_capabilities_persists_across_sessions(tmp_path):
+    """H-02: main_chrome capability override applies to Session 2+ StorageManagers."""
+    cfg = AppConfig(output_dir=str(tmp_path / "cap_out"), enable_dom_snapshots=False)
+    storage_1 = StorageManager(cfg.output_dir, cfg=cfg)
+    storage_2 = StorageManager(str(tmp_path / "cap_out_2"), cfg=cfg)
+    recorder = NetworkRecorder(storage_1, None, cfg=cfg)
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), cfg=cfg)
+    bm._cdp_attached = True
+    bm.apply_capabilities(storage_2)
+    assert storage_2.capabilities["downloads"] == "unsupported_main_chrome_no_defaults"
+    assert storage_2.capabilities["shadow_dom"] == "disabled"
+    storage_1.finalize()
+    storage_2.finalize()
+
+
+@pytest.mark.unit
+def test_h03_reconcile_cdp_only_defers_when_matching_pw_pending(tmp_path):
+    """H-03: non-forced reconcile skips completed CDP record while matching PW is pending."""
+    from network_recorder import PendingPWRecord
+
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.0)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-delay", "http://127.0.0.1/slow")
+    _attach_cdp_resp(recorder, "cdp-delay", status=200)
+    recorder.attach_cdp_loading_finished("cdp-delay", error=None, encoded_data_length=10)
+    recorder.pending_pw["pw-delay"] = PendingPWRecord(
+        pw_id="pw-delay",
+        page_id="page-001",
+        pw_frame=None,
+        url="http://127.0.0.1/slow",
+        method="GET",
+        request_headers={},
+        resource_type="xhr",
+        frame_url="http://127.0.0.1/",
+        request_cookies=[],
+        post_data=None,
+        post_data_file=None,
+        request_time="2026-12-23T00:00:00",
+        request_obj=None,
+    )
+
+    assert recorder.reconcile_cdp_only(force=False) == 0
+    assert "cdp-delay" in recorder.pending_cdp
+
+    # Once PW counterpart clears, reconciliation proceeds.
+    recorder.pending_pw.clear()
+    assert recorder.reconcile_cdp_only(force=False) == 1
+    recorder.seal_and_flush()
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_m01_cdp_only_unknown_status_is_unavailable_not_not_applicable(tmp_path):
+    """M-01: completed CDP-only GET with response_status=None uses UNAVAILABLE."""
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.0)
+    recorder.start_recording()
+    _attach_cdp_req(recorder, "cdp-nostatus", "http://127.0.0.1/nostatus")
+    recorder.attach_cdp_loading_finished("cdp-nostatus", error=None, encoded_data_length=12)
+    txn = recorder._build_cdp_only_txn(recorder.pending_cdp["cdp-nostatus"], finalized=False)
+    assert txn.body_status == "UNAVAILABLE"
+    recorder.seal_and_flush()
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_m02_handle_page_close_and_seal_register_recorded_hosts_and_ui_event(tmp_path):
+    """M-02: page close and seal register hosts and emit UI COMPLETED for CDP-only txns."""
+    ui_q: queue.Queue = queue.Queue(maxsize=16)
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, ui_q, cfg=cfg, cdp_only_grace_sec=60.0)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-close", "http://close-host.example/a", page_id="page-001")
+    _attach_cdp_resp(recorder, "cdp-close", status=200)
+    recorder.attach_cdp_loading_finished("cdp-close", error=None, encoded_data_length=5)
+    recorder.handle_page_close("page-001")
+    assert "close-host.example" in recorder.recorded_hosts
+    events = []
+    while not ui_q.empty():
+        events.append(ui_q.get_nowait())
+    assert any(e.type == "COMPLETED" and e.transaction.id == "cdp-close" for e in events)
+
+    _attach_cdp_req(recorder, "cdp-seal", "http://seal-host.example/b", page_id="page-002")
+    _attach_cdp_resp(recorder, "cdp-seal", status=200)
+    recorder.attach_cdp_loading_finished("cdp-seal", error=None, encoded_data_length=5)
+    recorder.seal_and_flush()
+    # seal_and_flush() clears recorded_hosts at end of session per REC-12,
+    # and persists the completed CDP-only transaction cleanly.
+    assert recorder.recorded_hosts == set()
+    rows = [
+        json.loads(line)
+        for line in (Path(storage.capture_dir) / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["cdp-close"]["correlation_state"] == "CDP_ONLY_UNCORRELATED"
+    assert by_id["cdp-seal"]["correlation_state"] == "CDP_ONLY_UNCORRELATED"
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_m04_cdp_timing_fps_cleaned_on_overwrite_and_error(tmp_path):
+    """M-04: reassigning fp or failing a pending CDP request removes old fp entries."""
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+
+    t1 = {
+        "requestTime": 1.0, "dnsStart": 1.0, "dnsEnd": 2.0,
+        "connectStart": 2.0, "connectEnd": 3.0, "sslStart": -1, "sslEnd": -1,
+        "sendStart": 4.0, "sendEnd": 5.0, "receiveHeadersEnd": 6.0,
+    }
+    t2 = {**t1, "receiveHeadersEnd": 99.0}
+    _attach_cdp_req(recorder, "cdp-ow", "http://127.0.0.1/ow")
+    _attach_cdp_resp(recorder, "cdp-ow", status=200, timing=t1)
+    fp1 = recorder.pending_cdp["cdp-ow"].fp
+    _attach_cdp_resp(recorder, "cdp-ow", status=200, timing=t2)
+    fp2 = recorder.pending_cdp["cdp-ow"].fp
+    assert fp1 != fp2
+    assert fp1 not in recorder.cdp_timing_fps
+    assert "cdp-ow" in recorder.cdp_timing_fps[fp2]
+
+    recorder.attach_cdp_loading_finished("cdp-ow", error="net::ERR_FAILED")
+    assert fp2 not in recorder.cdp_timing_fps
+    recorder.seal_and_flush()
+    storage.finalize()

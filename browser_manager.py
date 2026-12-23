@@ -210,10 +210,23 @@ DOM_SERIALIZER_JS = """(() => {
         return html;
     }
 
-    window.__recorder_serializeDOM = function() {
+    function serializeDOM() {
         if (!document.documentElement) return '';
         return serializeDoctype() + serializeNode(document.documentElement, false);
-    };
+    }
+
+    try {
+        Object.defineProperty(window, '__recorder_serializeDOM', {
+            value: serializeDOM,
+            writable: false,
+            configurable: false
+        });
+    } catch (_) {
+        // Page already defined a non-configurable property; capture_frame_dom()
+        // invokes DOM_SERIALIZER_JS directly so global tampering is ineffective.
+    }
+
+    return serializeDOM();
 })();
 """
 
@@ -502,11 +515,21 @@ class BrowserManager(threading.Thread):
         )
         storage = getattr(self.recorder, "storage", None)
         if storage is not None:
-            storage.set_capabilities({
-                "downloads": "unsupported_main_chrome_no_defaults",
-                "shadow_dom": "open_only",
-            })
+            self.apply_capabilities(storage)
         return True
+
+    def apply_capabilities(self, storage) -> None:
+        """Apply browser-mode/config capability flags onto a session StorageManager."""
+        if storage is None:
+            return
+        caps = {
+            "shadow_dom": "open_only" if self.cfg.enable_dom_snapshots else "disabled",
+        }
+        if self._cdp_attached:
+            caps["downloads"] = "unsupported_main_chrome_no_defaults"
+        else:
+            caps["downloads"] = "supported"
+        storage.set_capabilities(caps)
         
     def run(self):
         logger.debug("BROWSER MANAGER RUN THREAD STARTED")
@@ -1088,9 +1111,12 @@ class BrowserManager(threading.Thread):
         
         # Proactively map main frame for the navigating page (do not fall back to
         # primary_page — a queued event for a closed secondary tab would corrupt
-        # primary_page's CDP frame_id).
+        # primary_page's CDP frame_id). Also skip completely if page closed so
+        # purged frame_urls / latest_nav_id / _page_frame_ids are never re-populated.
         target_page = self.pages_by_id.get(page_id)
-        if is_main and target_page and not target_page.is_closed():
+        if target_page is None or target_page.is_closed():
+            return
+        if is_main:
             self.recorder.frame_registry.map_frame(target_page.main_frame, frame_id)
 
         if not self.recorder.can_admit_new():
@@ -1201,16 +1227,10 @@ class BrowserManager(threading.Thread):
         if frame_url.startswith(("chrome://", "chrome-extension://", "devtools://", "edge://")):
             return
         try:
-            eval_js = (
-                "(() => {\n"
-                "    if (typeof window.__recorder_serializeDOM !== 'function') {\n"
-                f"{DOM_SERIALIZER_JS}\n"
-                "    }\n"
-                "    return window.__recorder_serializeDOM();\n"
-                "})()"
-            )
+            # Execute the serializer closure directly instead of trusting a
+            # page-mutable global window.__recorder_serializeDOM property.
             eval_start = time.monotonic()
-            html = frame.evaluate(eval_js)
+            html = frame.evaluate(DOM_SERIALIZER_JS)
             eval_elapsed = time.monotonic() - eval_start
             if eval_elapsed >= 2.0:
                 logger.warning(
@@ -1219,6 +1239,17 @@ class BrowserManager(threading.Thread):
                     frame_url,
                     eval_elapsed,
                 )
+            # Re-check lifecycle/page/frame after evaluate() yields so closing/detaching
+            # during JS evaluation cannot re-populate purged frame maps.
+            if not self.running or not self.recorder.can_admit_new():
+                return
+            if page_id not in self.pages_by_id:
+                return
+            try:
+                if callable(getattr(frame, "is_detached", None)) and frame.is_detached():
+                    return
+            except Exception:
+                return
             if html:
                 html_bytes = html.encode('utf-8')
                 import datetime
@@ -1320,11 +1351,32 @@ class BrowserManager(threading.Thread):
 
         capture_mode = "main_chrome" if self._cdp_attached else "isolated"
 
+        # Capture originating session's storage and worker BEFORE yielding inside
+        # download.save_as() so a Stop -> Start Recording cycle can never route
+        # Session A's temp file or record into Session B's worker/storage.
         with self.recorder.lock:
+            origin_storage = self.recorder.storage
+            origin_worker = self.recorder.persistence_worker
             self.recorder.seq_counter += 1
             seq = self.recorder.seq_counter
             self.interaction_counter += 1
             dl_id = f"dl-{self.interaction_counter:06d}"
+
+        def _submit_origin_task(task: WriteTask):
+            with self.recorder.lock:
+                same_worker = self.recorder.persistence_worker is origin_worker
+            if same_worker and origin_worker is not None:
+                return self.recorder.submit_storage_task(task)
+            if origin_worker is None:
+                if origin_storage is not None and task.required:
+                    origin_storage.record_write_failure(
+                        f"PersistenceWorker unavailable for task {task.kind}",
+                        path=task.kind,
+                        required=True,
+                    )
+                from persistence_worker import SubmitResult
+                return SubmitResult(accepted=False, reason="CLOSED")
+            return origin_worker.submit(task)
 
         import datetime
         from models import DownloadRecord
@@ -1350,7 +1402,7 @@ class BrowserManager(threading.Thread):
                 "Downloads are unsupported in main_chrome mode "
                 "(connect_over_cdp no_defaults=True)"
             )
-            self.recorder.submit_storage_task(
+            _submit_origin_task(
                 WriteTask(
                     kind="download",
                     payload=record,
@@ -1361,17 +1413,17 @@ class BrowserManager(threading.Thread):
             )
             return
 
-        storage = getattr(self.recorder, "storage", None)
-        if storage is None:
+        if origin_storage is None:
             return
 
-        rel_path = storage.predict_download_path(dl_id, suggested_filename, url)
-        final_abs = os.path.join(storage.capture_dir, *rel_path.split("/"))
+        rel_path = origin_storage.predict_download_path(dl_id, suggested_filename, url)
+        final_abs = os.path.join(origin_storage.capture_dir, *rel_path.split("/"))
         temp_abs = final_abs + ".tmp"
 
         # Note: in Playwright Sync API, download.save_as() yields to concurrent
         # network callbacks via greenlet switching, but pauses draining subsequent
         # command_queue items until the download completes or is cancelled.
+        # max_resource_size is enforced post-save_as() (no streaming abort hook).
         active_set = self._active_downloads.setdefault(page_id, set())
         active_set.add(download)
         failure = None
@@ -1415,7 +1467,7 @@ class BrowserManager(threading.Thread):
                     record.error = (
                         f"exceeded max_resource_size ({file_size} > {self.cfg.max_resource_size})"
                     )
-                    self.recorder.submit_storage_task(
+                    _submit_origin_task(
                         WriteTask(
                             kind="download",
                             payload=record,
@@ -1426,7 +1478,7 @@ class BrowserManager(threading.Thread):
                     )
                     return
 
-                res = self.recorder.submit_storage_task(
+                res = _submit_origin_task(
                     WriteTask(
                         kind="download_finalize",
                         payload=(record, temp_abs, rel_path),
@@ -1452,7 +1504,7 @@ class BrowserManager(threading.Thread):
                         record.sha256 = None
                         record.status = "FAILED"
                         record.error = f"download_finalize rejected: {res.reason}"
-                        self.recorder.submit_storage_task(
+                        _submit_origin_task(
                             WriteTask(
                                 kind="download",
                                 payload=record,
@@ -1475,7 +1527,7 @@ class BrowserManager(threading.Thread):
         record.sha256 = None
         record.status = "CANCELLED" if "cancel" in msg.lower() else "FAILED"
         record.error = msg
-        self.recorder.submit_storage_task(
+        _submit_origin_task(
             WriteTask(
                 kind="download",
                 payload=record,

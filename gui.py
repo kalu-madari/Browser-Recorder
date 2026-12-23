@@ -375,6 +375,8 @@ class AppGUI:
                 self._session_gen += 1
                 self.storage = new_storage
                 self.recorder.prepare_next_session(new_storage)
+                if self.browser_manager is not None and hasattr(self.browser_manager, "apply_capabilities"):
+                    self.browser_manager.apply_capabilities(new_storage)
                 self._clear_tree()
             self._last_error = None
             self.recorder.start_recording()

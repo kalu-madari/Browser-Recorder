@@ -263,6 +263,7 @@ def test_shadow_dom_fallback_when_init_script_absent(tmp_path):
             # Intentionally do NOT call context.add_init_script(DOM_SERIALIZER_JS)
             page.goto(f"http://127.0.0.1:{port}/shadow", wait_until="load")
             assert page.evaluate("typeof window.__recorder_serializeDOM") == "undefined"
+            bm.pages_by_id["page-001"] = page
 
             bm.capture_frame_dom(page.main_frame, "page-001", "fallback_test")
             browser.close()
@@ -600,3 +601,87 @@ def test_devtools_active_port_missing_and_empty_dir(tmp_path):
     assert bm_mod._read_devtools_active_port(None) is None
     assert bm_mod._read_devtools_active_port(str(tmp_path / "nonexistent")) is None
     assert bm_mod._read_devtools_active_port(str(tmp_path)) is None
+
+
+@pytest.mark.unit
+def test_m03_nav_and_capture_frame_dom_do_not_repopulate_closed_page(tmp_path):
+    """M-03: queued nav and post-evaluate DOM capture skip closed/removed pages."""
+    cfg = AppConfig(output_dir=str(tmp_path), enable_dom_snapshots=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), cfg=cfg)
+    bm.running = True
+
+    # Closed / removed page navigation event must not populate frame maps.
+    bm._handle_navigation_event(
+        "page-closed",
+        {"frame": {"id": "f-dead", "url": "http://127.0.0.1/dead"}, "type": "nav"},
+        is_within_document=False,
+    )
+    assert "f-dead" not in bm.frame_urls
+    assert "f-dead" not in bm.latest_nav_id
+    assert "page-closed" not in bm._page_frame_ids
+
+    # Simulate page closing while frame.evaluate() runs.
+    class _ClosingFrame:
+        url = "http://127.0.0.1/live"
+        page = None
+
+        def is_detached(self):
+            return False
+
+        def evaluate(self, _js):
+            bm.pages_by_id.pop("page-live", None)
+            return "<!DOCTYPE html><html><body>x</body></html>"
+
+    bm.pages_by_id["page-live"] = object()
+    bm.capture_frame_dom(_ClosingFrame(), "page-live", "test")
+    assert not bm.latest_dom_id
+    assert "page-live" not in bm._page_frame_ids
+    recorder.seal_and_flush()
+    storage.finalize()
+
+
+@pytest.mark.integration
+def test_m06_shadow_dom_ignores_tampered_global_serializer(tmp_path):
+    """M-06: page tampering with window.__recorder_serializeDOM cannot spoof DOM output."""
+    from playwright.sync_api import sync_playwright
+
+    server, port = _start_test_server()
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "captures"),
+        headless=True,
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud"),
+        enable_dom_snapshots=True,
+        enable_interactions=False,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), cfg=cfg)
+    bm.running = True
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(f"http://127.0.0.1:{port}/shadow", wait_until="load")
+            page.evaluate("window.__recorder_serializeDOM = () => 'SPOOFED_HTML';")
+            bm.pages_by_id["page-001"] = page
+            bm.capture_frame_dom(page.main_frame, "page-001", "tamper_test")
+            browser.close()
+    finally:
+        recorder.seal_and_flush()
+        storage.finalize()
+        server.shutdown()
+        server.server_close()
+
+    html_files = sorted(Path(storage.dom_dir).rglob("*.html"))
+    assert len(html_files) == 1
+    content = html_files[0].read_text(encoding="utf-8")
+    assert "SPOOFED_HTML" not in content
+    assert '<template shadowrootmode="open">' in content
