@@ -826,6 +826,7 @@ class StorageManager:
                 f.write(f"JSON/API:\n{self.stats['json']}\n\n")
                 f.write(f"Images:\n{self.stats['images']}\n\n")
                 f.write(f"Fonts:\n{self.stats['fonts']}\n\n")
+                f.write(f"Media:\n{self.stats['media']}\n\n")
                 f.write(f"Other:\n{self.stats['other']}\n\n")
                 f.write(f"{'='*60}\n")
             return self._record_write_result(
