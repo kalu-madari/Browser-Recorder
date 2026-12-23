@@ -1,15 +1,28 @@
 import queue
 import logging
+import hashlib
 import threading
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import time
-from collections import defaultdict
-from models import TransactionState, ResourceRecord, GUIEvent, WebSocketFrame, WebSocketState
+from collections import defaultdict, deque
+from urllib.parse import urlparse
+from models import (
+    TransactionState,
+    ResourceRecord,
+    GUIEvent,
+    WebSocketFrame,
+    WebSocketState,
+    CaptureState,
+    BodyStatus,
+    SCHEMA_VERSION,
+    SessionFinalizeResult,
+)
 from resource_classifier import determine_extension
 from storage import StorageManager
-from config import config
+from config import AppConfig, config
 
 logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
@@ -45,7 +58,7 @@ class PendingPWRecord:
 
     No CDP requestId is stored here. No FIFO lookup is performed.
     """
-    pw_id: int           # id(playwright_request)
+    pw_id: str           # weakref-assigned token (e.g. "pw-000001")
     page_id: str
     pw_frame: Any
     url: str
@@ -58,7 +71,17 @@ class PendingPWRecord:
     post_data_file: Optional[str]
     request_time: str
     request_obj: Any     # the Playwright Request object, for body reads in fallback
-    
+
+    post_data_sha256: Optional[str] = None
+    collision_candidates: Optional[List[int]] = None
+    pending_response_obj: Any = None
+    pending_response_status: Optional[int] = None
+    pending_response_status_text: Optional[str] = None
+    pending_response_headers: Optional[Dict[str, str]] = None
+    pending_response_content_type: str = ""
+    pending_response_time: Optional[str] = None
+    ambiguous_collision: bool = False
+
     # Stashed response data (in case handle_response fires before CDP fingerprint)
     response_status: Optional[int] = None
     response_status_text: Optional[str] = None
@@ -111,59 +134,71 @@ def compute_pw_timing_fingerprint(timing: Optional[dict]) -> Optional[str]:
     return "_".join(f"{m:.3f}" if m is not None else "None" for m in milestones)
 class FrameRegistry:
     def __init__(self):
-        import threading
         self.lock = threading.RLock()
-        self._mapping = {} # guid -> cdp_frame_id
-        self._page_frames = {} # page_id -> set of guids
-
-    def _get_key(self, pw_frame) -> str:
-        impl = getattr(pw_frame, '_impl_obj', pw_frame)
-        guid = getattr(impl, '_guid', None)
-        if guid: return guid
-        return str(id(pw_frame))
+        self._mapping: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+        self._page_frames: Dict[str, "weakref.WeakSet[Any]"] = {}
 
     def map_frame(self, pw_frame, cdp_frame_id: str):
         if not pw_frame or not cdp_frame_id:
             return
-        key = self._get_key(pw_frame)
-        page = getattr(pw_frame, 'page', None)
-        page_id = getattr(page, '_page_id', None) if page else None
-        
+        page = getattr(pw_frame, "page", None)
+        page_id = getattr(page, "_page_id", None) if page else None
         with self.lock:
-            self._mapping[key] = cdp_frame_id
-            if page_id:
-                if page_id not in self._page_frames:
-                    self._page_frames[page_id] = set()
-                self._page_frames[page_id].add(key)
-                
+            try:
+                self._mapping[pw_frame] = cdp_frame_id
+                if page_id:
+                    frame_set = self._page_frames.get(page_id)
+                    if frame_set is None:
+                        frame_set = weakref.WeakSet()
+                        self._page_frames[page_id] = frame_set
+                    frame_set.add(pw_frame)
+            except TypeError as exc:
+                logger.debug(f"Frame object is not weak-referenceable: {exc}")
+
     def remove_frame(self, pw_frame):
         if not pw_frame:
             return
-        key = self._get_key(pw_frame)
         with self.lock:
-            self._mapping.pop(key, None)
+            try:
+                self._mapping.pop(pw_frame, None)
+            except TypeError:
+                pass
 
     def handle_page_close(self, page_id: str):
         with self.lock:
-            if page_id in self._page_frames:
-                for key in self._page_frames[page_id]:
-                    self._mapping.pop(key, None)
-                del self._page_frames[page_id]
+            frames = self._page_frames.pop(page_id, None)
+            if frames:
+                for frame in list(frames):
+                    self._mapping.pop(frame, None)
 
     def get_cdp_frame_id(self, pw_frame):
         if not pw_frame:
             return None
-        key = self._get_key(pw_frame)
         with self.lock:
-            return self._mapping.get(key) or "unknown"
+            try:
+                return self._mapping.get(pw_frame) or "unknown"
+            except TypeError:
+                return "unknown"
 class NetworkRecorder:
-    def __init__(self, storage: StorageManager, gui_queue: queue.Queue):
+    def __init__(
+        self,
+        storage: StorageManager,
+        gui_queue: queue.Queue,
+        cfg: Optional[AppConfig] = None,
+        drain_timeout: float = 5.0,
+        failure_group_window_sec: float = 2.0,
+    ):
         self.storage = storage
         self.gui_queue = gui_queue
+        self.cfg = cfg if cfg is not None else config
+        self.drain_timeout = drain_timeout
+        self.failure_group_window_sec = failure_group_window_sec
         self.seq_counter = 0
         self.lock = threading.RLock()
-        self.recording = False
+        self._state: CaptureState = CaptureState.IDLE
         self.frame_registry = FrameRegistry()
+        self._pw_req_ids: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+        self._pw_id_counter: int = 0
 
         # -------------------------------------------------------------------
         # State-machine maps
@@ -175,7 +210,7 @@ class NetworkRecorder:
 
         # Playwright-only pending: pw_id -> PendingPWRecord
         # Populated by handle_request. No CDP requestId assigned.
-        self.pending_pw: Dict[int, PendingPWRecord] = {}
+        self.pending_pw: Dict[str, PendingPWRecord] = {}
 
         # CDP timing fingerprint -> list of requestIds that produced that fingerprint.
         # Populated by attach_cdp_response. Consumed at correlation time.
@@ -189,13 +224,19 @@ class NetworkRecorder:
         # After handle_response correlates, record pw_id -> cdp_id so that
         # handle_request_finished can retrieve the transaction without re-doing
         # the fingerprint lookup.
-        self.pw_to_active: Dict[int, str] = {}
+        self.pw_to_active: Dict[str, str] = {}
 
         # Navigation correlation: CDP loaderId -> sequence number of document request
         self.loader_to_seq: Dict[str, int] = {}
 
         # WebSocket state (unchanged)
         self.active_websockets: Dict[str, WebSocketState] = {}
+
+        # Recorded hostnames (for scoping exported context cookies)
+        self.recorded_hosts: set = set()
+
+        # Recent failure ring buffer (populated by Task 2 _assign_failure_group)
+        self._recent_failures: deque = deque(maxlen=256)
 
         # -------------------------------------------------------------------
         # Instrumentation counters (readable by tests)
@@ -221,13 +262,188 @@ class NetworkRecorder:
     # Lifecycle control
     # -----------------------------------------------------------------------
 
+    @property
+    def state(self) -> CaptureState:
+        with self.lock:
+            return self._state
+
+    @property
+    def recording(self) -> bool:
+        with self.lock:
+            return self._state == CaptureState.RECORDING
+
+    def can_admit_new(self) -> bool:
+        with self.lock:
+            return self._state == CaptureState.RECORDING
+
+    def get_pw_request_id(self, request) -> str:
+        with self.lock:
+            existing = self._pw_req_ids.get(request)
+            if existing is not None:
+                return existing
+            self._pw_id_counter += 1
+            pw_id = f"pw-{self._pw_id_counter:06d}"
+            self._pw_req_ids[request] = pw_id
+            return pw_id
+
+    def _lookup_pw_request_id(self, request) -> Optional[str]:
+        with self.lock:
+            try:
+                return self._pw_req_ids.get(request)
+            except TypeError:
+                return None
+
     def get_next_seq(self):
         with self.lock:
             self.seq_counter += 1
             return self.seq_counter
 
     def start_recording(self):
-        self.recording = True
+        with self.lock:
+            if self._state == CaptureState.SEALED:
+                raise RuntimeError(
+                    "Cannot start_recording() on a SEALED NetworkRecorder; call prepare_next_session(new_storage) first."
+                )
+            if self._state == CaptureState.DRAINING:
+                raise RuntimeError(
+                    "Cannot start_recording() while NetworkRecorder is DRAINING."
+                )
+            if self._state == CaptureState.RECORDING:
+                return
+            self.loader_to_seq.clear()
+            self.recorded_hosts.clear()
+            self._state = CaptureState.RECORDING
+
+    def begin_drain(self) -> bool:
+        with self.lock:
+            if self._state != CaptureState.RECORDING:
+                return False
+            self._state = CaptureState.DRAINING
+            return True
+
+    def wait_for_inflight(self, timeout: Optional[float] = None) -> bool:
+        wait_limit = self.drain_timeout if timeout is None else timeout
+        start_wait = time.monotonic()
+        while True:
+            with self.lock:
+                if not self.active_transactions and not self.pending_cdp and not self.pending_pw:
+                    return True
+            remaining = wait_limit - (time.monotonic() - start_wait)
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+
+    def seal_and_flush(self) -> None:
+        with self.lock:
+            if self._state == CaptureState.SEALED:
+                return
+            self._state = CaptureState.SEALED
+            logger.info("Sealing recording. Flushing pending records...")
+
+            # Flush in-flight CDP_CORRELATED transactions (requestfinished never arrived)
+            for txn in list(self.active_transactions.values()):
+                if not txn.finalized:
+                    txn.error = "INCOMPLETE (Recording stopped before requestfinished)"
+                    txn.completed = True
+                    txn.completion_time = datetime.now().isoformat()
+                    txn.finalized = True
+                    if self.storage:
+                        self.storage.finalize_transaction(txn)
+            self.active_transactions.clear()
+            self.pw_to_active.clear()
+
+            # Flush remaining CDP-only orphans (no Playwright counterpart / no timing proof)
+            for request_id, cdp_rec in list(self.pending_cdp.items()):
+                txn = TransactionState(
+                    id=request_id,
+                    sequence=cdp_rec.sequence,
+                    url=cdp_rec.url,
+                    method=cdp_rec.method,
+                    request_headers=cdp_rec.request_headers,
+                    request_time=cdp_rec.request_time,
+                    resource_type=cdp_rec.resource_type,
+                    page_id=cdp_rec.page_id,
+                    frame_id=cdp_rec.frame_id,
+                    frame_url="",
+                    initiator=cdp_rec.initiator,
+                    error="INCOMPLETE (CDP-only: no Playwright event observed)",
+                    completed=True,
+                    completion_time=datetime.now().isoformat(),
+                    correlation_state="FINALIZED",
+                    finalized=True,
+                    schema_version=SCHEMA_VERSION,
+                )
+                if self.storage:
+                    self.storage.finalize_transaction(txn)
+            self.pending_cdp.clear()
+
+            # Flush remaining Playwright-only orphans (no CDP fingerprint observed)
+            for pw_id, pw_rec in list(self.pending_pw.items()):
+                self.seq_counter += 1
+                txn = TransactionState(
+                    id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
+                    sequence=self.seq_counter,
+                    url=pw_rec.url,
+                    method=pw_rec.method,
+                    request_headers=pw_rec.request_headers,
+                    request_time=pw_rec.request_time,
+                    resource_type=pw_rec.resource_type,
+                    page_id=pw_rec.page_id,
+                    frame_id=self.frame_registry.get_cdp_frame_id(pw_rec.pw_frame) if getattr(pw_rec, "pw_frame", None) else "unknown",
+                    frame_url=pw_rec.frame_url,
+                    post_data=pw_rec.post_data,
+                    post_data_file=pw_rec.post_data_file,
+                    post_data_sha256=pw_rec.post_data_sha256,
+                    request_cookies=pw_rec.request_cookies,
+                    error="INCOMPLETE (Playwright-only: no CDP fingerprint observed)",
+                    completed=True,
+                    completion_time=datetime.now().isoformat(),
+                    correlation_state="FINALIZED",
+                    finalized=True,
+                    schema_version=SCHEMA_VERSION,
+                )
+                if self.storage:
+                    self.storage.finalize_transaction(txn)
+            self.pending_pw.clear()
+
+            # Clear per-session caches after flushing; preserve frame_registry (REC-12)
+            self.cdp_timing_fps.clear()
+            self.loader_to_seq.clear()
+            self.recorded_hosts.clear()
+
+            # Finalize open websockets
+            for ws_id, ws_state in list(self.active_websockets.items()):
+                if ws_state.status == "OPEN":
+                    ws_state.status = "OPEN_AT_CAPTURE_END"
+                    if self.storage:
+                        self.storage.write_websocket_state(ws_state)
+            self.active_websockets.clear()
+
+        self.gui_queue.put({"type": "COMPLETED"})
+
+    def prepare_next_session(self, new_storage: StorageManager) -> None:
+        with self.lock:
+            if self._state not in (CaptureState.IDLE, CaptureState.SEALED):
+                raise RuntimeError(
+                    f"Cannot prepare_next_session() from state {self._state.value}; seal first."
+                )
+            self.storage = new_storage
+            self.seq_counter = 0
+            self._pw_id_counter = 0
+            self._pw_req_ids = weakref.WeakKeyDictionary()
+            self.pending_cdp.clear()
+            self.pending_pw.clear()
+            self.cdp_timing_fps.clear()
+            self.active_transactions.clear()
+            self.pw_to_active.clear()
+            self.loader_to_seq.clear()
+            self.active_websockets.clear()
+            self.recorded_hosts.clear()
+            self._recent_failures.clear()
+            for key in self.counters:
+                self.counters[key] = 0
+            # Preserve live self.frame_registry across Stop -> Start on same browser (REC-12)
+            self._state = CaptureState.IDLE
 
     
     def handle_page_close(self, page_id: str):
@@ -274,99 +490,17 @@ class NetworkRecorder:
                     del self.active_websockets[ws_id]
             self.frame_registry.handle_page_close(page_id)
 
-    def stop_recording(self):
-        self.recording = False
-        logger.info("Stopping recording. Flushing pending records...")
-
-        # Give in-flight requests up to 5 s to complete
-        start_wait = time.time()
-        while time.time() - start_wait < 5.0:
-            with self.lock:
-                if not self.active_transactions and not self.pending_cdp and not self.pending_pw:
-                    break
-            time.sleep(0.1)
-
-        with self.lock:
-            # Flush in-flight CDP_CORRELATED transactions (requestfinished never arrived)
-            for txn in list(self.active_transactions.values()):
-                if not txn.finalized:
-                    txn.error = "INCOMPLETE (Recording stopped before requestfinished)"
-                    txn.completed = True
-                    txn.completion_time = datetime.now().isoformat()
-                    
-                    txn.finalized = True
-                    if self.storage:
-                        self.storage.finalize_transaction(txn)
-            self.active_transactions.clear()
-            self.pw_to_active.clear()
-
-            # Flush remaining CDP-only orphans (no Playwright counterpart / no timing proof)
-            for request_id, cdp_rec in list(self.pending_cdp.items()):
-                txn = TransactionState(
-                    id=request_id,
-                    sequence=cdp_rec.sequence,
-                    url=cdp_rec.url,
-                    method=cdp_rec.method,
-                    request_headers=cdp_rec.request_headers,
-                    request_time=cdp_rec.request_time,
-                    resource_type=cdp_rec.resource_type,
-                    page_id=cdp_rec.page_id,
-                    frame_id=cdp_rec.frame_id,
-                    frame_url="",
-                    initiator=cdp_rec.initiator,
-                    error="INCOMPLETE (CDP-only: no Playwright event observed)",
-                    completed=True,
-                    completion_time=datetime.now().isoformat(),
-                    correlation_state="FINALIZED",
-                    finalized=True,
-                )
-                if self.storage:
-                    self.storage.finalize_transaction(txn)
-            self.pending_cdp.clear()
-
-            # Flush remaining Playwright-only orphans (no CDP fingerprint observed)
-            for pw_id, pw_rec in list(self.pending_pw.items()):
-                self.seq_counter += 1
-                txn = TransactionState(
-                    id=f"pw-{pw_id}",
-                    sequence=self.seq_counter,
-                    url=pw_rec.url,
-                    method=pw_rec.method,
-                    request_headers=pw_rec.request_headers,
-                    request_time=pw_rec.request_time,
-                    resource_type=pw_rec.resource_type,
-                    page_id=pw_rec.page_id,
-                    frame_id=self.frame_registry.get_cdp_frame_id(pw_rec.pw_frame) if getattr(pw_rec, "pw_frame", None) else "unknown",
-                    frame_url=pw_rec.frame_url,
-                    post_data=pw_rec.post_data,
-                    post_data_file=pw_rec.post_data_file,
-                    request_cookies=pw_rec.request_cookies,
-                    error="INCOMPLETE (Playwright-only: no CDP fingerprint observed)",
-                    completed=True,
-                    completion_time=datetime.now().isoformat(),
-                    correlation_state="FINALIZED",
-                    finalized=True,
-                )
-                if self.storage:
-                    self.storage.finalize_transaction(txn)
-            self.pending_pw.clear()
-
-            # Clear timing fingerprints dictionary and frame registry after flushing
-            self.cdp_timing_fps.clear()
-            self.frame_registry = FrameRegistry()
-
-            # Finalize open websockets
-            for ws_id, ws_state in list(self.active_websockets.items()):
-                if ws_state.status == "OPEN":
-                    ws_state.status = "OPEN_AT_CAPTURE_END"
-                    if self.storage:
-                        self.storage.write_websocket_state(ws_state)
-            self.active_websockets.clear()
-
-        if self.storage:
-            self.storage.finalize()
-
-        self.gui_queue.put({"type": "COMPLETED"})
+    def stop_recording(
+        self,
+        drain_timeout: Optional[float] = None,
+        finalize_storage: bool = True,
+    ) -> Optional[SessionFinalizeResult]:
+        if self.begin_drain():
+            self.wait_for_inflight(drain_timeout)
+        self.seal_and_flush()
+        if finalize_storage and self.storage:
+            return self.storage.finalize()
+        return None
 
     # -----------------------------------------------------------------------
     # CDP event handlers
@@ -381,7 +515,7 @@ class NetworkRecorder:
         Request. Does NOT perform FIFO queue lookup. Does NOT enrich with
         post_data, cookies, or Playwright-side headers.
         """
-        if not self.recording:
+        if not self.can_admit_new():
             return
         with self.lock:
             self.seq_counter += 1
@@ -432,10 +566,14 @@ class NetworkRecorder:
     def attach_cdp_loading_finished(self, request_id: str, error: str = None):
         if error:
             with self.lock:
+                if self._state == CaptureState.RECORDING:
+                    pass
+                elif self._state == CaptureState.DRAINING and request_id in self.pending_cdp:
+                    pass
+                else:
+                    return
                 cdp_rec = self.pending_cdp.pop(request_id, None)
                 if cdp_rec:
-                    import datetime
-                    from models import TransactionState
                     txn = TransactionState(
                         id=request_id,
                         sequence=cdp_rec.sequence,
@@ -452,10 +590,11 @@ class NetworkRecorder:
                         request_cookies=[],
                         initiator=cdp_rec.initiator,
                         error=error,
-                        correlation_state="CDP_ONLY_FAILED"
+                        correlation_state="CDP_ONLY_FAILED",
+                        schema_version=SCHEMA_VERSION,
                     )
                     txn.completed = True
-                    txn.completion_time = datetime.datetime.now().isoformat()
+                    txn.completion_time = datetime.now().isoformat()
                     self._finalize_txn(txn)
 
     def attach_cdp_response(self, event: dict):
@@ -473,6 +612,12 @@ class NetworkRecorder:
             fp = compute_cdp_timing_fingerprint(t)
             if fp:
                 with self.lock:
+                    if self._state == CaptureState.RECORDING:
+                        pass
+                    elif self._state == CaptureState.DRAINING and request_id in self.pending_cdp:
+                        pass
+                    else:
+                        return
                     if fp in self.cdp_timing_fps and len(self.cdp_timing_fps[fp]) > 0:
                         self.counters["fingerprint_collisions"] += 1
                     self.cdp_timing_fps[fp].append(request_id)
@@ -491,17 +636,16 @@ class NetworkRecorder:
         Does NOT perform FIFO queue lookup. Playwright data stays isolated
         until the timing fingerprint proves which CDP requestId it belongs to.
         """
-        if not self.recording:
+        if not self.can_admit_new():
             return
-        impl = getattr(request, "_impl_obj", request)
-        pw_id = getattr(impl, "_guid", str(id(request)))
+        pw_id = self.get_pw_request_id(request)
         ts = datetime.now().isoformat()
 
         # Read post_data here, in the Playwright event callback thread,
         # before entering the lock (I/O should not block under the lock).
         post_data = None
         post_data_file = None
-        if config.save_request_bodies:
+        if self.cfg.save_request_bodies:
             try:
                 post_data = request.post_data
             except Exception:
@@ -510,8 +654,9 @@ class NetworkRecorder:
             if not post_data:
                 try:
                     buf = request.post_data_buffer
-                    if buf:
-                        post_data_file = self.storage.save_request_body(pw_id, buf)
+                    if buf and self.storage:
+                        res = self.storage.save_request_body(pw_id, buf)
+                        post_data_file = res.path if res and res.ok else None
                 except Exception as e:
                     logger.error(f"Request body read error: {e}")
 
@@ -559,8 +704,15 @@ class NetworkRecorder:
 
         After releasing the lock, reads the response body (blocking I/O).
         """
-        impl = getattr(response.request, "_impl_obj", response.request)
-        pw_id = getattr(impl, "_guid", str(id(response.request)))
+        with self.lock:
+            if self._state == CaptureState.RECORDING:
+                pw_id = self.get_pw_request_id(response.request)
+            elif self._state == CaptureState.DRAINING:
+                pw_id = self._lookup_pw_request_id(response.request)
+                if pw_id is None or (pw_id not in self.pending_pw and pw_id not in self.pw_to_active):
+                    return
+            else:
+                return
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
@@ -627,19 +779,19 @@ class NetworkRecorder:
             return
 
         # Response body read — outside the lock to avoid blocking other callbacks
-        if config.save_response_bodies:
+        if self.cfg.save_response_bodies:
             try:
                 body = response.body()
                 if body:
                     ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
-                    res_info = self.storage.save_resource(txn.sequence, body, ext)
-                    if res_info:
+                    res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
+                    if res and res.ok:
                         with self.lock:
                             if not txn.finalized:
                                 txn.resource = ResourceRecord(
-                                    file_path=res_info["file_path"],
-                                    size=res_info["size"],
-                                    sha256=res_info["sha256"],
+                                    file_path=res.path,
+                                    size=res.bytes_written,
+                                    sha256=res.sha256 or "",
                                     mime_type=txn.content_type,
                                     extension=ext,
                                 )
@@ -661,8 +813,15 @@ class NetworkRecorder:
         3. No timing proof: PLAYWRIGHT_ONLY fallback. Build transaction from PendingPWRecord
            without speculative CDP ID guessing.
         """
-        impl = getattr(request, "_impl_obj", request)
-        pw_id = getattr(impl, "_guid", str(id(request)))
+        with self.lock:
+            if self._state == CaptureState.RECORDING:
+                pw_id = self.get_pw_request_id(request)
+            elif self._state == CaptureState.DRAINING:
+                pw_id = self._lookup_pw_request_id(request)
+                if pw_id is None or (pw_id not in self.pending_pw and pw_id not in self.pw_to_active):
+                    return
+            else:
+                return
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
@@ -754,7 +913,7 @@ class NetworkRecorder:
                             pass
 
                 txn = TransactionState(
-                    id=f"pw-{pw_id}",
+                    id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
                     sequence=seq,
                     url=request.url,
                     method=request.method,
@@ -795,19 +954,19 @@ class NetworkRecorder:
         txn.completion_time = ts
 
         # Read response body for PLAYWRIGHT_ONLY (not already done by handle_response)
-        if txn.correlation_state == "PLAYWRIGHT_ONLY" and config.save_response_bodies and txn.status:
+        if txn.correlation_state == "PLAYWRIGHT_ONLY" and self.cfg.save_response_bodies and txn.status:
             try:
                 resp = request.response()
                 if resp:
                     body = resp.body()
                     if body:
                         ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
-                        res_info = self.storage.save_resource(txn.sequence, body, ext)
-                        if res_info:
+                        res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
+                        if res and res.ok:
                             txn.resource = ResourceRecord(
-                                file_path=res_info["file_path"],
-                                size=res_info["size"],
-                                sha256=res_info["sha256"],
+                                file_path=res.path,
+                                size=res.bytes_written,
+                                sha256=res.sha256 or "",
                                 mime_type=txn.content_type,
                                 extension=ext,
                             )
@@ -831,8 +990,15 @@ class NetworkRecorder:
         Follows the same deterministic correlation paths as handle_request_finished,
         but sets txn.error = request.failure and skips body reads.
         """
-        impl = getattr(request, "_impl_obj", request)
-        pw_id = getattr(impl, "_guid", str(id(request)))
+        with self.lock:
+            if self._state == CaptureState.RECORDING:
+                pw_id = self.get_pw_request_id(request)
+            elif self._state == CaptureState.DRAINING:
+                pw_id = self._lookup_pw_request_id(request)
+                if pw_id is None or (pw_id not in self.pending_pw and pw_id not in self.pw_to_active):
+                    return
+            else:
+                return
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
@@ -1006,6 +1172,10 @@ class NetworkRecorder:
                 self.counters["duplicate_finalizations"] += 1
                 return
             txn.finalized = True
+            if txn.url:
+                host = urlparse(txn.url).hostname
+                if host:
+                    self.recorded_hosts.add(host.lower())
             
 
         if self.storage:
@@ -1017,7 +1187,7 @@ class NetworkRecorder:
     # -----------------------------------------------------------------------
 
     def attach_cdp_websocket(self, url: str, request_id: str, page_id: str, event: dict):
-        if not self.recording:
+        if not self.can_admit_new():
             return
         with self.lock:
             ts = datetime.now().isoformat()
@@ -1036,6 +1206,8 @@ class NetworkRecorder:
         status: int = None,
         status_text: str = None,
     ):
+        if not self.can_admit_new():
+            return
         with self.lock:
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
@@ -1054,6 +1226,12 @@ class NetworkRecorder:
         self, request_id: str, ts_close: str, reason: str = None, code: int = None
     ):
         with self.lock:
+            if self._state == CaptureState.RECORDING:
+                pass
+            elif self._state == CaptureState.DRAINING and request_id in self.active_websockets:
+                pass
+            else:
+                return
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
                 return
@@ -1068,6 +1246,8 @@ class NetworkRecorder:
             del self.active_websockets[request_id]
 
     def attach_cdp_websocket_frame(self, request_id: str, direction: str, response: dict):
+        if not self.can_admit_new():
+            return
         with self.lock:
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
@@ -1097,12 +1277,13 @@ class NetworkRecorder:
         payload_size = len(raw_bytes)
 
         payload_file = None
-        if config.save_response_bodies:
+        if self.cfg.save_response_bodies:
             if not is_text or payload_size >= 1000:
                 if self.storage:
-                    payload_file = self.storage.save_websocket_frame(
+                    res = self.storage.save_websocket_frame(
                         request_id, seq, raw_bytes, is_text
                     )
+                    payload_file = res.path if res and res.ok else None
                     if payload_file:
                         payload_str = None
 
@@ -1127,3 +1308,36 @@ class NetworkRecorder:
                 self.gui_queue.put(
                     {"type": "WS_UPDATED", "stats": len(self.active_websockets)}
                 )
+
+
+def finalize_capture_session(
+    recorder: NetworkRecorder,
+    browser_manager: Any = None,
+    storage: Optional[StorageManager] = None,
+    *,
+    stop_browser: bool = True,
+    drain_timeout: Optional[float] = None,
+    join_timeout: float = 10.0,
+    startup_failed: bool = False,
+) -> SessionFinalizeResult:
+    """Execute the single idempotent 5-step capture teardown sequence.
+
+    Stops/joins BrowserManager BEFORE calling seal_and_flush() so main_chrome
+    cookie scoping still observes recorder.recorded_hosts.
+    """
+    target_storage = storage if storage is not None else recorder.storage
+    # 1. Stop admitting new requests/WS events
+    recorder.begin_drain()
+    # 2. Drain already-tracked in-flight transactions (skip on startup failure)
+    if not startup_failed and recorder.state == CaptureState.DRAINING:
+        recorder.wait_for_inflight(drain_timeout)
+    # 3. Stop and join BrowserManager while recorded_hosts is still intact
+    if stop_browser and browser_manager is not None:
+        browser_manager.stop()
+        if getattr(browser_manager, "is_alive", None) and browser_manager.is_alive():
+            browser_manager.join(timeout=join_timeout)
+    # 4. Seal recorder, flush orphans, and clear per-session sets
+    recorder.seal_and_flush()
+    # 5. Idempotent storage finalization
+    status_override = "FAILED_STARTUP" if startup_failed else None
+    return target_storage.finalize(session_status_override=status_override)
