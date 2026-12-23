@@ -14,9 +14,9 @@ Options:
                   use only for debugging)
 
 Exit codes:
-    0  Replay completed with no fatal mismatches.
-    1  One or more fatal mismatches occurred.
-    2  Command-line argument error.
+    0  Replay verdict is PASS (zero fatals, pending, unsupported, or truncated files).
+    1  Replay verdict is FAIL or PARTIAL.
+    2  Command-line argument or capture directory error.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def main(argv=None) -> int:
     result = session.run()
     print(result)
 
-    return 0 if result.success else 1
+    return 0 if result.verdict == "PASS" else 1
 
 
 if __name__ == "__main__":

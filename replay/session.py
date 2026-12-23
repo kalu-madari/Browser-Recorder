@@ -26,11 +26,13 @@ This is the ONLY mode exposed in Phase 1.
 from __future__ import annotations
 
 import logging
+import re
 from typing import List, Optional
 
 from replay.coordinator import SequenceCoordinator
 from replay.errors import (
     MissingPage,
+    RecordingCorruption,
     ReplayFatal,
     ReplayWarning,
     UnsupportedReplayFeature,
@@ -43,14 +45,24 @@ from replay.pages import PageManager
 logger = logging.getLogger(__name__)
 
 
+def _count_optional(iterator) -> int:
+    """Stream an optional manifest iterator and return its record count."""
+    count = 0
+    for _ in iterator:
+        count += 1
+    return count
+
+
 class ReplaySession:
     """Controls one complete replay session.
 
     Parameters
     ----------
-    capture_dir:  Path to the recording session directory.
-    headless:     Whether to run the browser headlessly.
-    strict:       If True (default), unexpected requests are fatal.
+    capture_dir:          Path to the recording session directory.
+    headless:             Whether to run the browser headlessly.
+    strict:               If True (default), unexpected requests and gaps are fatal.
+    ignore_https_errors:  Whether to ignore TLS errors on the browser context
+                          (default: False).
     """
 
     def __init__(
@@ -59,14 +71,16 @@ class ReplaySession:
         *,
         headless: bool = True,
         strict: bool = True,
+        ignore_https_errors: bool = False,
     ):
         self.capture_dir = capture_dir
         self.headless = headless
         self.strict = strict
+        self.ignore_https_errors = ignore_https_errors
 
         # Sub-components
         self.loader = RecordingLoader(capture_dir)
-        self.matcher = RequestMatcher()
+        self.matcher = RequestMatcher(loader=self.loader)
         self.page_manager = PageManager()
         self.coordinator = SequenceCoordinator()
         self.interceptor: Optional[NetworkInterceptor] = None
@@ -74,6 +88,7 @@ class ReplaySession:
         # Mismatch collection
         self._fatal_mismatches: List[ReplayFatal] = []
         self._warnings: List[ReplayWarning] = []
+        self._unsupported_features: List[ReplayWarning] = []
 
         # Cached navigation records from single-pass recording load
         self._nav_records: List[dict] = []
@@ -101,6 +116,16 @@ class ReplaySession:
         finally:
             self._shutdown()
 
+        for trunc in self.loader.truncated_files:
+            msg = (
+                f"Truncated final JSONL record in {trunc['label']} "
+                f"(line {trunc['lineno']})"
+            )
+            if self.strict:
+                self._fatal_mismatches.append(RecordingCorruption(msg, **trunc))
+            else:
+                self._warn(ReplayWarning(msg, **trunc))
+
         return ReplayResult(
             capture_dir=self.capture_dir,
             fatal_mismatches=list(self._fatal_mismatches),
@@ -108,6 +133,9 @@ class ReplaySession:
             fulfilled_count=self.interceptor.fulfilled_count if self.interceptor else 0,
             aborted_count=self.interceptor.aborted_count if self.interceptor else 0,
             pending_transactions=self.matcher.all_pending(),
+            strict=self.strict,
+            unsupported_features=list(self._unsupported_features),
+            truncated_files=list(self.loader.truncated_files),
         )
 
     # ------------------------------------------------------------------ #
@@ -124,6 +152,8 @@ class ReplaySession:
             session.get("session_id"),
             session.get("browser"),
         )
+        if self.loader.schema_warning:
+            self._warn(ReplayWarning(self.loader.schema_warning))
 
         sequences: List[int] = []
         seen_pages: List[str] = []
@@ -142,6 +172,23 @@ class ReplaySession:
         self.coordinator.load_sequences(sequences)
         self._nav_records = list(self.loader.iter_navigations())
         self.page_manager.set_discovered_page_ids(seen_pages, self._nav_records)
+
+        for label, iterator in (
+            ("websocket events", self.loader.iter_websocket_events()),
+            ("interactions", self.loader.iter_interactions()),
+            ("mutations", self.loader.iter_mutations()),
+            ("downloads", self.loader.iter_downloads()),
+        ):
+            count = _count_optional(iterator)
+            if count > 0:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded {label} ({count}) are not replayed in Strict Mock Mode",
+                        feature=label,
+                        count=count,
+                    )
+                )
+
         logger.info(
             "Loaded %d sequences, %d page_ids",
             len(sequences),
@@ -154,11 +201,18 @@ class ReplaySession:
 
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=self.headless)
-        self._context = self._browser.new_context(ignore_https_errors=True)
-        logger.info("Browser launched (headless=%s)", self.headless)
+        self._context = self._browser.new_context(
+            ignore_https_errors=self.ignore_https_errors,
+            service_workers="block",
+        )
+        logger.info(
+            "Browser launched (headless=%s, ignore_https_errors=%s, service_workers=block)",
+            self.headless,
+            self.ignore_https_errors,
+        )
 
     def _install_network_interceptor(self) -> None:
-        """Install the catch-all route on the browser context.
+        """Install the catch-all HTTP and WebSocket routes on the browser context.
 
         MUST be called before any page is created to guarantee coverage.
         """
@@ -168,27 +222,63 @@ class ReplaySession:
             page_manager=self.page_manager,
             on_mismatch=self._on_mismatch,
             strict=self.strict,
+            coordinator=self.coordinator,
         )
 
+        self._context.route_web_socket(
+            re.compile(r"^wss?://", re.IGNORECASE),
+            self._handle_websocket_route,
+        )
         self._context.route(
             "**/*",
             lambda route, request: self.interceptor.handle_route(route, request),
         )
-        logger.info("Strict Mock Mode: network interceptor installed")
+        logger.info("Strict Mock Mode: HTTP + WebSocket interceptors installed")
+
+    def _handle_websocket_route(self, ws_route) -> None:
+        """Block every live WebSocket connection without contacting the server."""
+        url = getattr(ws_route, "url", "")
+        try:
+            ws_route.close(code=1008, reason="Blocked by strict offline replay")
+        except Exception as exc:
+            logger.debug("ws_route.close error: %s", exc)
+        err = UnsupportedReplayFeature(
+            f"Blocked live WebSocket connection: {url}",
+            url=url,
+            feature="websocket_live",
+        )
+        self._unsupported(err)
+        if self.strict:
+            self._on_mismatch(
+                ReplayFatal(
+                    f"WebSocket connection blocked in strict offline replay: {url}",
+                    url=url,
+                )
+            )
 
     def _replay_navigations(self) -> None:
         """Replay the navigation history in recorded order."""
         # Determine initial page and URL from cached navigation records
         nav_records = self._nav_records
         if not nav_records:
-            logger.warning("No navigation records found — nothing to replay")
+            self._unsupported(
+                UnsupportedReplayFeature(
+                    "No navigation records found — zero-nav session cannot pass strict replay",
+                    feature="zero_nav",
+                )
+            )
             return
 
         # Group navigations by page_id, process in sequence order
         # (navigation.jsonl is already in recorded order)
         recorded_page_ids = self.page_manager.all_recorded_page_ids
         if not recorded_page_ids:
-            logger.warning("No page_ids found in recording")
+            self._unsupported(
+                UnsupportedReplayFeature(
+                    "No page_ids found in recording",
+                    feature="no_pages",
+                )
+            )
             return
 
         primary_page_id = recorded_page_ids[0]
@@ -202,23 +292,26 @@ class ReplaySession:
             return
 
         # Navigate through each navigation record for the primary page
+        real_nav_count = 0
         for nav in nav_records:
             pid = nav.get("page_id")
             to_url = nav.get("to_url", "")
 
             if pid != primary_page_id:
-                # Multi-page / popup replay is Phase 1 foundation only
-                self._warn(UnsupportedReplayFeature(
+                # Multi-page / popup replay is not supported in Strict Mock Mode
+                self._unsupported(UnsupportedReplayFeature(
                     f"Popup/secondary page replay not yet implemented "
                     f"(page_id={pid!r})",
                     page_id=pid,
                     url=to_url,
+                    feature="secondary_page",
                 ))
                 continue
 
             if not to_url or to_url in ("about:blank", ""):
                 continue
 
+            real_nav_count += 1
             try:
                 page = self.page_manager.get_page(pid)
                 logger.info("Navigating page %s → %s", pid, to_url)
@@ -228,13 +321,20 @@ class ReplaySession:
                 break
             except Exception as exc:
                 logger.warning("Navigation to %s raised: %s", to_url, exc)
-                # Navigation errors during replay are warnings unless they
-                # prevent subsequent transactions from matching
-                self._warn(UnsupportedReplayFeature(
+                self._unsupported(UnsupportedReplayFeature(
                     f"Navigation error: {exc}",
                     url=to_url,
                     page_id=pid,
+                    feature="navigation_error",
                 ))
+
+        if real_nav_count == 0:
+            self._unsupported(
+                UnsupportedReplayFeature(
+                    "Only blank/empty navigation records found — zero-nav session cannot pass strict replay",
+                    feature="zero_nav",
+                )
+            )
 
     # ------------------------------------------------------------------ #
     # Mismatch handling
@@ -248,6 +348,11 @@ class ReplaySession:
     def _warn(self, exc: ReplayWarning) -> None:
         self._warnings.append(exc)
         logger.warning("[REPLAY WARN] %s", exc)
+
+    def _unsupported(self, exc: UnsupportedReplayFeature) -> None:
+        self._unsupported_features.append(exc)
+        self._warnings.append(exc)
+        logger.warning("[REPLAY UNSUPPORTED] %s", exc)
 
     # ------------------------------------------------------------------ #
     # Shutdown
@@ -287,6 +392,10 @@ class ReplayResult:
         fulfilled_count: int,
         aborted_count: int,
         pending_transactions: List[dict],
+        *,
+        strict: bool = True,
+        unsupported_features: Optional[List[ReplayWarning]] = None,
+        truncated_files: Optional[List[dict]] = None,
     ):
         self.capture_dir = capture_dir
         self.fatal_mismatches = fatal_mismatches
@@ -294,19 +403,38 @@ class ReplayResult:
         self.fulfilled_count = fulfilled_count
         self.aborted_count = aborted_count
         self.pending_transactions = pending_transactions
+        self.strict = strict
+        self.unsupported_features = list(unsupported_features or [])
+        self.truncated_files = list(truncated_files or [])
+
+    @property
+    def verdict(self) -> str:
+        """Return honest replay verdict: PASS, PARTIAL, or FAIL."""
+        if self.fatal_mismatches:
+            return "FAIL"
+        has_gaps = bool(
+            self.pending_transactions
+            or self.unsupported_features
+            or self.truncated_files
+        )
+        if has_gaps:
+            return "FAIL" if self.strict else "PARTIAL"
+        return "PASS"
 
     @property
     def success(self) -> bool:
-        return len(self.fatal_mismatches) == 0
+        return self.verdict == "PASS"
 
     def __str__(self) -> str:
         lines = [
-            f"ReplayResult: {'PASS' if self.success else 'FAIL'}",
-            f"  Fulfilled: {self.fulfilled_count}",
-            f"  Aborted:   {self.aborted_count}",
-            f"  Pending:   {len(self.pending_transactions)}",
-            f"  Fatals:    {len(self.fatal_mismatches)}",
-            f"  Warnings:  {len(self.warnings)}",
+            f"ReplayResult: {self.verdict}",
+            f"  Fulfilled:   {self.fulfilled_count}",
+            f"  Aborted:     {self.aborted_count}",
+            f"  Pending:     {len(self.pending_transactions)}",
+            f"  Fatals:      {len(self.fatal_mismatches)}",
+            f"  Unsupported: {len(self.unsupported_features)}",
+            f"  Truncated:   {len(self.truncated_files)}",
+            f"  Warnings:    {len(self.warnings)}",
         ]
         for f in self.fatal_mismatches:
             lines.append(f"  [FATAL] {f}")
