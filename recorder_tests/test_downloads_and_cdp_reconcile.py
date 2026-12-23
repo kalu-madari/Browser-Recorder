@@ -687,3 +687,218 @@ def test_download_main_chrome_cdp_honesty(tmp_path, monkeypatch, caplog):
     assert any("no_defaults" in rec.message for rec in caplog.records)
     dl_rows = _read_jsonl(storage.download_manifest_path)
     assert all(r["success"] is False for r in dl_rows)
+
+
+# ---------------------------------------------------------------------------
+# Task 3: Bounded grace-window reconciliation for CDP-only records (REC-11)
+# ---------------------------------------------------------------------------
+
+def _attach_cdp_req(recorder: NetworkRecorder, req_id: str, url: str, method: str = "GET", page_id: str = "page-001"):
+    event = {
+        "requestId": req_id,
+        "frameId": "frame-001",
+        "type": "Fetch",
+        "request": {"url": url, "method": method, "headers": {"Accept": "*/*"}},
+        "initiator": {"type": "script"},
+    }
+    recorder.attach_cdp_request(url, method, req_id, {"type": "script"}, event, page_id)
+
+
+def _attach_cdp_resp(
+    recorder: NetworkRecorder,
+    req_id: str,
+    *,
+    status: int = 200,
+    status_text: str = "OK",
+    headers=None,
+    mime_type: str = "application/json",
+    timing=None,
+):
+    resp = {
+        "status": status,
+        "statusText": status_text,
+        "headers": headers if headers is not None else {"Content-Type": mime_type},
+        "mimeType": mime_type,
+    }
+    if timing is not None:
+        resp["timing"] = timing
+    recorder.attach_cdp_response({"requestId": req_id, "response": resp})
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_waits_for_grace_window(tmp_path):
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.5)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-1", "http://127.0.0.1/bg.json")
+    _attach_cdp_resp(
+        recorder,
+        "cdp-1",
+        status=200,
+        status_text="OK",
+        headers={"X-Test": "1", "Content-Type": "application/json"},
+        mime_type="application/json",
+        timing=None,
+    )
+    recorder.attach_cdp_loading_finished("cdp-1", error=None, encoded_data_length=None)
+
+    assert "cdp-1" in recorder.pending_cdp
+    fin_ts = recorder.pending_cdp["cdp-1"].loading_finished_monotonic
+    assert fin_ts is not None
+
+    # Before grace window elapses
+    assert recorder.reconcile_cdp_only(now=fin_ts + 0.1) == 0
+    assert "cdp-1" in recorder.pending_cdp
+
+    # After grace window elapses
+    assert recorder.reconcile_cdp_only(now=fin_ts + 0.6) == 1
+    assert "cdp-1" not in recorder.pending_cdp
+    assert "cdp-1" not in recorder._cdp_encoded_lengths
+    assert recorder.counters["duplicate_finalizations"] == 0
+
+    assert recorder.persistence_worker.flush(timeout=5.0)
+    rows = _read_jsonl(storage.manifest_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["id"] == "cdp-1"
+    assert row["correlation_state"] == "CDP_ONLY_UNCORRELATED"
+    assert row["status"] == 200
+    assert row["status_text"] == "OK"
+    assert row["response_headers"] == {"X-Test": "1", "Content-Type": "application/json"}
+    assert row["content_type"] == "application/json"
+    assert row["completed"] is True
+    assert row["error"] is None
+    assert row["body_status"] == "UNAVAILABLE"
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_not_applicable_body_for_204_and_head(tmp_path):
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.1)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-204", "http://127.0.0.1/empty", method="GET")
+    _attach_cdp_resp(recorder, "cdp-204", status=204, status_text="No Content", headers={}, mime_type="")
+    recorder.attach_cdp_loading_finished("cdp-204", error=None, encoded_data_length=0)
+
+    _attach_cdp_req(recorder, "cdp-head", "http://127.0.0.1/head", method="HEAD")
+    _attach_cdp_resp(recorder, "cdp-head", status=200, status_text="OK", headers={}, mime_type="text/plain")
+    recorder.attach_cdp_loading_finished("cdp-head", error=None, encoded_data_length=0)
+
+    reconciled = recorder.reconcile_cdp_only(force=True)
+    assert reconciled == 2
+    assert recorder.persistence_worker.flush(timeout=5.0)
+    rows = {r["id"]: r for r in _read_jsonl(storage.manifest_path)}
+    assert rows["cdp-204"]["body_status"] == "NOT_APPLICABLE"
+    assert rows["cdp-head"]["body_status"] == "NOT_APPLICABLE"
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_max_batch_bounds_work(tmp_path):
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.05)
+    recorder.start_recording()
+
+    for i in range(5):
+        rid = f"cdp-b-{i}"
+        _attach_cdp_req(recorder, rid, f"http://127.0.0.1/item/{i}")
+        _attach_cdp_resp(recorder, rid, status=200)
+        recorder.attach_cdp_loading_finished(rid, error=None, encoded_data_length=12)
+
+    now = time.monotonic() + 1.0
+    assert recorder.reconcile_cdp_only(now=now, max_batch=2) == 2
+    assert len(recorder.pending_cdp) == 3
+    assert recorder.reconcile_cdp_only(now=now, max_batch=2) == 2
+    assert len(recorder.pending_cdp) == 1
+    assert recorder.reconcile_cdp_only(now=now, max_batch=2) == 1
+    assert len(recorder.pending_cdp) == 0
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_on_page_close_preserves_completed_and_drops_incomplete(tmp_path):
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=60.0)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-done", "http://127.0.0.1/done", page_id="page-001")
+    _attach_cdp_resp(recorder, "cdp-done", status=200, mime_type="text/plain")
+    recorder.attach_cdp_loading_finished("cdp-done", error=None, encoded_data_length=10)
+
+    _attach_cdp_req(recorder, "cdp-open", "http://127.0.0.1/open", page_id="page-001")
+    _attach_cdp_resp(recorder, "cdp-open", status=200, mime_type="text/plain")
+    # loading_finished intentionally NOT called
+
+    recorder.handle_page_close("page-001")
+    assert recorder.pending_cdp == {}
+    assert recorder.persistence_worker.flush(timeout=5.0)
+    rows = _read_jsonl(storage.manifest_path)
+    assert len(rows) == 1
+    assert rows[0]["id"] == "cdp-done"
+    assert rows[0]["correlation_state"] == "CDP_ONLY_UNCORRELATED"
+    assert rows[0]["error"] is None
+    assert rows[0]["status"] == 200
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_on_seal_and_flush(tmp_path):
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=60.0)
+    recorder.start_recording()
+
+    _attach_cdp_req(recorder, "cdp-fin", "http://127.0.0.1/fin")
+    _attach_cdp_resp(recorder, "cdp-fin", status=200, mime_type="application/json")
+    recorder.attach_cdp_loading_finished("cdp-fin", error=None, encoded_data_length=25)
+
+    _attach_cdp_req(recorder, "cdp-inc", "http://127.0.0.1/inc")
+    _attach_cdp_resp(recorder, "cdp-inc", status=200, mime_type="application/json")
+
+    recorder.begin_drain()
+    recorder.seal_and_flush()
+
+    rows = {r["id"]: r for r in _read_jsonl(storage.manifest_path)}
+    assert rows["cdp-fin"]["correlation_state"] == "CDP_ONLY_UNCORRELATED"
+    assert rows["cdp-fin"]["error"] is None
+    assert rows["cdp-fin"]["status"] == 200
+    assert rows["cdp-inc"]["error"] == "INCOMPLETE (CDP-only: no Playwright event observed)"
+
+
+@pytest.mark.unit
+def test_cdp_only_reconcile_cleans_timing_fp_and_not_failure_state(tmp_path):
+    from replay.matcher import _FAILURE_STATES
+
+    assert "CDP_ONLY_UNCORRELATED" not in _FAILURE_STATES
+
+    cfg = AppConfig(output_dir=str(tmp_path))
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg, cdp_only_grace_sec=0.05)
+    recorder.start_recording()
+
+    timing = {
+        "requestTime": 100.0,
+        "dnsStart": 1.0,
+        "dnsEnd": 2.0,
+        "connectStart": 2.0,
+        "connectEnd": 5.0,
+        "sslStart": -1,
+        "sslEnd": -1,
+        "sendStart": 6.0,
+        "sendEnd": 7.0,
+        "receiveHeadersEnd": 20.0,
+    }
+    _attach_cdp_req(recorder, "cdp-fp", "http://127.0.0.1/fp")
+    _attach_cdp_resp(recorder, "cdp-fp", status=200, timing=timing)
+    fp = recorder.pending_cdp["cdp-fp"].fp
+    assert fp is not None
+    assert "cdp-fp" in recorder.cdp_timing_fps[fp]
+
+    recorder.attach_cdp_loading_finished("cdp-fp", error=None, encoded_data_length=42)
+    assert recorder.reconcile_cdp_only(force=True) == 1
+    assert fp not in recorder.cdp_timing_fps
+    assert "cdp-fp" not in recorder.pending_cdp
+    assert "cdp-fp" not in recorder._cdp_encoded_lengths

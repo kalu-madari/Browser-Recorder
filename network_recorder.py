@@ -54,6 +54,14 @@ class PendingCDPRecord:
     fp: Optional[str] = None
     loader_id: Optional[str] = None
     encoded_data_length: Optional[int] = None
+    response_status: Optional[int] = None
+    response_status_text: Optional[str] = None
+    response_headers: Dict[str, str] = field(default_factory=dict)
+    content_type: str = ""
+    response_time: Optional[str] = None
+    loading_finished: bool = False
+    loading_finished_monotonic: Optional[float] = None
+    completion_time: Optional[str] = None
 @dataclass
 class PendingPWRecord:
     """
@@ -407,12 +415,14 @@ class NetworkRecorder:
         drain_timeout: float = 5.0,
         failure_group_window_sec: float = 2.0,
         persistence_worker: Optional[PersistenceWorker] = None,
+        cdp_only_grace_sec: float = 5.0,
     ):
         self.storage = storage
         self.gui_queue = gui_queue
         self.cfg = cfg if cfg is not None else config
         self.drain_timeout = drain_timeout
         self.failure_group_window_sec = failure_group_window_sec
+        self.cdp_only_grace_sec = cdp_only_grace_sec
         self.seq_counter = 0
         self.lock = threading.RLock()
         self._state: CaptureState = CaptureState.IDLE
@@ -707,26 +717,29 @@ class NetworkRecorder:
 
             # Flush remaining CDP-only orphans (no Playwright counterpart / no timing proof)
             for request_id, cdp_rec in list(self.pending_cdp.items()):
-                txn = TransactionState(
-                    id=request_id,
-                    sequence=cdp_rec.sequence,
-                    url=cdp_rec.url,
-                    method=cdp_rec.method,
-                    request_headers=dict(cdp_rec.request_headers) if cdp_rec.request_headers else {},
-                    request_time=cdp_rec.request_time,
-                    resource_type=cdp_rec.resource_type,
-                    page_id=cdp_rec.page_id,
-                    frame_id=cdp_rec.frame_id,
-                    frame_url="",
-                    initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
-                    error="INCOMPLETE (CDP-only: no Playwright event observed)",
-                    completed=True,
-                    completion_time=datetime.now().isoformat(),
-                    correlation_state="FINALIZED",
-                    finalized=True,
-                    schema_version=SCHEMA_VERSION,
-                    body_status=BodyStatus.UNAVAILABLE.value,
-                )
+                if cdp_rec.loading_finished:
+                    txn = self._build_cdp_only_txn(cdp_rec, finalized=True)
+                else:
+                    txn = TransactionState(
+                        id=request_id,
+                        sequence=cdp_rec.sequence,
+                        url=cdp_rec.url,
+                        method=cdp_rec.method,
+                        request_headers=dict(cdp_rec.request_headers) if cdp_rec.request_headers else {},
+                        request_time=cdp_rec.request_time,
+                        resource_type=cdp_rec.resource_type,
+                        page_id=cdp_rec.page_id,
+                        frame_id=cdp_rec.frame_id,
+                        frame_url="",
+                        initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                        error="INCOMPLETE (CDP-only: no Playwright event observed)",
+                        completed=True,
+                        completion_time=datetime.now().isoformat(),
+                        correlation_state="FINALIZED",
+                        finalized=True,
+                        schema_version=SCHEMA_VERSION,
+                        body_status=BodyStatus.UNAVAILABLE.value,
+                    )
                 if storage:
                     tasks_to_submit.append(
                         WriteTask(
@@ -894,16 +907,23 @@ class NetworkRecorder:
         tasks_to_submit: List[WriteTask] = []
         with self.lock:
             storage = self.storage
-            # Clean up pending CDP requests
+            # Clean up pending CDP requests (preserve completed CDP-only records)
             for req_id, rec in list(self.pending_cdp.items()):
                 if rec.page_id == page_id:
                     del self.pending_cdp[req_id]
                     self._cdp_encoded_lengths.pop(req_id, None)
-                    if rec.fp and rec.fp in self.cdp_timing_fps:
-                        if req_id in self.cdp_timing_fps[rec.fp]:
-                            self.cdp_timing_fps[rec.fp].remove(req_id)
-                        if not self.cdp_timing_fps[rec.fp]:
-                            del self.cdp_timing_fps[rec.fp]
+                    self._remove_cdp_fp_locked(rec)
+                    if rec.loading_finished and storage:
+                        txn = self._build_cdp_only_txn(rec, finalized=True)
+                        tasks_to_submit.append(
+                            WriteTask(
+                                kind="finalize_transaction",
+                                payload=txn,
+                                estimated_bytes=1024,
+                                required=True,
+                                seq=txn.sequence,
+                            )
+                        )
 
             # Clean up active correlated transactions belonging to the closed page
             for cdp_id, txn in list(self.active_transactions.items()):
@@ -1296,6 +1316,96 @@ class NetworkRecorder:
                 txn.body_status = BodyStatus.SKIPPED_QUEUE_OVERFLOW.value
                 self.counters["dropped_bodies"] += 1
 
+    def _remove_cdp_fp_locked(self, cdp_rec: PendingCDPRecord) -> None:
+        if cdp_rec.fp and cdp_rec.fp in self.cdp_timing_fps:
+            bucket = self.cdp_timing_fps[cdp_rec.fp]
+            if cdp_rec.request_id in bucket:
+                bucket.remove(cdp_rec.request_id)
+            if not bucket:
+                del self.cdp_timing_fps[cdp_rec.fp]
+
+    def _build_cdp_only_txn(
+        self,
+        cdp_rec: PendingCDPRecord,
+        *,
+        finalized: bool = False,
+    ) -> TransactionState:
+        body_status = (
+            BodyStatus.NOT_APPLICABLE.value
+            if not _should_expect_body(cdp_rec.method, cdp_rec.response_status)
+            else BodyStatus.UNAVAILABLE.value
+        )
+        return TransactionState(
+            id=cdp_rec.request_id,
+            sequence=cdp_rec.sequence,
+            url=cdp_rec.url,
+            method=cdp_rec.method,
+            request_headers=dict(cdp_rec.request_headers) if cdp_rec.request_headers else {},
+            request_time=cdp_rec.request_time,
+            resource_type=cdp_rec.resource_type,
+            page_id=cdp_rec.page_id,
+            frame_id=cdp_rec.frame_id,
+            frame_url="",
+            initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+            response_time=cdp_rec.response_time,
+            status=cdp_rec.response_status,
+            status_text=cdp_rec.response_status_text,
+            response_headers=dict(cdp_rec.response_headers) if cdp_rec.response_headers else {},
+            content_type=cdp_rec.content_type or "",
+            error=None,
+            completed=True,
+            completion_time=cdp_rec.completion_time or datetime.now().isoformat(),
+            finalized=finalized,
+            correlation_state="CDP_ONLY_UNCORRELATED",
+            schema_version=SCHEMA_VERSION,
+            body_status=body_status,
+        )
+
+    def reconcile_cdp_only(
+        self,
+        *,
+        now: Optional[float] = None,
+        force: bool = False,
+        max_batch: int = 256,
+        page_id: Optional[str] = None,
+    ) -> int:
+        """Finalize completed CDP-only pending records past the grace window."""
+        now_ts = time.monotonic() if now is None else now
+        batch: List[TransactionState] = []
+        with self.lock:
+            if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING) and not force:
+                return 0
+            for req_id, cdp_rec in list(self.pending_cdp.items()):
+                if not force and len(batch) >= max_batch:
+                    break
+                if not cdp_rec.loading_finished:
+                    continue
+                if page_id is not None and cdp_rec.page_id != page_id:
+                    continue
+                if (
+                    not force
+                    and (now_ts - (cdp_rec.loading_finished_monotonic or 0.0))
+                    < self.cdp_only_grace_sec
+                ):
+                    continue
+                del self.pending_cdp[req_id]
+                self._cdp_encoded_lengths.pop(req_id, None)
+                self._remove_cdp_fp_locked(cdp_rec)
+                # MUST pass finalized=False because _finalize_txn() skips finalized=True
+                # transactions as duplicate_finalizations.
+                batch.append(self._build_cdp_only_txn(cdp_rec, finalized=False))
+            if batch:
+                self._inflight_submissions += len(batch)
+
+        if batch:
+            try:
+                for txn in batch:
+                    self._finalize_txn(txn)
+            finally:
+                with self.lock:
+                    self._inflight_submissions = max(0, self._inflight_submissions - len(batch))
+        return len(batch)
+
     def attach_cdp_loading_finished(
         self,
         request_id: str,
@@ -1303,26 +1413,33 @@ class NetworkRecorder:
         encoded_data_length: Optional[int] = None,
     ):
         if not error:
+            if not request_id:
+                return
+            valid_length: Optional[int] = None
             if (
-                request_id
-                and encoded_data_length is not None
+                encoded_data_length is not None
                 and not isinstance(encoded_data_length, bool)
             ):
                 try:
-                    length = int(encoded_data_length)
+                    parsed = int(encoded_data_length)
+                    if parsed >= 0:
+                        valid_length = parsed
                 except (ValueError, TypeError):
-                    return
-                if length >= 0:
-                    with self.lock:
-                        if self._state in (CaptureState.RECORDING, CaptureState.DRAINING):
-                            if (
-                                request_id in self.pending_cdp
-                                or request_id in self.active_transactions
-                            ):
-                                self._cdp_encoded_lengths[request_id] = length
-                                cdp_rec = self.pending_cdp.get(request_id)
-                                if cdp_rec is not None:
-                                    cdp_rec.encoded_data_length = length
+                    valid_length = None
+            fin_mono = time.monotonic()
+            fin_iso = datetime.now().isoformat()
+            with self.lock:
+                if self._state in (CaptureState.RECORDING, CaptureState.DRAINING):
+                    cdp_rec = self.pending_cdp.get(request_id)
+                    if cdp_rec is not None:
+                        cdp_rec.loading_finished = True
+                        cdp_rec.loading_finished_monotonic = fin_mono
+                        cdp_rec.completion_time = fin_iso
+                        if valid_length is not None:
+                            cdp_rec.encoded_data_length = valid_length
+                            self._cdp_encoded_lengths[request_id] = valid_length
+                    elif valid_length is not None and request_id in self.active_transactions:
+                        self._cdp_encoded_lengths[request_id] = valid_length
             return
 
         txn: Optional[TransactionState] = None
@@ -1386,23 +1503,39 @@ class NetworkRecorder:
         """
         request_id = event.get("requestId")
         resp = event.get("response", {})
+        if not request_id:
+            return
+        raw_headers = resp.get("headers")
+        headers = dict(raw_headers) if isinstance(raw_headers, dict) else {}
+        content_type = ""
+        for hk, hv in headers.items():
+            if isinstance(hk, str) and hk.lower() == "content-type":
+                content_type = str(hv)
+                break
+        if not content_type:
+            content_type = str(resp.get("mimeType") or "")
+        resp_time = datetime.now().isoformat()
         t = resp.get("timing")
-        if t and request_id:
-            fp = compute_cdp_timing_fingerprint(t)
+        fp = compute_cdp_timing_fingerprint(t) if t else None
+        with self.lock:
+            if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING):
+                return
+            cdp_rec = self.pending_cdp.get(request_id)
+            if cdp_rec is None:
+                return
+            cdp_rec.response_status = resp.get("status")
+            cdp_rec.response_status_text = resp.get("statusText")
+            cdp_rec.response_headers = headers
+            cdp_rec.content_type = content_type
+            cdp_rec.response_time = resp_time
             if fp:
-                with self.lock:
-                    if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING):
-                        return
-                    cdp_rec = self.pending_cdp.get(request_id)
-                    if cdp_rec is None:
-                        return
-                    bucket = self.cdp_timing_fps.get(fp)
-                    if bucket and request_id in bucket:
-                        return
-                    if bucket:
-                        self.counters["fp_duplicate_registrations"] += 1
-                    self.cdp_timing_fps[fp].append(request_id)
-                    cdp_rec.fp = fp
+                bucket = self.cdp_timing_fps.get(fp)
+                if bucket and request_id in bucket:
+                    return
+                if bucket:
+                    self.counters["fp_duplicate_registrations"] += 1
+                self.cdp_timing_fps[fp].append(request_id)
+                cdp_rec.fp = fp
 
     # -----------------------------------------------------------------------
     # Playwright event handlers

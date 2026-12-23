@@ -790,6 +790,7 @@ class BrowserManager(threading.Thread):
                     if self.running:
                         page.goto("about:blank")
 
+                last_cdp_reconcile = time.monotonic()
                 while self.running:
                     if self._cdp_attached:
                         if not self.browser or not self.browser.is_connected():
@@ -798,6 +799,14 @@ class BrowserManager(threading.Thread):
                         break
 
                     self._drain_commands()
+
+                    now_mono = time.monotonic()
+                    if (now_mono - last_cdp_reconcile) >= 0.5:
+                        last_cdp_reconcile = now_mono
+                        try:
+                            self.recorder.reconcile_cdp_only(now=now_mono)
+                        except Exception as exc:
+                            logger.debug(f"reconcile_cdp_only tick failed: {exc}")
 
                     if not self.running:
                         break

@@ -141,7 +141,7 @@ class TransactionState:
 
     # State machine fields
     finalized: bool = False          # Guards against duplicate manifest writes
-    correlation_state: str = "UNKNOWN"  # PENDING_CDP | PENDING_PW | CDP_CORRELATED | PLAYWRIGHT_ONLY | AMBIGUOUS_COLLISION | CDP_ONLY_FAILED | PLAYWRIGHT_ONLY_FAILED | FINALIZED
+    correlation_state: str = "UNKNOWN"  # PENDING_CDP | PENDING_PW | CDP_CORRELATED | PLAYWRIGHT_ONLY | AMBIGUOUS_COLLISION | CDP_ONLY_FAILED | PLAYWRIGHT_ONLY_FAILED | CDP_ONLY_UNCORRELATED | FINALIZED
     schema_version: int = SCHEMA_VERSION
     body_status: str = BodyStatus.PENDING.value
     failure_group_id: Optional[str] = None
