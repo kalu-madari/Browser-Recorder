@@ -518,10 +518,12 @@ class BrowserManager(threading.Thread):
                                 recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
                             if getattr(self.cfg, "save_cookies", True) and recorded_hosts:
                                 all_cookies = self.context.cookies()
-                                self.recorder.storage.final_cookies = [
+                                filtered_cookies = [
                                     c for c in all_cookies
                                     if _cookie_matches_hosts(c.get("domain", ""), recorded_hosts)
                                 ]
+                                with self.recorder.storage.lock:
+                                    self.recorder.storage.final_cookies = filtered_cookies
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
                                 try:
                                     self._opened_own_page.close()
@@ -529,7 +531,8 @@ class BrowserManager(threading.Thread):
                                     pass
                         else:
                             cookies = self.context.cookies()
-                            self.recorder.storage.final_cookies = cookies
+                            with self.recorder.storage.lock:
+                                self.recorder.storage.final_cookies = cookies
                             self.context.close()
                     if self.browser:
                         self.browser.close()
@@ -1000,12 +1003,12 @@ class BrowserManager(threading.Thread):
             
         page_id = getattr(page, '_page_id', 'unknown')
         canonical_frame_id = self.recorder.frame_registry.get_cdp_frame_id(frame) or "unknown"
-        self.interaction_counter += 1
-        interaction_id = f"int-{self.interaction_counter:06d}"
-        
+
         with self.recorder.lock:
             self.recorder.seq_counter += 1
             seq = self.recorder.seq_counter
+            self.interaction_counter += 1
+            interaction_id = f"int-{self.interaction_counter:06d}"
         
         import datetime
         from models import InteractionRecord
