@@ -52,6 +52,23 @@ def _parse_args(argv=None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _drain_state_errors(state_queue: queue.Queue) -> bool:
+    """Drain remaining browser STATE messages and report whether any ERROR was seen."""
+    saw_err = False
+    while True:
+        try:
+            msg = state_queue.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(msg, dict) and msg.get("type") == "STATE" and msg.get("state") == "ERROR":
+            saw_err = True
+            print(
+                f"ERROR: {msg.get('error') or 'Browser error during recording'}",
+                file=sys.stderr,
+            )
+    return saw_err
+
+
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
@@ -89,7 +106,8 @@ def main(argv=None) -> int:
     from network_recorder import NetworkRecorder, finalize_capture_session
     from browser_manager import BrowserManager
 
-    gui_msg_queue: queue.Queue = queue.Queue()
+    state_queue: queue.Queue = queue.Queue()
+    recorder_event_queue: queue.Queue = queue.Queue()
 
     try:
         storage = StorageManager(args.output_dir, cfg=cfg)
@@ -97,8 +115,8 @@ def main(argv=None) -> int:
         print(f"ERROR: Failed to initialize capture storage: {exc}", file=sys.stderr)
         return 3
 
-    recorder = NetworkRecorder(storage, gui_msg_queue, cfg=cfg)
-    bm = BrowserManager(recorder, gui_msg_queue, args.url, browser_mode=cfg.browser_mode, cfg=cfg)
+    recorder = NetworkRecorder(storage, recorder_event_queue, cfg=cfg)
+    bm = BrowserManager(recorder, state_queue, args.url, browser_mode=cfg.browser_mode, cfg=cfg)
 
     startup_timeout = 120 if args.main_chrome else 30
     ready = False
@@ -117,7 +135,7 @@ def main(argv=None) -> int:
             remaining = deadline - time.monotonic()
             timeout = min(0.5, max(0.05, remaining))
             try:
-                msg = gui_msg_queue.get(timeout=timeout)
+                msg = state_queue.get(timeout=timeout)
                 if isinstance(msg, dict) and msg.get("type") == "STATE":
                     state = msg.get("state")
                     if state == "WAITING_FOR_CHROME_DEBUG":
@@ -156,7 +174,7 @@ def main(argv=None) -> int:
                 remaining = end_at - time.monotonic()
                 timeout = min(0.1, max(0.0, remaining))
                 try:
-                    msg = gui_msg_queue.get(timeout=timeout)
+                    msg = state_queue.get(timeout=timeout)
                     if isinstance(msg, dict) and msg.get("type") == "STATE":
                         state = msg.get("state")
                         if state == "ERROR":
@@ -173,11 +191,22 @@ def main(argv=None) -> int:
         if not ready:
             browser_failed = True
     finally:
+        # Preserve teardown ordering: begin_drain -> wait_for_inflight -> stop/join
+        # -> drain trailing STATE=ERROR -> seal_and_flush -> storage.finalize
+        recorder.begin_drain()
+        if not browser_failed:
+            recorder.wait_for_inflight()
+        bm.stop()
+        if getattr(bm, "is_alive", None) and bm.is_alive():
+            bm.join(timeout=10.0)
+        if _drain_state_errors(state_queue) and not browser_failed:
+            runtime_browser_error = True
         finalize_result = finalize_capture_session(
             recorder,
             bm,
             storage,
-            stop_browser=True,
+            stop_browser=False,
+            drain_timeout=0.0,
             startup_failed=browser_failed,
             session_status_override=(
                 "FAILED_RUNTIME" if runtime_browser_error and not browser_failed else None

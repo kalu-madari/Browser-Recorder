@@ -242,6 +242,58 @@ def test_runtime_browser_error_exits_1_with_failed_runtime_summary(
 
 
 @pytest.mark.unit
+def test_trailing_state_error_behind_gui_events_exits_1_failed_runtime(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _restore_global_config(monkeypatch)
+    out = tmp_path / "out"
+    seen_separate_queues = []
+
+    class _TrailingErrorBM:
+        def __init__(self, recorder, state_queue, start_url=None, browser_mode=None, cfg=None) -> None:
+            self.recorder = recorder
+            self.state_queue = state_queue
+            self._alive = False
+            seen_separate_queues.append(recorder.gui_queue is not state_queue)
+
+        def start(self) -> None:
+            self._alive = True
+            # Flood recorder event queue before READY to verify isolation
+            for i in range(50):
+                self.recorder.gui_queue.put({"type": "WS_UPDATED", "stats": i})
+            self.state_queue.put({"type": "STATE", "state": "READY"})
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def stop(self) -> None:
+            # Emit a trailing ERROR during teardown after --duration has expired
+            self.state_queue.put({"type": "STATE", "state": "ERROR", "error": "Late teardown crash"})
+            self._alive = False
+
+        def join(self, timeout=None) -> None:
+            pass
+
+    monkeypatch.setattr(bm_mod, "BrowserManager", _TrailingErrorBM)
+
+    rc = record_cli.main(
+        ["--url", "http://example.com", "--output-dir", str(out), "--duration", "0.02"]
+    )
+    captured = capsys.readouterr()
+    assert seen_separate_queues == [True]
+    assert rc == 1
+    assert captured.out == ""
+    assert "Late teardown crash" in captured.err
+
+    capture_dir = _find_single_capture_dir(out)
+    session_data = json.loads((capture_dir / "session.json").read_text(encoding="utf-8"))
+    assert session_data["session_status"] == "FAILED_RUNTIME"
+    assert _count_session_summaries(capture_dir) == 1
+
+
+@pytest.mark.unit
 def test_browser_failure_also_prints_storage_errors_to_stderr(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
