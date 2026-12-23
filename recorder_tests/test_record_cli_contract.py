@@ -256,13 +256,13 @@ def test_trailing_state_error_behind_gui_events_exits_1_failed_runtime(
             self.recorder = recorder
             self.state_queue = state_queue
             self._alive = False
-            seen_separate_queues.append(recorder.gui_queue is not state_queue)
+            seen_separate_queues.append(recorder.gui_queue is None)
 
         def start(self) -> None:
             self._alive = True
-            # Flood recorder event queue before READY to verify isolation
-            for i in range(50):
-                self.recorder.gui_queue.put({"type": "WS_UPDATED", "stats": i})
+            # Headless CLI uses None null sink so WS/UI events never share or flood state_queue
+            assert self.recorder.gui_queue is None
+            assert self.recorder.ui_event_queue is None
             self.state_queue.put({"type": "STATE", "state": "READY"})
 
         def is_alive(self) -> bool:

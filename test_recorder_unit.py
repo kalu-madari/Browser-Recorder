@@ -74,6 +74,8 @@ class TestNetworkRecorderFixes(unittest.TestCase):
         self.recorder.start_recording()
 
     def tearDown(self):
+        if getattr(self.recorder, "persistence_worker", None) is not None:
+            self.recorder.persistence_worker.drain_and_stop(timeout=2.0)
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_handle_page_close_cleans_pending_pw_and_preserves_other_pages(self):
@@ -151,6 +153,7 @@ class TestNetworkRecorderFixes(unittest.TestCase):
     def test_handle_request_failed_navigation_with_none_frame_does_not_crash(self):
         req = _FakeRequest("pw-fail-nav", "http://ex.com/nav", frame=None, is_nav=True)
         self.recorder.handle_request_failed(req)
+        self.assertTrue(self.recorder.flush_persistence())
 
         with open(self.storage.manifest_path, "r", encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]

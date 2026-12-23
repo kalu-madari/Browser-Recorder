@@ -27,7 +27,9 @@ def _make_recorder(capture_dir: str, gui_queue, *, failure_window: float = 2.0):
     return recorder, storage, cfg
 
 
-def _read_manifest(storage: StorageManager):
+def _read_manifest(storage: StorageManager, recorder: NetworkRecorder = None):
+    if recorder is not None:
+        recorder.flush_persistence()
     if not os.path.exists(storage.manifest_path):
         return []
     with open(storage.manifest_path, "r", encoding="utf-8") as fh:
@@ -91,7 +93,7 @@ class TestFingerprintCorrelationSafety:
         recorder.handle_request_finished(other_url_req)
         recorder.handle_request_finished(other_page_req)
 
-        rows = {r["url"] + "|" + r["page_id"]: r for r in _read_manifest(storage)}
+        rows = {r["url"] + "|" + r["page_id"]: r for r in _read_manifest(storage, recorder)}
         assert rows["http://ex.com/a|page-001"]["id"] == "cdp-a"
         assert rows["http://ex.com/a|page-001"]["correlation_state"] == "CDP_CORRELATED"
         assert rows["http://ex.com/b|page-001"]["correlation_state"] == "PLAYWRIGHT_ONLY"
@@ -120,7 +122,7 @@ class TestFingerprintCorrelationSafety:
         recorder.pending_cdp.pop("cdp-1", None)
         recorder.handle_request_finished(req)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         row = rows[0]
         assert row["correlation_state"] == "AMBIGUOUS_COLLISION"
@@ -163,7 +165,7 @@ class TestBodyFinalizationAndStatus:
         recorder.handle_response(resp3)
         recorder.handle_request_finished(r3)
 
-        rows = {r["url"]: r for r in _read_manifest(storage)}
+        rows = {r["url"]: r for r in _read_manifest(storage, recorder)}
         for url, expected in (
             ("http://ex.com/p1", b"path1-bytes"),
             ("http://ex.com/p2", b"path2-bytes"),
@@ -211,7 +213,7 @@ class TestBodyFinalizationAndStatus:
         recorder.handle_response(resp)
         recorder.handle_request_finished(req)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         assert rows[0]["body_status"] == expected_status
         assert rows[0]["error"] == expect_error
@@ -240,7 +242,7 @@ class TestFailureGroupsAndPostDataSha256:
         recorder.attach_cdp_request("http://ex.com/flaky", "GET", "cdp-f2", {}, {"frameId": "F1"}, "page-001")
         recorder.attach_cdp_loading_finished("cdp-f2", error="net::ERR_ABORTED")
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 4
         assert rows[0]["failure_group_id"] == rows[1]["failure_group_id"]
         assert rows[0]["failure_ambiguity"] is False
@@ -267,7 +269,7 @@ class TestFailureGroupsAndPostDataSha256:
         recorder.handle_request(pw_b, "page-001")
         recorder.handle_request_failed(pw_b)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 3
         assert rows[2]["failure_ambiguity"] is True
         assert rows[2]["failure_group_id"] == rows[0]["failure_group_id"]
@@ -292,7 +294,7 @@ class TestFailureGroupsAndPostDataSha256:
         recorder.handle_request(req, "page-001")
         recorder.handle_request_finished(req)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         row = rows[0]
         assert row["schema_version"] == 2
@@ -376,7 +378,7 @@ class TestFailureGroupsAndPostDataSha256:
         assert "response.headers" in checked
         assert "request.headers" in checked
         assert "request.response()" in checked
-        assert len(_read_manifest(storage)) == 2
+        assert len(_read_manifest(storage, recorder)) == 2
 
     def test_failed_and_incomplete_finalizations_never_leave_body_status_pending(
         self, isolated_capture_dir, gui_queue
@@ -433,7 +435,7 @@ class TestFailureGroupsAndPostDataSha256:
         recorder.handle_request(pw_orphan, "page-001")
         recorder.seal_and_flush()
 
-        rows_by_url = {row["url"]: row for row in _read_manifest(storage)}
+        rows_by_url = {row["url"]: row for row in _read_manifest(storage, recorder)}
         assert rows_by_url["http://ex.com/cdp-fail"]["body_status"] == BodyStatus.NOT_APPLICABLE.value
         assert rows_by_url["http://ex.com/pw-fail"]["body_status"] == BodyStatus.NOT_APPLICABLE.value
         assert rows_by_url["http://ex.com/page-close"]["body_status"] == BodyStatus.UNAVAILABLE.value
@@ -462,7 +464,7 @@ class TestFailureGroupsAndPostDataSha256:
         )
         recorder.handle_request_failed(req)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         row = rows[0]
         assert row["correlation_state"] == "PLAYWRIGHT_ONLY_FAILED"
@@ -501,7 +503,7 @@ class TestFailureGroupsAndPostDataSha256:
         assert next(iter(recorder.active_transactions)) == first_cdp_id
         assert "cdp-r2" in recorder.pending_cdp
         recorder.handle_request_finished(req)
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         assert rows[0]["id"] == first_cdp_id
 
@@ -524,7 +526,7 @@ class TestFailureGroupsAndPostDataSha256:
         req._response = FakeResponse(req, body=b"ok")
         recorder.handle_request_finished(req)
 
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         row = rows[0]
         assert row["correlation_state"] == "PLAYWRIGHT_ONLY"
@@ -555,7 +557,7 @@ class TestFailureGroupsAndPostDataSha256:
         req_fin._response = FakeResponse(req_fin, body=b"done")
         rec1.handle_request_finished(req_fin)
 
-        rows1 = _read_manifest(st1)
+        rows1 = _read_manifest(st1, rec1)
         assert len(rows1) == 1
         assert rows1[0]["correlation_state"] == "CDP_CORRELATED"
         assert rows1[0]["post_data_sha256"] == hashlib.sha256(raw_fin).hexdigest()
@@ -581,7 +583,7 @@ class TestFailureGroupsAndPostDataSha256:
         )
         rec2.handle_request_failed(req_fail)
 
-        rows2 = _read_manifest(st2)
+        rows2 = _read_manifest(st2, rec2)
         assert len(rows2) == 1
         assert rows2[0]["correlation_state"] == "FAILED_CORRELATED"
         assert rows2[0]["post_data_sha256"] == hashlib.sha256(raw_fail).hexdigest()
@@ -611,7 +613,7 @@ class TestFailureGroupsAndPostDataSha256:
             failure="net::ERR_FAILED",
         )
         rec3.handle_request_failed(req_race)
-        assert _read_manifest(st3) == []
+        assert _read_manifest(st3, rec3) == []
         req_bodies_dir = os.path.join(st3.capture_dir, "request_bodies")
         assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []
 
@@ -646,7 +648,7 @@ class TestFailureGroupsAndPostDataSha256:
         recorder.handle_request(req, "page-001")
         recorder.handle_response(FakeResponse(req, body=b"ok"))
         recorder.handle_request_finished(req)
-        rows = _read_manifest(storage)
+        rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         assert rows[0]["id"] == "cdp-same"
         assert rows[0]["correlation_state"] == "CDP_CORRELATED"

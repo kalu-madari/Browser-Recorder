@@ -168,6 +168,7 @@ class TestCaptureStateMachine:
 
         assert recorder.wait_for_inflight(timeout=0.05) is True
         assert "ws-inflight" not in recorder.active_websockets
+        assert recorder.flush_persistence() is True
 
         rows = _read_jsonl(storage.manifest_path)
         assert len(rows) == 1
@@ -331,23 +332,33 @@ class TestCaptureStateMachine:
         assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []
 
         # Also verify WS frame rechecks state under lock when begin_drain() races
-        # mid-handler inside the off-lock save_websocket_frame() call.
+        # mid-handler between Lock #1 and Lock #2 (off-lock decode hook).
+        import base64
+
         recorder2, storage2, _ = _make_recorder(isolated_capture_dir, gui_queue)
         recorder2.start_recording()
         recorder2.attach_cdp_websocket("ws://race.test/ws2", "ws-race-2", "page-001", {})
         hook_called = []
+        real_b64decode = base64.b64decode
 
-        def _racing_save_ws_frame(request_id, seq, raw_bytes, is_text):
+        def _racing_b64decode(data):
             hook_called.append(True)
             recorder2.begin_drain()
-            return StorageWriteResult(ok=True, path="websocket/fake.bin", required=False)
+            return real_b64decode(data)
 
-        storage2.save_websocket_frame = _racing_save_ws_frame
-        recorder2.attach_cdp_websocket_frame(
-            "ws-race-2", "received", {"opcode": 1, "payloadData": "x" * 1200}
-        )
+        orig_b64decode = base64.b64decode
+        base64.b64decode = _racing_b64decode
+        try:
+            payload_b64 = base64.b64encode(b"x" * 1200).decode("ascii")
+            recorder2.attach_cdp_websocket_frame(
+                "ws-race-2", "received", {"opcode": 2, "payloadData": payload_b64}
+            )
+        finally:
+            base64.b64decode = orig_b64decode
+        assert recorder2.flush_persistence() is True
         assert hook_called == [True]
         assert recorder2.state == CaptureState.DRAINING
         assert recorder2.active_websockets["ws-race-2"].frames == []
+        assert recorder2.active_websockets["ws-race-2"].frame_count == 0
         ws_dir = os.path.join(storage2.capture_dir, "websocket")
         assert not os.path.exists(ws_dir) or os.listdir(ws_dir) == []
