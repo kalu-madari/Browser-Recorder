@@ -1,18 +1,18 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 1
+current_phase: 01
 current_phase_name: Capture Contract, Lifecycle & Test Bootstrap
-status: Roadmap created — ready for approval and `/gsd-plan-phase 1`
-stopped_at: Roadmap created — pending user approval before Phase 1 planning
-last_updated: "2026-12-23T05:29:47.023Z"
-last_activity: 2026-12-22
-last_activity_desc: Initial 5-phase roadmap and traceability created (37/37 v1 requirements mapped)
-state_head: 33c278b63087ea1aeb3b21abf76614f9d45b34df
+status: executing
+stopped_at: Completed 01-01-PLAN.md
+last_updated: "2026-12-23T05:38:26.622Z"
+last_activity: 2026-12-23
+last_activity_desc: Phase 01 execution started
+state_head: b730b298dd1f3b78daf3e238b27a52302eb1247c
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 4
-  completed_plans: 0
+  completed_plans: 1
   percent: 0
 ---
 
@@ -23,14 +23,14 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 1: Capture Contract, Lifecycle & Test Bootstrap
+**Current focus:** Phase 01 — Capture Contract, Lifecycle & Test Bootstrap
 
 ## Current Position
 
-Phase: 1 (Capture Contract, Lifecycle & Test Bootstrap) — READY TO EXECUTE
-Plan: Not started (awaiting roadmap approval & Phase 1 planning)
-Status: Roadmap created — ready for approval and `/gsd-plan-phase 1`
-Last activity: 2026-12-22 — Initial 5-phase roadmap and traceability created (37/37 v1 requirements mapped)
+Phase: 01 (Capture Contract, Lifecycle & Test Bootstrap) — EXECUTING
+Plan: 2 of 4
+Status: Ready to execute
+Last activity: 2026-12-23 — Phase 01 execution started
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -50,6 +50,11 @@ Progress: [░░░░░░░░░░] 0%
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0 | - | - |
 | 4. Capture Completeness, Cleanup & Honest Config | 0 | - | - |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0 | - | - |
+**Per-Plan Metrics:**
+
+| Plan | Duration | Tasks | Files |
+|------|----------|-------|-------|
+| Phase 01 P01 | 1min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -64,6 +69,8 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Roadmap]: `SAF-06` combines pre-join Windows syntactic rejection with `Path.resolve(strict=False).is_relative_to(base_real)`.
 - [Roadmap]: Replace private `_impl_obj._guid` (and unsafe `id()` fallback) with `weakref.WeakKeyDictionary` + CDP `frameId`; add optional `cfg: Optional[AppConfig] = None` constructor injection in Phase 1.
 - [Roadmap]: Full unredacted capture preserved intentionally; unrelated `gcode` / `gemini_code/` / `tests/` / `pyproject.toml` files remain untouched.
+- [Phase 01]: Pinned pytest-timeout==2.4.0 (latest PyPI release) instead of non-existent 2.5.0 with timeout_method=thread for Windows safety
+- [Phase 01]: Isolated Browser Recorder tests via pytest -c pytest-recorder.ini and recorder_tests/ with no root pytest.ini or recorder_tests/__init__.py
 
 ### Pending Todos
 
@@ -82,6 +89,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-22
-Stopped at: Roadmap created — pending user approval before Phase 1 planning
+Last session: 2026-12-23T05:38:26.568Z
+Stopped at: Completed 01-01-PLAN.md
 Resume file: None
