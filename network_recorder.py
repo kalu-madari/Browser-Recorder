@@ -1,3 +1,4 @@
+import os
 import queue
 import logging
 import hashlib
@@ -87,6 +88,39 @@ class PendingPWRecord:
     response_status_text: Optional[str] = None
     response_headers: Optional[dict] = None
     content_type: Optional[str] = None
+
+
+@dataclass
+class _FailureEntry:
+    monotonic_ts: float
+    page_id: str
+    method: str
+    norm_url: str
+    failure_group_id: str
+    source_kind: str  # "CDP" or "PW"
+    paired: bool = False
+
+
+def _should_expect_body(method: str, status: Optional[int]) -> bool:
+    if (method or "").upper() == "HEAD":
+        return False
+    if status in (None, 204, 205, 304, 301, 302, 303, 307, 308):
+        return False
+    if 100 <= status < 200:
+        return False
+    return True
+
+
+def _extract_post_data_bytes(request, fallback_post_data: Optional[str] = None) -> Optional[bytes]:
+    try:
+        buf = request.post_data_buffer
+        if buf:
+            return bytes(buf)
+    except Exception:
+        pass
+    if fallback_post_data:
+        return fallback_post_data.encode("utf-8")
+    return None
 def _format_milestone(val: Any) -> Optional[float]:
     if val is None:
         return None
@@ -563,6 +597,148 @@ class NetworkRecorder:
             self.gui_queue.put(GUIEvent(type="STARTED", transaction=partial_txn))
 
     
+    def _match_cdp_by_fingerprint(
+        self, fp: str, url: str, method: str, page_id: str
+    ) -> Tuple[str, Optional[str], List[int]]:
+        """Match a CDP pending record inside fp bucket by (url, method, page_id).
+
+        Caller MUST hold self.lock. Does not mutate the bucket on NONE or AMBIGUOUS.
+        """
+        bucket = self.cdp_timing_fps.get(fp)
+        if not bucket:
+            return ("NONE", None, [])
+        method_upper = (method or "").upper()
+        matches: List[str] = []
+        for cid in bucket:
+            rec = self.pending_cdp.get(cid)
+            if rec is None:
+                continue
+            if (
+                rec.url == url
+                and (rec.method or "").upper() == method_upper
+                and rec.page_id == page_id
+            ):
+                matches.append(cid)
+        if not matches:
+            return ("NONE", None, [])
+        if len(matches) > 1:
+            self.counters["fingerprint_collisions"] += 1
+            seqs = [self.pending_cdp[cid].sequence for cid in matches]
+            return ("AMBIGUOUS", None, seqs)
+        chosen = matches[0]
+        bucket.remove(chosen)
+        if not bucket:
+            del self.cdp_timing_fps[fp]
+        return ("MATCH", chosen, [])
+
+    def _assign_failure_group(
+        self,
+        page_id: str,
+        method: str,
+        url: str,
+        source_kind: str,
+        seq: int,
+    ) -> Tuple[str, bool]:
+        """Link opposite-source failures 1:1 within (page_id, method, norm_url, window).
+
+        Caller MUST hold self.lock.
+        """
+        now = time.monotonic()
+        norm_url = (url or "").split("#", 1)[0]
+        method_upper = (method or "").upper()
+        opposite = "PW" if source_kind == "CDP" else "CDP"
+        candidates = [
+            entry
+            for entry in self._recent_failures
+            if not entry.paired
+            and entry.source_kind == opposite
+            and entry.page_id == page_id
+            and entry.method == method_upper
+            and entry.norm_url == norm_url
+            and (now - entry.monotonic_ts) <= self.failure_group_window_sec
+        ]
+        if not candidates:
+            gid = f"fg-{seq:06d}"
+            self._recent_failures.append(
+                _FailureEntry(
+                    monotonic_ts=now,
+                    page_id=page_id,
+                    method=method_upper,
+                    norm_url=norm_url,
+                    failure_group_id=gid,
+                    source_kind=source_kind,
+                    paired=False,
+                )
+            )
+            return (gid, False)
+        if len(candidates) == 1:
+            match = candidates[0]
+            match.paired = True
+            return (match.failure_group_id, False)
+        earliest = candidates[0]
+        earliest.paired = True
+        return (earliest.failure_group_id, True)
+
+    def _finalize_response_body(self, txn: TransactionState, response_obj) -> None:
+        """Read and persist a transaction's response body strictly off-lock."""
+        if not self.cfg.save_response_bodies:
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.SKIPPED_DISABLED.value
+            return
+        if not _should_expect_body(txn.method, txn.status):
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.NOT_APPLICABLE.value
+            return
+        with self.lock:
+            if txn.resource is not None or txn.body_status in (
+                BodyStatus.SAVED.value,
+                BodyStatus.EMPTY.value,
+                BodyStatus.SKIPPED_TOO_LARGE.value,
+                BodyStatus.FAILED_WRITE.value,
+            ):
+                return
+        if response_obj is None:
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.UNAVAILABLE.value
+            return
+        try:
+            body = response_obj.body()
+        except Exception as e:
+            logger.debug(f"Response body unavailable for {txn.url}: {e}")
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.UNAVAILABLE.value
+            return
+        if body == b"":
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.EMPTY.value
+            return
+        if len(body) > self.cfg.max_resource_size:
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+            return
+        ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
+        res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
+        with self.lock:
+            if txn.finalized:
+                return
+            if res and res.ok:
+                txn.resource = ResourceRecord(
+                    file_path=res.path,
+                    size=res.bytes_written,
+                    sha256=res.sha256 or "",
+                    mime_type=txn.content_type,
+                    extension=os.path.splitext(res.path)[1],
+                )
+                txn.body_status = BodyStatus.SAVED.value
+            else:
+                txn.body_status = BodyStatus.FAILED_WRITE.value
+
     def attach_cdp_loading_finished(self, request_id: str, error: str = None):
         if error:
             with self.lock:
@@ -574,6 +750,13 @@ class NetworkRecorder:
                     return
                 cdp_rec = self.pending_cdp.pop(request_id, None)
                 if cdp_rec:
+                    gid, is_amb = self._assign_failure_group(
+                        cdp_rec.page_id,
+                        cdp_rec.method,
+                        cdp_rec.url,
+                        "CDP",
+                        cdp_rec.sequence,
+                    )
                     txn = TransactionState(
                         id=request_id,
                         sequence=cdp_rec.sequence,
@@ -592,6 +775,8 @@ class NetworkRecorder:
                         error=error,
                         correlation_state="CDP_ONLY_FAILED",
                         schema_version=SCHEMA_VERSION,
+                        failure_group_id=gid,
+                        failure_ambiguity=is_amb,
                     )
                     txn.completed = True
                     txn.completion_time = datetime.now().isoformat()
@@ -645,20 +830,29 @@ class NetworkRecorder:
         # before entering the lock (I/O should not block under the lock).
         post_data = None
         post_data_file = None
+        raw_post_bytes: Optional[bytes] = None
+        try:
+            buf = request.post_data_buffer
+            if buf:
+                raw_post_bytes = bytes(buf)
+        except Exception:
+            pass
         if self.cfg.save_request_bodies:
             try:
                 post_data = request.post_data
             except Exception:
                 pass
-                
-            if not post_data:
+            if not post_data and raw_post_bytes and self.storage:
                 try:
-                    buf = request.post_data_buffer
-                    if buf and self.storage:
-                        res = self.storage.save_request_body(pw_id, buf)
-                        post_data_file = res.path if res and res.ok else None
+                    res = self.storage.save_request_body(pw_id, raw_post_bytes)
+                    post_data_file = res.path if res and res.ok else None
                 except Exception as e:
                     logger.error(f"Request body read error: {e}")
+        if raw_post_bytes is None and post_data:
+            raw_post_bytes = post_data.encode("utf-8")
+        post_data_sha256 = (
+            hashlib.sha256(raw_post_bytes).hexdigest() if raw_post_bytes else None
+        )
 
         cookies = []
         cookie_header = request.headers.get("cookie", "")
@@ -686,6 +880,7 @@ class NetworkRecorder:
                 post_data_file=post_data_file,
                 request_time=ts,
                 request_obj=request,
+                post_data_sha256=post_data_sha256,
             )
             self.pending_pw[pw_id] = record
 
@@ -716,87 +911,88 @@ class NetworkRecorder:
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
+        ambiguous_seqs: Optional[List[int]] = None
 
         with self.lock:
             t = response.request.timing
             if t:
                 fp = compute_pw_timing_fingerprint(t)
-                if fp and fp in self.cdp_timing_fps and self.cdp_timing_fps[fp]:
-                    cdp_id = self.cdp_timing_fps[fp].pop(0)
-                    if not self.cdp_timing_fps[fp]:
-                        del self.cdp_timing_fps[fp]
+                if fp:
+                    pw_peek = self.pending_pw.get(pw_id)
+                    req_url = pw_peek.url if pw_peek else response.request.url
+                    req_method = pw_peek.method if pw_peek else response.request.method
+                    req_page_id = (
+                        pw_peek.page_id if pw_peek else self._resolve_page_id(response.request)
+                    )
+                    match_status, cdp_id, collision_seqs = self._match_cdp_by_fingerprint(
+                        fp, req_url, req_method, req_page_id
+                    )
+                    if match_status == "AMBIGUOUS":
+                        ambiguous_seqs = collision_seqs
+                    elif match_status == "MATCH" and cdp_id is not None:
+                        cdp_rec = self.pending_cdp.pop(cdp_id, None)
+                        pw_rec = self.pending_pw.pop(pw_id, None)
+                        if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
+                            self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
 
-                    cdp_rec = self.pending_cdp.pop(cdp_id, None)
-                    pw_rec = self.pending_pw.pop(pw_id, None)
-                    if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
-                        self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
+                        if cdp_rec:
+                            # Merge: Playwright headers supplement CDP headers
+                            merged_headers = dict(cdp_rec.request_headers)
+                            if pw_rec:
+                                merged_headers.update(pw_rec.request_headers)
 
-                    if cdp_rec:
-                        # Merge: Playwright headers supplement CDP headers
-                        merged_headers = dict(cdp_rec.request_headers)
-                        if pw_rec:
-                            merged_headers.update(pw_rec.request_headers)
-
-                        txn = TransactionState(
-                            id=cdp_rec.request_id,
-                            sequence=cdp_rec.sequence,
-                            url=cdp_rec.url,
-                            method=cdp_rec.method,
-                            request_headers=merged_headers,
-                            request_time=cdp_rec.request_time,
-                            resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
-                            page_id=cdp_rec.page_id,
-                            frame_id=cdp_rec.frame_id,
-                            frame_url=pw_rec.frame_url if pw_rec else "",
-                            initiator=cdp_rec.initiator,
-                            post_data=pw_rec.post_data if pw_rec else None,
-                            post_data_file=pw_rec.post_data_file if pw_rec else None,
-                            request_cookies=pw_rec.request_cookies if pw_rec else [],
-                            response_time=ts,
-                            status=response.status,
-                            status_text=response.status_text,
-                            response_headers=dict(response.headers),
-                            content_type=response.headers.get("content-type", ""),
-                            correlation_state="CDP_CORRELATED",
-                        )
-                        self.active_transactions[cdp_id] = txn
-                        self.pw_to_active[pw_id] = cdp_id
+                            txn = TransactionState(
+                                id=cdp_rec.request_id,
+                                sequence=cdp_rec.sequence,
+                                url=cdp_rec.url,
+                                method=cdp_rec.method,
+                                request_headers=merged_headers,
+                                request_time=cdp_rec.request_time,
+                                resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
+                                page_id=cdp_rec.page_id,
+                                frame_id=cdp_rec.frame_id,
+                                frame_url=pw_rec.frame_url if pw_rec else "",
+                                initiator=cdp_rec.initiator,
+                                post_data=pw_rec.post_data if pw_rec else None,
+                                post_data_file=pw_rec.post_data_file if pw_rec else None,
+                                post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                                request_cookies=pw_rec.request_cookies if pw_rec else [],
+                                response_time=ts,
+                                status=response.status,
+                                status_text=response.status_text,
+                                response_headers=dict(response.headers),
+                                content_type=response.headers.get("content-type", ""),
+                                correlation_state="CDP_CORRELATED",
+                                schema_version=SCHEMA_VERSION,
+                            )
+                            self.active_transactions[cdp_id] = txn
+                            self.pw_to_active[pw_id] = cdp_id
 
         if txn is None:
-            # Fingerprint did not match. This can happen legitimately when:
-            #   - Playwright's response event fires before CDP responseReceived
-            #     (the fingerprint will arrive later via attach_cdp_response and
-            #     will be consumed by handle_request_finished)
-            #   - The request has no timing (cached, main-document suppressed by PW)
-            # Stash the response metadata in pending_pw so handle_request_finished can use it.
+            # Fingerprint did not match uniquely (AMBIGUOUS, not yet arrived, or no timing).
+            # Stash the response metadata on pending_pw so handle_request_finished can use it.
             with self.lock:
                 pw_rec = self.pending_pw.get(pw_id)
                 if pw_rec:
+                    resp_headers = dict(response.headers)
+                    content_type = resp_headers.get("content-type", "")
                     pw_rec.response_status = response.status
                     pw_rec.response_status_text = response.status_text
-                    pw_rec.response_headers = dict(response.headers)
-                    pw_rec.content_type = response.headers.get("content-type", "")
+                    pw_rec.response_headers = resp_headers
+                    pw_rec.content_type = content_type
+                    pw_rec.pending_response_obj = response
+                    pw_rec.pending_response_status = response.status
+                    pw_rec.pending_response_status_text = response.status_text
+                    pw_rec.pending_response_headers = resp_headers
+                    pw_rec.pending_response_content_type = content_type
+                    pw_rec.pending_response_time = ts
+                    if ambiguous_seqs is not None:
+                        pw_rec.ambiguous_collision = True
+                        pw_rec.collision_candidates = list(ambiguous_seqs)
             return
 
-        # Response body read — outside the lock to avoid blocking other callbacks
-        if self.cfg.save_response_bodies:
-            try:
-                body = response.body()
-                if body:
-                    ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
-                    res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
-                    if res and res.ok:
-                        with self.lock:
-                            if not txn.finalized:
-                                txn.resource = ResourceRecord(
-                                    file_path=res.path,
-                                    size=res.bytes_written,
-                                    sha256=res.sha256 or "",
-                                    mime_type=txn.content_type,
-                                    extension=ext,
-                                )
-            except Exception as e:
-                logger.debug(f"Response body unavailable for {txn.url}: {e}")
+        # Response body read — outside the lock via shared helper
+        self._finalize_response_body(txn, response)
 
         self.gui_queue.put(GUIEvent(type="UPDATED", transaction=txn))
 
@@ -825,6 +1021,9 @@ class NetworkRecorder:
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
+        response_obj_for_body: Any = None
+        is_ambiguous = False
+        ambiguous_candidates: Optional[List[int]] = None
 
         with self.lock:
             # Path 1: already correlated by handle_response
@@ -834,57 +1033,81 @@ class NetworkRecorder:
 
             # Path 2: fingerprint present but handle_response didn't correlate yet
             if txn is None:
-                t = getattr(request, "timing", None)
-                if t:
-                    fp = compute_pw_timing_fingerprint(t)
-                    if fp and fp in self.cdp_timing_fps and self.cdp_timing_fps[fp]:
-                        cdp_id = self.cdp_timing_fps[fp].pop(0)
-                        if not self.cdp_timing_fps[fp]:
-                            del self.cdp_timing_fps[fp]
-                        cdp_rec = self.pending_cdp.pop(cdp_id, None)
-                        pw_rec = self.pending_pw.pop(pw_id, None)
-                        if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
-                            self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
-
-                        if cdp_rec:
-                            merged_headers = dict(cdp_rec.request_headers)
-                            if pw_rec:
-                                merged_headers.update(pw_rec.request_headers)
-
-                            txn = TransactionState(
-                                id=cdp_rec.request_id,
-                                sequence=cdp_rec.sequence,
-                                url=cdp_rec.url,
-                                method=cdp_rec.method,
-                                request_headers=merged_headers,
-                                request_time=cdp_rec.request_time,
-                                resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
-                                page_id=cdp_rec.page_id,
-                                frame_id=cdp_rec.frame_id,
-                                frame_url=pw_rec.frame_url if pw_rec else "",
-                                initiator=cdp_rec.initiator,
-                                post_data=pw_rec.post_data if pw_rec else None,
-                                post_data_file=pw_rec.post_data_file if pw_rec else None,
-                                request_cookies=pw_rec.request_cookies if pw_rec else [],
-                                correlation_state="CDP_CORRELATED",
+                pw_peek = self.pending_pw.get(pw_id)
+                if pw_peek is not None and pw_peek.ambiguous_collision:
+                    is_ambiguous = True
+                    ambiguous_candidates = list(pw_peek.collision_candidates or [])
+                else:
+                    t = getattr(request, "timing", None)
+                    if t:
+                        fp = compute_pw_timing_fingerprint(t)
+                        if fp:
+                            req_url = pw_peek.url if pw_peek else request.url
+                            req_method = pw_peek.method if pw_peek else request.method
+                            req_page_id = (
+                                pw_peek.page_id if pw_peek else self._resolve_page_id(request)
                             )
-                            if pw_rec and pw_rec.response_status is not None:
-                                txn.status = pw_rec.response_status
-                                txn.status_text = pw_rec.response_status_text
-                                txn.response_headers = pw_rec.response_headers or {}
-                                txn.content_type = pw_rec.content_type or ""
-                            else:
-                                try:
-                                    resp = request.response()
-                                    if resp:
-                                        txn.status = resp.status
-                                        txn.status_text = resp.status_text
-                                        txn.response_headers = dict(resp.headers)
-                                        txn.content_type = resp.headers.get("content-type", "")
-                                except Exception:
-                                    pass
+                            match_status, cdp_id, collision_seqs = self._match_cdp_by_fingerprint(
+                                fp, req_url, req_method, req_page_id
+                            )
+                            if match_status == "AMBIGUOUS":
+                                is_ambiguous = True
+                                ambiguous_candidates = list(collision_seqs)
+                            elif match_status == "MATCH" and cdp_id is not None:
+                                cdp_rec = self.pending_cdp.pop(cdp_id, None)
+                                pw_rec = self.pending_pw.pop(pw_id, None)
+                                if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
+                                    self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
 
-            # Path 3: Deterministic PLAYWRIGHT_ONLY fallback (no speculative CDP ID guessing)
+                                if cdp_rec:
+                                    merged_headers = dict(cdp_rec.request_headers)
+                                    if pw_rec:
+                                        merged_headers.update(pw_rec.request_headers)
+
+                                    txn = TransactionState(
+                                        id=cdp_rec.request_id,
+                                        sequence=cdp_rec.sequence,
+                                        url=cdp_rec.url,
+                                        method=cdp_rec.method,
+                                        request_headers=merged_headers,
+                                        request_time=cdp_rec.request_time,
+                                        resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
+                                        page_id=cdp_rec.page_id,
+                                        frame_id=cdp_rec.frame_id,
+                                        frame_url=pw_rec.frame_url if pw_rec else "",
+                                        initiator=cdp_rec.initiator,
+                                        post_data=pw_rec.post_data if pw_rec else None,
+                                        post_data_file=pw_rec.post_data_file if pw_rec else None,
+                                        post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                                        request_cookies=pw_rec.request_cookies if pw_rec else [],
+                                        correlation_state="CDP_CORRELATED",
+                                        schema_version=SCHEMA_VERSION,
+                                    )
+                                    if pw_rec and pw_rec.pending_response_status is not None:
+                                        txn.status = pw_rec.pending_response_status
+                                        txn.status_text = pw_rec.pending_response_status_text
+                                        txn.response_headers = pw_rec.pending_response_headers or {}
+                                        txn.content_type = pw_rec.pending_response_content_type or ""
+                                        txn.response_time = pw_rec.pending_response_time
+                                        response_obj_for_body = pw_rec.pending_response_obj
+                                    elif pw_rec and pw_rec.response_status is not None:
+                                        txn.status = pw_rec.response_status
+                                        txn.status_text = pw_rec.response_status_text
+                                        txn.response_headers = pw_rec.response_headers or {}
+                                        txn.content_type = pw_rec.content_type or ""
+                                    else:
+                                        try:
+                                            resp = request.response()
+                                            if resp:
+                                                txn.status = resp.status
+                                                txn.status_text = resp.status_text
+                                                txn.response_headers = dict(resp.headers)
+                                                txn.content_type = resp.headers.get("content-type", "")
+                                                response_obj_for_body = resp
+                                        except Exception:
+                                            pass
+
+            # Path 3: Deterministic PLAYWRIGHT_ONLY / AMBIGUOUS_COLLISION fallback
             if txn is None:
                 pw_rec = self.pending_pw.pop(pw_id, None)
                 self.seq_counter += 1
@@ -893,11 +1116,17 @@ class NetworkRecorder:
                 if pw_rec:
                     post_data = pw_rec.post_data
                     post_data_file = pw_rec.post_data_file
+                    post_data_sha256 = pw_rec.post_data_sha256
                     req_headers = pw_rec.request_headers
                     req_cookies = pw_rec.request_cookies
                     frame_url = pw_rec.frame_url
                     resource_type = pw_rec.resource_type
                     req_time = pw_rec.request_time
+                    if pw_rec.ambiguous_collision:
+                        is_ambiguous = True
+                        ambiguous_candidates = list(
+                            pw_rec.collision_candidates or ambiguous_candidates or []
+                        )
                 else:
                     post_data = None
                     post_data_file = None
@@ -906,11 +1135,13 @@ class NetworkRecorder:
                     frame_url = request.frame.url if request.frame else ""
                     resource_type = request.resource_type
                     req_time = ts
-                    if config.save_request_bodies:
+                    if self.cfg.save_request_bodies:
                         try:
                             post_data = request.post_data
                         except Exception:
                             pass
+                    raw_post = _extract_post_data_bytes(request, post_data)
+                    post_data_sha256 = hashlib.sha256(raw_post).hexdigest() if raw_post else None
 
                 txn = TransactionState(
                     id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
@@ -925,12 +1156,22 @@ class NetworkRecorder:
                     frame_url=frame_url,
                     post_data=post_data,
                     post_data_file=post_data_file,
+                    post_data_sha256=post_data_sha256,
                     request_cookies=req_cookies,
-                    correlation_state="PLAYWRIGHT_ONLY",
+                    correlation_state="AMBIGUOUS_COLLISION" if is_ambiguous else "PLAYWRIGHT_ONLY",
+                    schema_version=SCHEMA_VERSION,
+                    collision_candidates=ambiguous_candidates if is_ambiguous else None,
                 )
 
-                # Get response metadata for PLAYWRIGHT_ONLY
-                if pw_rec and pw_rec.response_status is not None:
+                # Get response metadata for Path 3
+                if pw_rec and pw_rec.pending_response_status is not None:
+                    txn.status = pw_rec.pending_response_status
+                    txn.status_text = pw_rec.pending_response_status_text
+                    txn.response_headers = pw_rec.pending_response_headers or {}
+                    txn.content_type = pw_rec.pending_response_content_type or ""
+                    txn.response_time = pw_rec.pending_response_time
+                    response_obj_for_body = pw_rec.pending_response_obj
+                elif pw_rec and pw_rec.response_status is not None:
                     txn.status = pw_rec.response_status
                     txn.status_text = pw_rec.response_status_text
                     txn.response_headers = pw_rec.response_headers or {}
@@ -943,6 +1184,7 @@ class NetworkRecorder:
                             txn.status_text = resp.status_text
                             txn.response_headers = dict(resp.headers)
                             txn.content_type = resp.headers.get("content-type", "")
+                            response_obj_for_body = resp
                     except Exception:
                         pass
 
@@ -953,32 +1195,15 @@ class NetworkRecorder:
         txn.completed = True
         txn.completion_time = ts
 
-        # Read response body for PLAYWRIGHT_ONLY (not already done by handle_response)
-        if txn.correlation_state == "PLAYWRIGHT_ONLY" and self.cfg.save_response_bodies and txn.status:
+        # Shared off-lock body finalization for Path 1, Path 2, and Path 3
+        if response_obj_for_body is None and txn.body_status == BodyStatus.PENDING.value:
             try:
-                resp = request.response()
-                if resp:
-                    body = resp.body()
-                    if body:
-                        ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
-                        res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
-                        if res and res.ok:
-                            txn.resource = ResourceRecord(
-                                file_path=res.path,
-                                size=res.bytes_written,
-                                sha256=res.sha256 or "",
-                                mime_type=txn.content_type,
-                                extension=ext,
-                            )
+                response_obj_for_body = request.response()
             except Exception:
-                pass
+                response_obj_for_body = None
+        self._finalize_response_body(txn, response_obj_for_body)
 
-        if (
-            not txn.error
-            and not txn.resource
-            and config.save_response_bodies
-            and txn.status not in (None, 204, 301, 302, 303, 304, 307, 308)
-        ):
+        if not txn.error and txn.body_status == BodyStatus.UNAVAILABLE.value:
             txn.error = "Body unavailable"
 
         self._finalize_txn(txn)
@@ -1002,6 +1227,8 @@ class NetworkRecorder:
         ts = datetime.now().isoformat()
 
         txn: Optional[TransactionState] = None
+        is_ambiguous = False
+        ambiguous_candidates: Optional[List[int]] = None
 
         with self.lock:
             # Path 1: already correlated
@@ -1011,93 +1238,124 @@ class NetworkRecorder:
 
             # Path 2: fingerprint-based correlation (rare for failures, but possible)
             if txn is None:
-                t = getattr(request, "timing", None)
-                if t:
-                    fp = compute_pw_timing_fingerprint(t)
-                    if fp and fp in self.cdp_timing_fps and self.cdp_timing_fps[fp]:
-                        cdp_id = self.cdp_timing_fps[fp].pop(0)
-                        if not self.cdp_timing_fps[fp]:
-                            del self.cdp_timing_fps[fp]
-                        cdp_rec = self.pending_cdp.pop(cdp_id, None)
-                        pw_rec = self.pending_pw.pop(pw_id, None)
-                        if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
-                            self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
-                        if cdp_rec:
-                            merged_headers = dict(cdp_rec.request_headers)
-                            if pw_rec:
-                                merged_headers.update(pw_rec.request_headers)
-                            txn = TransactionState(
-                                id=cdp_rec.request_id,
-                                sequence=cdp_rec.sequence,
-                                url=cdp_rec.url,
-                                method=cdp_rec.method,
-                                request_headers=merged_headers,
-                                request_time=cdp_rec.request_time,
-                                resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
-                                page_id=cdp_rec.page_id,
-                                frame_id=cdp_rec.frame_id,
-                                frame_url=pw_rec.frame_url if pw_rec else "",
-                                initiator=cdp_rec.initiator,
-                                post_data=pw_rec.post_data if pw_rec else None,
-                                post_data_file=pw_rec.post_data_file if pw_rec else None,
-                                request_cookies=pw_rec.request_cookies if pw_rec else [],
-                                correlation_state="CDP_CORRELATED",
+                pw_peek = self.pending_pw.get(pw_id)
+                if pw_peek is not None and pw_peek.ambiguous_collision:
+                    is_ambiguous = True
+                    ambiguous_candidates = list(pw_peek.collision_candidates or [])
+                else:
+                    t = getattr(request, "timing", None)
+                    if t:
+                        fp = compute_pw_timing_fingerprint(t)
+                        if fp:
+                            req_url = pw_peek.url if pw_peek else request.url
+                            req_method = pw_peek.method if pw_peek else request.method
+                            req_page_id = (
+                                pw_peek.page_id if pw_peek else self._resolve_page_id(request)
                             )
+                            match_status, cdp_id, collision_seqs = self._match_cdp_by_fingerprint(
+                                fp, req_url, req_method, req_page_id
+                            )
+                            if match_status == "AMBIGUOUS":
+                                is_ambiguous = True
+                                ambiguous_candidates = list(collision_seqs)
+                            elif match_status == "MATCH" and cdp_id is not None:
+                                cdp_rec = self.pending_cdp.pop(cdp_id, None)
+                                pw_rec = self.pending_pw.pop(pw_id, None)
+                                if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
+                                    self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
+                                if cdp_rec:
+                                    merged_headers = dict(cdp_rec.request_headers)
+                                    if pw_rec:
+                                        merged_headers.update(pw_rec.request_headers)
+                                    txn = TransactionState(
+                                        id=cdp_rec.request_id,
+                                        sequence=cdp_rec.sequence,
+                                        url=cdp_rec.url,
+                                        method=cdp_rec.method,
+                                        request_headers=merged_headers,
+                                        request_time=cdp_rec.request_time,
+                                        resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
+                                        page_id=cdp_rec.page_id,
+                                        frame_id=cdp_rec.frame_id,
+                                        frame_url=pw_rec.frame_url if pw_rec else "",
+                                        initiator=cdp_rec.initiator,
+                                        post_data=pw_rec.post_data if pw_rec else None,
+                                        post_data_file=pw_rec.post_data_file if pw_rec else None,
+                                        post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                                        request_cookies=pw_rec.request_cookies if pw_rec else [],
+                                        correlation_state="CDP_CORRELATED",
+                                        schema_version=SCHEMA_VERSION,
+                                    )
 
-            # Path 3: Deterministic PLAYWRIGHT_ONLY fallback
+            # Path 3: Deterministic PLAYWRIGHT_ONLY_FAILED / AMBIGUOUS_COLLISION fallback
             if txn is None:
                 pw_rec = self.pending_pw.pop(pw_id, None)
                 self.seq_counter += 1
                 seq = self.seq_counter
+                corr_state = "AMBIGUOUS_COLLISION" if is_ambiguous else "PLAYWRIGHT_ONLY_FAILED"
                 if pw_rec:
+                    if pw_rec.ambiguous_collision:
+                        is_ambiguous = True
+                        corr_state = "AMBIGUOUS_COLLISION"
+                        ambiguous_candidates = list(
+                            pw_rec.collision_candidates or ambiguous_candidates or []
+                        )
                     txn = TransactionState(
-                        id=f"pw-{pw_id}",
-
+                        id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
                         sequence=seq,
-
                         url=pw_rec.url,
-
                         method=pw_rec.method,
-
                         request_headers=pw_rec.request_headers,
-
                         request_time=pw_rec.request_time,
-
                         resource_type=pw_rec.resource_type,
-
                         page_id=pw_rec.page_id,
-
                         frame_id=self.frame_registry.get_cdp_frame_id(pw_rec.pw_frame) if getattr(pw_rec, "pw_frame", None) else "unknown",
-
                         frame_url=pw_rec.frame_url,
                         post_data=pw_rec.post_data,
                         post_data_file=pw_rec.post_data_file,
+                        post_data_sha256=pw_rec.post_data_sha256,
                         request_cookies=pw_rec.request_cookies,
-                        correlation_state="PLAYWRIGHT_ONLY_FAILED",
+                        correlation_state=corr_state,
+                        schema_version=SCHEMA_VERSION,
+                        collision_candidates=ambiguous_candidates if is_ambiguous else None,
                     )
                 else:
+                    post_data = None
+                    if self.cfg.save_request_bodies:
+                        try:
+                            post_data = request.post_data
+                        except Exception:
+                            pass
+                    raw_post = _extract_post_data_bytes(request, post_data)
+                    post_data_sha256 = hashlib.sha256(raw_post).hexdigest() if raw_post else None
                     txn = TransactionState(
-                        id=f"pw-{pw_id}",
-
+                        id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
                         sequence=seq,
-
                         url=request.url,
-
                         method=request.method,
-
                         request_headers=dict(request.headers),
-
                         request_time=ts,
-
                         resource_type=request.resource_type,
-
                         page_id=self._resolve_page_id(request),
-
                         frame_id=self.frame_registry.get_cdp_frame_id(getattr(request, "frame", None)) if getattr(request, "frame", None) else "unknown",
-
                         frame_url=request.frame.url if getattr(request, "frame", None) else "",
-                        correlation_state="PLAYWRIGHT_ONLY_FAILED",
+                        post_data=post_data,
+                        post_data_sha256=post_data_sha256,
+                        correlation_state=corr_state,
+                        schema_version=SCHEMA_VERSION,
+                        collision_candidates=ambiguous_candidates if is_ambiguous else None,
                     )
+
+            if txn is not None and txn.correlation_state == "PLAYWRIGHT_ONLY_FAILED":
+                gid, is_amb = self._assign_failure_group(
+                    txn.page_id,
+                    txn.method,
+                    txn.url,
+                    "PW",
+                    txn.sequence,
+                )
+                txn.failure_group_id = gid
+                txn.failure_ambiguity = is_amb
 
         if txn is None:
             return
