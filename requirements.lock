@@ -1,0 +1,3 @@
+# Minimal runtime lockfile for Browser Recorder (Python >= 3.10)
+playwright==1.65.2
+greenlet==3.5.6

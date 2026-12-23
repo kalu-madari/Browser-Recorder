@@ -1,4 +1,6 @@
 -r requirements.txt
 pytest>=8.4.2,<10
+# 2.4.0 is the latest release on PyPI; 2.5.0 does not exist.
 pytest-timeout==2.4.0
 websockets==15.0.1
+PyYAML>=6.0.2,<7
