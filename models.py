@@ -1,5 +1,63 @@
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, Optional, List
+from enum import Enum
+from typing import Dict, Any, Optional, List, Tuple
+
+
+SCHEMA_VERSION: int = 2
+
+
+class CaptureState(str, Enum):
+    IDLE = "IDLE"
+    RECORDING = "RECORDING"
+    DRAINING = "DRAINING"
+    SEALED = "SEALED"
+
+
+class BodyStatus(str, Enum):
+    PENDING = "PENDING"
+    SAVED = "SAVED"
+    EMPTY = "EMPTY"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+    SKIPPED_DISABLED = "SKIPPED_DISABLED"
+    SKIPPED_TOO_LARGE = "SKIPPED_TOO_LARGE"
+    UNAVAILABLE = "UNAVAILABLE"
+    FAILED_WRITE = "FAILED_WRITE"
+
+
+def validate_schema_version(session_data: dict) -> Tuple[int, Optional[str]]:
+    raw = session_data.get("schema_version")
+    if raw is None:
+        return (
+            1,
+            "Legacy unversioned recording (treated as schema_version=1); compatibility defaults apply.",
+        )
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"Invalid schema_version type: {type(raw).__name__} ({raw!r})")
+    if raw < 1 or raw > SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version: {raw} (supported range: 1..{SCHEMA_VERSION})"
+        )
+    return (raw, None)
+
+
+@dataclass
+class StorageWriteResult:
+    ok: bool
+    path: str = ""
+    error: Optional[str] = None
+    required: bool = True
+    bytes_written: int = 0
+    sha256: Optional[str] = None
+
+
+@dataclass
+class SessionFinalizeResult:
+    ok: bool
+    capture_dir: str
+    session_status: str
+    storage_errors: List[str] = field(default_factory=list)
+    required_failures: int = 0
+    already_finalized: bool = False
 
 @dataclass
 class WebSocketFrame:
@@ -76,7 +134,13 @@ class TransactionState:
 
     # State machine fields
     finalized: bool = False          # Guards against duplicate manifest writes
-    correlation_state: str = "UNKNOWN"  # PENDING_CDP | PENDING_PW | CDP_CORRELATED | PLAYWRIGHT_ONLY | FINALIZED
+    correlation_state: str = "UNKNOWN"  # PENDING_CDP | PENDING_PW | CDP_CORRELATED | PLAYWRIGHT_ONLY | AMBIGUOUS_COLLISION | CDP_ONLY_FAILED | PLAYWRIGHT_ONLY_FAILED | FINALIZED
+    schema_version: int = SCHEMA_VERSION
+    body_status: str = BodyStatus.PENDING.value
+    failure_group_id: Optional[str] = None
+    failure_ambiguity: bool = False
+    post_data_sha256: Optional[str] = None
+    collision_candidates: Optional[List[int]] = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
