@@ -19,7 +19,14 @@ Layout of a recording session directory (all paths relative to capture_dir):
 
 Design constraints:
     - Stream JSONL line-by-line; never load a full manifest at once.
-    - Tolerate a truncated / malformed FINAL line (documented crash behaviour).
+    - Skip blank/whitespace-only lines internally so iterators never yield None
+      and trailing blank lines never mask a preceding truncated line.
+    - Tolerate a truncated / malformed FINAL non-blank line for crash-recovery
+      streaming, while explicitly recording it via on_truncation into
+      RecordingLoader.truncated_files (deduplicated).
+    - Enforce strict capture-root path containment in resolve_path() (SAF-06)
+      with pre-join syntactic rejection and post-join canonical verification.
+    - Validate session.json schema_version via models.validate_schema_version().
     - Detect and raise errors for missing / corrupt binary bodies eagerly on
       first access, not at load time.
     - Preserve recorded sequence ordering (records are yielded in file order,
@@ -32,9 +39,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
-from typing import Iterator, Optional
+from pathlib import Path, PureWindowsPath
+from typing import Callable, Iterator, List, Optional
 
+from models import validate_schema_version
 from replay.errors import (
     CorruptBinaryBody,
     MissingBinaryBody,
@@ -42,18 +52,30 @@ from replay.errors import (
     RecordingLoadError,
 )
 
+logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _stream_jsonl(path: str, *, label: str) -> Iterator[dict]:
+def _stream_jsonl(
+    path: str,
+    *,
+    label: str,
+    on_truncation: Optional[Callable[[dict], None]] = None,
+) -> Iterator[dict]:
     """Yield parsed JSON objects from a JSONL file one line at a time.
 
-    The very last line is allowed to be truncated/malformed — this mirrors the
-    documented crash-recovery behaviour of the recorder (a process crash can
-    leave an incomplete final JSONL record).  All other malformed lines raise
-    RecordingCorruption.
+    Blank/whitespace-only lines are skipped internally so this generator never
+    yields None and trailing blank lines cannot mask a preceding truncated JSON
+    line.
+
+    The very last non-blank line is allowed to be truncated/malformed — this
+    mirrors the documented crash-recovery behaviour of the recorder (a process
+    crash can leave an incomplete final JSONL record).  When that happens, a
+    warning is logged and ``on_truncation`` is invoked with truncation metadata.
+    All other malformed lines raise RecordingCorruption.
     """
     if not os.path.exists(path):
         raise RecordingLoadError(
@@ -65,41 +87,49 @@ def _stream_jsonl(path: str, *, label: str) -> Iterator[dict]:
 
     with open(path, "r", encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, start=1):
-            # Flush the previously buffered line (now definitely not the last)
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            # Flush the previously buffered non-blank line (now definitely not the last)
             if prev_line is not None:
-                yield _parse_line(prev_line, path=path, lineno=prev_lineno, label=label, last=False)
+                yield _parse_line(
+                    prev_line, path=path, lineno=prev_lineno, label=label, last=False
+                )
 
-            prev_line = raw.rstrip("\r\n")
+            prev_line = stripped
             prev_lineno = lineno
 
-    # Handle the last line with leniency
-    if prev_line:
-        stripped = prev_line.strip()
-        if stripped:
-            try:
-                obj = json.loads(stripped)
-                if not isinstance(obj, dict):
-                    raise RecordingCorruption(
-                        f"Last line is not a JSON object in {label}",
-                        path=path,
-                        lineno=prev_lineno,
-                    )
-                yield obj
-            except json.JSONDecodeError:
-                # Tolerate truncated last record — warn via return, caller decides
-                import logging
-                logging.getLogger(__name__).warning(
-                    "Truncated/malformed final JSONL record in %s (line %d) — skipped",
-                    path,
-                    prev_lineno,
+    # Handle the last non-blank line with leniency for truncated JSON
+    if prev_line is not None:
+        try:
+            obj = json.loads(prev_line)
+        except json.JSONDecodeError as exc:
+            logger.warning(
+                "Truncated/malformed final JSONL record in %s (line %d) — skipped",
+                path,
+                prev_lineno,
+            )
+            if on_truncation is not None:
+                on_truncation(
+                    {
+                        "label": label,
+                        "path": path,
+                        "lineno": prev_lineno,
+                        "detail": str(exc),
+                    }
                 )
+            return
+        if not isinstance(obj, dict):
+            raise RecordingCorruption(
+                f"Last line is not a JSON object in {label}",
+                path=path,
+                lineno=prev_lineno,
+            )
+        yield obj
 
 
 def _parse_line(line: str, *, path: str, lineno: int, label: str, last: bool) -> dict:
     stripped = line.strip()
-    if not stripped:
-        # Blank lines are silently skipped
-        return None  # caller must filter None
     try:
         obj = json.loads(stripped)
     except json.JSONDecodeError as exc:
@@ -145,15 +175,28 @@ class RecordingLoader:
                 f"Capture directory does not exist: {capture_dir}",
                 capture_dir=capture_dir,
             )
-        self.capture_dir = os.path.abspath(capture_dir)
+        self._base_real = Path(capture_dir).resolve(strict=True)
+        self.capture_dir = str(self._base_real)
         self._session: Optional[dict] = None
+        self.truncated_files: List[dict] = []
+        self._truncated_keys: set[tuple[str, str, int]] = set()
+        self.schema_version: Optional[int] = None
+        self.schema_warning: Optional[str] = None
+
+    def _record_truncation(self, info: dict) -> None:
+        """Record a truncated final JSONL line without duplicating repeats."""
+        key = (info["label"], info["path"], info["lineno"])
+        if key in self._truncated_keys:
+            return
+        self._truncated_keys.add(key)
+        self.truncated_files.append(info)
 
     # ------------------------------------------------------------------ #
     # Session metadata
     # ------------------------------------------------------------------ #
 
     def session_info(self) -> dict:
-        """Return the session.json metadata dict (cached)."""
+        """Return the session.json metadata dict (cached, schema-validated)."""
         if self._session is None:
             path = os.path.join(self.capture_dir, "session.json")
             if not os.path.exists(path):
@@ -163,11 +206,31 @@ class RecordingLoader:
                 )
             try:
                 with open(path, "r", encoding="utf-8") as fh:
-                    self._session = json.load(fh)
+                    data = json.load(fh)
             except (json.JSONDecodeError, OSError) as exc:
                 raise RecordingCorruption(
-                    "session.json is unreadable", capture_dir=self.capture_dir, detail=str(exc)
+                    "session.json is unreadable",
+                    capture_dir=self.capture_dir,
+                    detail=str(exc),
                 )
+            if not isinstance(data, dict):
+                raise RecordingCorruption(
+                    "session.json must be a JSON object",
+                    capture_dir=self.capture_dir,
+                )
+            try:
+                version, warning = validate_schema_version(data)
+            except ValueError as exc:
+                raise RecordingCorruption(
+                    str(exc),
+                    capture_dir=self.capture_dir,
+                    schema_version=data.get("schema_version"),
+                )
+            self.schema_version = version
+            self.schema_warning = warning
+            if warning:
+                logger.warning("%s", warning)
+            self._session = data
         return self._session
 
     # ------------------------------------------------------------------ #
@@ -181,9 +244,9 @@ class RecordingLoader:
         path = self._manifest_path(filename)
         if not os.path.exists(path):
             return  # optional manifests (mutations, downloads, websocket) may be absent
-        for record in _stream_jsonl(path, label=filename):
-            if record is not None:
-                yield record
+        yield from _stream_jsonl(
+            path, label=filename, on_truncation=self._record_truncation
+        )
 
     # ------------------------------------------------------------------ #
     # Public record iterators — all return dicts matching the model schema
@@ -196,10 +259,10 @@ class RecordingLoader:
         The sequence field is validated to be a positive integer.
         """
         for record in _stream_jsonl(
-            self._manifest_path("manifest.jsonl"), label="manifest.jsonl"
+            self._manifest_path("manifest.jsonl"),
+            label="manifest.jsonl",
+            on_truncation=self._record_truncation,
         ):
-            if record is None:
-                continue
             self._validate_sequence(record, "manifest.jsonl")
             yield record
 
@@ -210,16 +273,12 @@ class RecordingLoader:
     def iter_interactions(self) -> Iterator[dict]:
         """Stream InteractionRecord dicts from interaction.jsonl."""
         for record in self._iter_jsonl("interaction.jsonl"):
-            if record is None:
-                continue
             self._validate_sequence(record, "interaction.jsonl")
             yield record
 
     def iter_mutations(self) -> Iterator[dict]:
         """Stream MutationRecord dicts from mutations.jsonl (may not exist)."""
         for record in self._iter_jsonl("mutations.jsonl"):
-            if record is None:
-                continue
             self._validate_sequence(record, "mutations.jsonl")
             yield record
 
@@ -240,8 +299,55 @@ class RecordingLoader:
     # ------------------------------------------------------------------ #
 
     def resolve_path(self, relative_path: str) -> str:
-        """Return the absolute path for a recording-relative file reference."""
-        return os.path.join(self.capture_dir, relative_path)
+        """Return the canonical path for a recording-relative file reference.
+
+        Enforces strict capture-root containment (SAF-06) with pre-join
+        syntactic checks (including Windows drive, drive-relative, and UNC
+        forms) and post-join canonical ``is_relative_to`` verification.
+        """
+        if not isinstance(relative_path, str) or not relative_path:
+            raise RecordingCorruption(
+                "Invalid empty or non-string relative path",
+                relative_path=relative_path,
+            )
+        if "\x00" in relative_path:
+            raise RecordingCorruption(
+                "Path contains null byte",
+                relative_path=relative_path,
+            )
+        if relative_path.startswith(("/", "\\")):
+            raise RecordingCorruption(
+                "Absolute or UNC path is not allowed",
+                relative_path=relative_path,
+            )
+        if len(relative_path) >= 2 and relative_path[1] == ":":
+            raise RecordingCorruption(
+                "Drive-qualified or drive-relative path is not allowed",
+                relative_path=relative_path,
+            )
+        if os.path.isabs(relative_path) or PureWindowsPath(relative_path).is_absolute():
+            raise RecordingCorruption(
+                "Absolute path is not allowed",
+                relative_path=relative_path,
+            )
+        if ".." in relative_path.replace("\\", "/").split("/"):
+            raise RecordingCorruption(
+                "Parent directory traversal ('..') is not allowed",
+                relative_path=relative_path,
+            )
+
+        candidate = (self._base_real / relative_path).resolve(strict=False)
+        try:
+            contained = candidate.is_relative_to(self._base_real)
+        except ValueError:
+            contained = False
+        if not contained:
+            raise RecordingCorruption(
+                "Path escapes capture directory",
+                relative_path=relative_path,
+                resolved=str(candidate),
+            )
+        return str(candidate)
 
     def body_exists(self, relative_path: Optional[str]) -> bool:
         """Return True if the body file is present on disk."""
@@ -286,7 +392,7 @@ class RecordingLoader:
 
         if expected_sha256:
             actual = hashlib.sha256(data).hexdigest()
-            if actual != expected_sha256:
+            if actual != expected_sha256.lower():
                 raise CorruptBinaryBody(
                     f"SHA-256 mismatch for {relative_path}",
                     path=abs_path,
@@ -323,7 +429,10 @@ class RecordingLoader:
         """Load the request body for a transaction (returns None if none recorded)."""
         post_data_file = txn.get("post_data_file")
         if post_data_file:
-            return self.load_body(post_data_file)
+            return self.load_body(
+                post_data_file,
+                expected_sha256=txn.get("post_data_sha256"),
+            )
         return None
 
     # ------------------------------------------------------------------ #
@@ -339,7 +448,7 @@ class RecordingLoader:
                 label=label,
                 record_id=record.get("id", record.get("interaction_id", record.get("mutation_id", "?"))),
             )
-        if not isinstance(seq, int) or seq < 1:
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
             raise RecordingLoadError(
                 f"Invalid sequence value {seq!r} in {label}",
                 label=label,
