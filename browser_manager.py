@@ -1,8 +1,14 @@
+import os
+import sys
+import time
+import socket
+import subprocess
 import threading
 import logging
 import queue
+from typing import Optional
 from network_recorder import NetworkRecorder
-from config import config
+from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 
 try:
     from playwright_stealth import Stealth
@@ -11,11 +17,74 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+
+def _read_devtools_active_port(user_data_dir: str):
+    """Read (port, ws_path) from Chrome's DevToolsActivePort file if valid."""
+    if not user_data_dir:
+        return None
+    dap_path = os.path.join(user_data_dir, "DevToolsActivePort")
+    if not os.path.isfile(dap_path):
+        return None
+    try:
+        with open(dap_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+        if not lines:
+            return None
+        port = int(lines[0])
+        ws_path = lines[1] if len(lines) > 1 else "/devtools/browser"
+        if not ws_path.startswith("/"):
+            ws_path = "/" + ws_path
+        return port, ws_path
+    except Exception:
+        return None
+
+
+def _is_devtools_port_reachable(user_data_dir: str) -> bool:
+    info = _read_devtools_active_port(user_data_dir)
+    if not info:
+        return False
+    port, _ = info
+    try:
+        with socket.create_connection(("localhost", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _is_browser_process_running(channel: str = "chrome") -> bool:
+    if sys.platform == "win32":
+        exe_name = "msedge.exe" if channel == "msedge" else "chrome.exe"
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return exe_name.lower() in res.stdout.lower()
+        except Exception:
+            return False
+    return False
+
+
+def _cookie_matches_hosts(cookie_domain: str, hosts: set) -> bool:
+    dom = (cookie_domain or "").lstrip(".").lower()
+    if not dom:
+        return False
+    for host in hosts:
+        h = host.lower()
+        if h == dom or h.endswith("." + dom):
+            return True
+    return False
+
+
 class BrowserManager(threading.Thread):
-    def __init__(self, recorder: NetworkRecorder, gui_msg_queue: queue.Queue, start_url: str = None):
+    def __init__(self, recorder: NetworkRecorder, gui_msg_queue: queue.Queue, start_url: str = None, browser_mode: str = None, cfg: Optional[AppConfig] = None):
         super().__init__()
         self.recorder = recorder
         self.gui_msg_queue = gui_msg_queue
+        self.cfg = cfg if cfg is not None else config
         self.playwright = None
         self.browser = None
         self.context = None
@@ -24,6 +93,9 @@ class BrowserManager(threading.Thread):
         self.page_counter = 0
         self.cdp_sessions = {}
         self.start_url = start_url
+        self.browser_mode = browser_mode or getattr(self.cfg, "browser_mode", "isolated")
+        self._cdp_attached = False
+        self._opened_own_page = None
         self.command_queue = queue.Queue()
         self.nav_counter = 0
         self.frame_urls = {} # frame_id -> url
@@ -33,78 +105,158 @@ class BrowserManager(threading.Thread):
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
+
+    def _launch_main_chrome_if_needed(self, channel: str):
+        if _is_browser_process_running(channel):
+            return
+        exe = find_chrome_executable(channel)
+        if not exe:
+            raise RuntimeError(
+                f"Could not find Chrome executable for channel '{channel}'. "
+                "Please open Chrome manually or set BROWSER_RECORDER_CHROME_EXE."
+            )
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+
+    def _connect_to_main_chrome(self, p) -> bool:
+        channel = getattr(config, "chrome_channel", "chrome") or "chrome"
+        custom_ud = os.environ.get("BROWSER_RECORDER_CHROME_USER_DATA_DIR", "").strip()
+        chrome_ud = custom_ud or chrome_user_data_dir(channel)
+
+        if not _is_devtools_port_reachable(chrome_ud):
+            if not custom_ud:
+                self._launch_main_chrome_if_needed(channel)
+            self.gui_msg_queue.put({
+                "type": "STATE",
+                "state": "WAITING_FOR_CHROME_DEBUG",
+                "url": "chrome://inspect/#remote-debugging",
+                "user_data_dir": chrome_ud,
+            })
+            wait_seconds = float(os.environ.get("BROWSER_RECORDER_DEBUG_WAIT_SECONDS", "120"))
+            deadline = time.time() + wait_seconds
+            while self.running and time.time() < deadline:
+                if _is_devtools_port_reachable(chrome_ud):
+                    break
+                time.sleep(0.5)
+            if not self.running:
+                return False
+            if not _is_devtools_port_reachable(chrome_ud):
+                raise RuntimeError(
+                    "Timed out waiting for Chrome remote debugging. "
+                    "Open chrome://inspect/#remote-debugging in Chrome and check "
+                    "'Allow remote debugging for this browser instance'."
+                )
+
+        self.gui_msg_queue.put({"type": "STATE", "state": "CONNECTING_CHROME"})
+        if custom_ud:
+            info = _read_devtools_active_port(chrome_ud)
+            if not info:
+                raise RuntimeError(f"DevToolsActivePort missing in {chrome_ud}")
+            endpoint = f"ws://localhost:{info[0]}{info[1]}"
+        else:
+            endpoint = channel
+
+        self.browser = p.chromium.connect_over_cdp(endpoint, no_defaults=True, timeout=60000)
+        if not self.browser.contexts:
+            raise RuntimeError("Connected to Chrome over CDP, but no browser context was exposed.")
+        self._cdp_attached = True
+        self.context = self.browser.contexts[0]
+        return True
         
     def run(self):
-        print("DEBUG: BROWSER MANAGER RUN THREAD STARTED")
+        logger.debug("BROWSER MANAGER RUN THREAD STARTED")
         self.gui_msg_queue.put({"type": "STATE", "state": "STARTING"})
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as e:
             logger.error(f"Playwright import failed: {e}")
-            self.gui_msg_queue.put({"type": "STATE", "state": "ERROR"})
+            self.gui_msg_queue.put({"type": "STATE", "state": "ERROR", "error": str(e)})
             self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
             return
         with sync_playwright() as p:
             self.playwright = p
             try:
-                # ignore_https_errors should be False by default per requirements
-                args = ['--disable-popup-blocking']
-                ignore_default_args = None
-                
-                if getattr(config, 'enable_stealth_mode', False):
-                    args.extend([
-                        '--disable-blink-features=AutomationControlled',
-                        '--disable-infobars',
-                    ])
-                    ignore_default_args = ['--enable-automation']
-
-                if config.extension_path:
-                    args.extend([
-                        f'--disable-extensions-except={config.extension_path}',
-                        f'--load-extension={config.extension_path}'
-                    ])
-                    self.browser = None
-                    self.context = p.chromium.launch_persistent_context(
-                        config.user_data_dir or "./user_data",
-                        headless=config.headless,
-                        args=args,
-                        ignore_default_args=ignore_default_args,
-                        ignore_https_errors=False, accept_downloads=True
-                    )
+                if self.browser_mode == "main_chrome":
+                    connected = self._connect_to_main_chrome(p)
+                    if not connected:
+                        return
                 else:
-                    self.browser = p.chromium.launch(
-                        headless=config.headless,
-                        args=args,
-                        ignore_default_args=ignore_default_args
-                    )
-                    self.context = self.browser.new_context(ignore_https_errors=False, accept_downloads=True)
+                    # ignore_https_errors should be False by default per requirements
+                    args = ['--disable-popup-blocking']
+                    ignore_default_args = None
+                    
+                    if getattr(config, 'enable_stealth_mode', False):
+                        args.extend([
+                            '--disable-blink-features=AutomationControlled',
+                            '--disable-infobars',
+                        ])
+                        ignore_default_args = ['--enable-automation']
 
-                if getattr(config, 'enable_stealth_mode', False) and Stealth:
-                    Stealth().apply_stealth_sync(self.context)
+                    if config.extension_path:
+                        args.extend([
+                            f'--disable-extensions-except={config.extension_path}',
+                            f'--load-extension={config.extension_path}'
+                        ])
+                        self.browser = None
+                        self.context = p.chromium.launch_persistent_context(
+                            config.user_data_dir or "./user_data",
+                            headless=config.headless,
+                            args=args,
+                            ignore_default_args=ignore_default_args,
+                            ignore_https_errors=False, accept_downloads=True
+                        )
+                    else:
+                        self.browser = p.chromium.launch(
+                            headless=config.headless,
+                            args=args,
+                            ignore_default_args=ignore_default_args
+                        )
+                        self.context = self.browser.new_context(ignore_https_errors=False, accept_downloads=True)
+
+                    if getattr(config, 'enable_stealth_mode', False) and Stealth:
+                        Stealth().apply_stealth_sync(self.context)
                 
                 if config.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
                     self.context.expose_binding("record_mutation", self._on_mutation)
                     self.context.add_init_script("""
 (() => {
-    // 1. Stable Identity Assignment
+    // 1. Non-mutating Stable Identity Assignment (WeakMap — never mutates DOM attributes)
+    const nodeIds = new WeakMap();
     let nextId = 1;
+    function getNodeId(node) {
+        if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+        let id = nodeIds.get(node);
+        if (!id) {
+            id = (nextId++).toString();
+            nodeIds.set(node, id);
+        }
+        return id;
+    }
     function assignId(node) {
-        if (node.nodeType === Node.ELEMENT_NODE) {
-            if (!node.hasAttribute('data-r-id')) {
-                node.setAttribute('data-r-id', (nextId++).toString());
-            }
+        if (node && node.nodeType === Node.ELEMENT_NODE) {
+            getNodeId(node);
             for (let child of node.childNodes) {
                 assignId(child);
             }
         }
     }
+    try {
+        Object.defineProperty(window, '__recorder_getNodeId', {
+            value: getNodeId,
+            configurable: true,
+            enumerable: false
+        });
+    } catch (e) {}
 
-    // 2. Shadow DOM support
+    // 2. Shadow DOM support (non-mutating)
     const originalAttachShadow = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function(init) {
         const shadowRoot = originalAttachShadow.call(this, init);
-        this.setAttribute('data-r-shadow-host', 'true');
         observeMutations(shadowRoot);
         return shadowRoot;
     };
@@ -119,20 +271,17 @@ class BrowserManager(threading.Thread):
                     
                     pendingMutations.push({
                         type: 'childList',
-                        target_id: m.target.getAttribute ? m.target.getAttribute('data-r-id') : null,
+                        target_id: getNodeId(m.target),
                         added_count: m.addedNodes.length,
                         removed_count: m.removedNodes.length
                     });
                 } else if (m.type === 'attributes') {
-                    // Ignore our own attribute
-                    if (m.attributeName !== 'data-r-id') {
-                        pendingMutations.push({
-                            type: 'attributes',
-                            target_id: m.target.getAttribute('data-r-id'),
-                            attr: m.attributeName,
-                            val: m.target.getAttribute(m.attributeName)
-                        });
-                    }
+                    pendingMutations.push({
+                        type: 'attributes',
+                        target_id: getNodeId(m.target),
+                        attr: m.attributeName,
+                        val: m.target.getAttribute ? m.target.getAttribute(m.attributeName) : null
+                    });
                 } else if (m.type === 'characterData') {
                     const parent = m.target.parentNode;
                     // Compute ordinal of this text node among all parent childNodes.
@@ -143,7 +292,7 @@ class BrowserManager(threading.Thread):
                     }
                     pendingMutations.push({
                         type: 'characterData',
-                        target_id: parent && parent.getAttribute ? parent.getAttribute('data-r-id') : null,
+                        target_id: getNodeId(parent),
                         child_index: child_index,
                         text: m.target.nodeValue
                     });
@@ -235,7 +384,7 @@ class BrowserManager(threading.Thread):
         
         let targetTag = target ? (target.tagName ? target.tagName.toLowerCase() : 'unknown') : 'unknown';
         let targetSelector = target ? getCssSelector(target) : '';
-        let targetId = target && target.getAttribute ? target.getAttribute('data-r-id') : null;
+        let targetId = getNodeId(target);
         let targetText = target ? (target.innerText ? target.innerText.substring(0, 100) : '') : '';
         
         let targetValue = null;
@@ -292,69 +441,98 @@ class BrowserManager(threading.Thread):
 """)
                 
                 self.context.on("page", self.on_page)
-                
-                if self.context.pages:
-                    page = self.context.pages[0]
-                    self.on_page(page)
-                else:
+
+                if self._cdp_attached:
+                    for existing_page in list(self.context.pages):
+                        self.on_page(existing_page)
                     page = self.context.new_page()
+                    self.on_page(page)
+                    self._opened_own_page = page
+                else:
+                    if self.context.pages:
+                        page = self.context.pages[0]
+                        self.on_page(page)
+                    else:
+                        page = self.context.new_page()
 
                 # Attach CDP session(s) outside the context.on("page") callback
                 # so Playwright delivers all CDP Network/Page events reliably.
                 self._drain_commands()
 
                 self.gui_msg_queue.put({"type": "STATE", "state": "READY"})
-                
-                # Give callers/tests a short window after READY to start recording before initial navigation
-                page.wait_for_timeout(1000)
-                
-                if self.start_url:
-                    print("DEBUG: Navigating to", self.start_url)
-                    page.goto(self.start_url)
-                    print("DEBUG: Navigated successfully")
-                else:
-                    page.goto("about:blank")
-                
+
                 # Track the primary page so command handlers always target the right page
                 self.primary_page = page
-                
+
+                if self.start_url:
+                    # Give callers/tests a short window after READY to start recording before initial navigation
+                    page.wait_for_timeout(1000)
+                    logger.debug("Navigating to %s", self.start_url)
+                    page.goto(self.start_url)
+                    logger.debug("Navigated successfully")
+                elif not self._cdp_attached:
+                    page.wait_for_timeout(1000)
+                    page.goto("about:blank")
+
                 while self.running:
-                    if not self.context.pages:
+                    if self._cdp_attached:
+                        if not self.browser or not self.browser.is_connected():
+                            break
+                    elif not self.context.pages:
                         break
-                    
+
                     self._drain_commands()
-                        
+
                     try:
                         pg = self.primary_page
                         if pg and not pg.is_closed():
                             pg.wait_for_timeout(100)
                         elif self.context.pages:
                             self.context.pages[0].wait_for_timeout(100)
+                        else:
+                            time.sleep(0.1)
                     except Exception:
-                        if not self.context.pages:
+                        if self._cdp_attached and (not self.browser or not self.browser.is_connected()):
                             break
+                        if not self._cdp_attached and not self.context.pages:
+                            break
+                        time.sleep(0.1)
                 # Flush any remaining queued events (e.g. final navigation/mutation) before teardown
                 self._drain_commands()
             except Exception as e:
                 logger.error(f"Browser thread error: {e}")
-                self.gui_msg_queue.put({"type": "STATE", "state": "ERROR"})
+                self.gui_msg_queue.put({"type": "STATE", "state": "ERROR", "error": str(e)})
             finally:
                 try:
                     if self.context:
-                        if config.enable_dom_snapshots:
-                            for page in self.context.pages:
+                        if self.cfg.enable_dom_snapshots and self.recorder.can_admit_new():
+                            for page in list(self.context.pages):
                                 page_id = getattr(page, '_page_id', 'unknown')
                                 try:
                                     self.capture_all_frames(page, page_id, "shutdown")
                                 except Exception:
                                     pass
-                        
-                        cookies = self.context.cookies()
-                        self.recorder.storage.final_cookies = cookies
-                        self.context.close()
+
+                        if self._cdp_attached:
+                            recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
+                            if getattr(self.cfg, "save_cookies", True) and recorded_hosts:
+                                all_cookies = self.context.cookies()
+                                self.recorder.storage.final_cookies = [
+                                    c for c in all_cookies
+                                    if _cookie_matches_hosts(c.get("domain", ""), recorded_hosts)
+                                ]
+                            if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
+                                try:
+                                    self._opened_own_page.close()
+                                except Exception:
+                                    pass
+                        else:
+                            cookies = self.context.cookies()
+                            self.recorder.storage.final_cookies = cookies
+                            self.context.close()
                     if self.browser:
                         self.browser.close()
-                except:
+                except Exception:
                     pass
                 self.gui_msg_queue.put({"type": "STATE", "state": "CLOSED"})
                 
@@ -518,6 +696,10 @@ class BrowserManager(threading.Thread):
         target_page = self.pages_by_id.get(page_id) or self.primary_page
         if is_main and target_page and not target_page.is_closed():
             self.recorder.frame_registry.map_frame(target_page.main_frame, frame_id)
+
+        if not self.recorder.can_admit_new():
+            return
+
         to_url = frame.get("url", "")
         
         nav_type_cdp = event.get("type", "unknown") if not is_within_document else "navigatedWithinDocument"
@@ -537,7 +719,7 @@ class BrowserManager(threading.Thread):
             reason = "history_api_or_anchor"
 
         dom_snapshot_id = None
-        if config.enable_dom_snapshots:
+        if self.cfg.enable_dom_snapshots:
             dom_snapshot_id = self.recorder.storage.get_next_dom_snapshot_id(page_id, frame_id)
 
         document_request_sequence = None
@@ -585,22 +767,33 @@ class BrowserManager(threading.Thread):
             logger.error(f"Error handling page close in recorder for {page_id}: {e}")
 
     def capture_frame_dom(self, frame, page_id, reason, nav_frame_id=None, dom_snapshot_id=None):
-        if not config.enable_dom_snapshots:
+        if not self.recorder.can_admit_new():
+            return
+        if not self.cfg.enable_dom_snapshots:
+            return
+        frame_url = getattr(frame, "url", "") or ""
+        if frame_url.startswith(("chrome://", "chrome-extension://", "devtools://", "edge://")):
             return
         try:
-            # Sync values to attributes so outerHTML captures them
+            # Sync values onto an off-DOM clone so outerHTML captures them without mutating the live page
             sync_js = """(() => {
+                if (!document.documentElement) return '';
+                const clone = document.documentElement.cloneNode(true);
                 try {
-                    for (const el of document.querySelectorAll('input, textarea, select')) {
-                        if (el.type === 'checkbox' || el.type === 'radio') {
-                            if (el.checked) el.setAttribute('checked', 'checked');
-                            else el.removeAttribute('checked');
+                    const liveEls = document.querySelectorAll('input, textarea, select');
+                    const cloneEls = clone.querySelectorAll('input, textarea, select');
+                    for (let i = 0; i < liveEls.length && i < cloneEls.length; i++) {
+                        const live = liveEls[i];
+                        const c = cloneEls[i];
+                        if (live.type === 'checkbox' || live.type === 'radio') {
+                            if (live.checked) c.setAttribute('checked', 'checked');
+                            else c.removeAttribute('checked');
                         } else {
-                            el.setAttribute('value', el.value);
+                            c.setAttribute('value', live.value);
                         }
                     }
                 } catch(e) {}
-                return document.documentElement ? document.documentElement.outerHTML : '';
+                return clone.outerHTML;
             })()"""
             html = frame.evaluate(sync_js)
             if html:
@@ -635,7 +828,9 @@ class BrowserManager(threading.Thread):
             logger.error(f"DOM capture failed for {page_id}: {e}")
 
     def capture_all_frames(self, page, page_id, reason, nav_frame_id=None, dom_snapshot_id=None):
-        if not config.enable_dom_snapshots:
+        if not self.recorder.can_admit_new():
+            return
+        if not self.cfg.enable_dom_snapshots:
             return
         try:
             for frame in page.frames:
@@ -659,6 +854,8 @@ class BrowserManager(threading.Thread):
         self.running = False
 
     def _on_download(self, page_id, download):
+        if not self.recorder.can_admit_new():
+            return
         # Playwright download object
         self.command_queue.put({
             "action": "record_download",
@@ -667,6 +864,8 @@ class BrowserManager(threading.Thread):
         })
 
     def _handle_download(self, page_id, download):
+        if not self.recorder.can_admit_new():
+            return
         url = download.url
         suggested_filename = download.suggested_filename
         
@@ -699,6 +898,8 @@ class BrowserManager(threading.Thread):
         self.recorder.storage.save_download_record(record)
 
     def _on_mutation(self, source, payload):
+        if not self.recorder.can_admit_new():
+            return
         self.command_queue.put({
             "action": "record_mutation",
             "source": source,
@@ -706,6 +907,8 @@ class BrowserManager(threading.Thread):
         })
 
     def _on_interaction(self, source, payload):
+        if not self.recorder.can_admit_new():
+            return
         self.command_queue.put({
             "action": "record_interaction",
             "source": source,
@@ -713,6 +916,8 @@ class BrowserManager(threading.Thread):
         })
 
     def _handle_mutation(self, source, payload):
+        if not self.recorder.can_admit_new():
+            return
         page = source.get("page")
         frame = source.get("frame")
         if not page or not frame:
@@ -765,7 +970,14 @@ class BrowserManager(threading.Thread):
                     break
                 try:
                     iframe_el = current.frame_element()
-                    rid = iframe_el.get_attribute("data-r-id")
+                    rid = None
+                    try:
+                        rid = parent.evaluate(
+                            "(el) => window.__recorder_getNodeId ? window.__recorder_getNodeId(el) : (el && el.getAttribute ? el.getAttribute('data-r-id') : null)",
+                            iframe_el,
+                        )
+                    except Exception:
+                        rid = iframe_el.get_attribute("data-r-id")
                     chain.append(rid if rid else "UNKNOWN")
                 except Exception:
                     chain.append("UNKNOWN")
@@ -776,6 +988,8 @@ class BrowserManager(threading.Thread):
         return chain
 
     def _handle_interaction(self, source, payload):
+        if not self.recorder.can_admit_new():
+            return
         page = source.get("page")
         frame = source.get("frame")
         if not page or not frame:
