@@ -168,7 +168,8 @@ class TestRecordingLoader(unittest.TestCase):
             list(loader.iter_transactions())
 
     def test_truncated_final_line_tolerated(self):
-        """Malformed last line must be skipped, not fatal."""
+        """Truncated final JSONL line is skipped for crash-recovery streaming
+        while explicitly recorded in loader.truncated_files (RPL-06)."""
         body = b"hi"
         txn1 = _make_txn(1, body=body)
         _save_body(self.d, "resources/000001.html", body)
@@ -179,6 +180,9 @@ class TestRecordingLoader(unittest.TestCase):
         txns = list(loader.iter_transactions())
         self.assertEqual(len(txns), 1)
         self.assertEqual(txns[0]["sequence"], 1)
+        self.assertEqual(len(loader.truncated_files), 1)
+        self.assertEqual(loader.truncated_files[0]["label"], "manifest.jsonl")
+        self.assertEqual(loader.truncated_files[0]["lineno"], 2)
 
     def test_load_body_validates_sha256(self):
         body = b"correct body"
