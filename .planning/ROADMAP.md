@@ -20,7 +20,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 - [x] **Phase 1: Capture Contract, Lifecycle & Test Bootstrap** - Lock the `CaptureState` lifecycle, correlation/body/failure integrity, `schema_version=2` on-disk contract, collision-proof storage with error propagation, safe Windows extensions, and incremental `recorder_tests/` bootstrap. (completed 2026-12-23)
 - [x] **Phase 2: Replay Truthfulness, Strict Isolation & Path Safety** - Enforce capture-root path containment, strict offline isolation (`service_workers="block"`, `route_web_socket`, TLS policy), binary `post_data_sha256` matching, two-phase consume-after-dispatch, sequence notification, EOF corruption handling, single-pass streaming load, and honest `PASS`/`PARTIAL` verdicts. (completed 2026-12-23)
 - [x] **Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX** - Move disk I/O onto a bounded single-consumer `PersistenceWorker`, cap request/response/WS memory, separate control vs UI/command queues, and make Tkinter Stop/New Session non-blocking with O(1) Treeview eviction. (completed 2026-12-23)
-- [ ] **Phase 4: Capture Completeness, Cleanup & Honest Config** - Fix Shadow DOM serialization, persist real downloads to disk, close frame/nav memory leaks, add bounded CDP-only reconciliation, validate `DevToolsActivePort`, and audit/document `AppConfig` flags.
+- [x] **Phase 4: Capture Completeness, Cleanup & Honest Config** - Fix Shadow DOM serialization, persist real downloads to disk, close frame/nav memory leaks, add bounded CDP-only reconciliation, validate `DevToolsActivePort`, and audit/document `AppConfig` flags. (completed 2026-12-23)
 - [ ] **Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs** - Complete the `recorder_tests/` regression suite and retire `run_all.bat`, pin Playwright runtime/dev manifests, enable Windows GitHub Actions CI, align `README.md`/`SKILL.md`, and bundle Cookie-Editor GPL-3.0 notices.
 
 ## Phase Details
@@ -90,10 +90,10 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   4. Every `AppConfig` flag is either wired, removed, or explicitly documented as fixed/unimplemented (including `record_text_input_values=False`, `save_headers`, `save_initiators`, `save_images`, `save_fonts`, `save_media`, `enable_har`, `enable_screenshots`), and docs explicitly confirm full unredacted capture.
 **Research Flags**:
   - **Spike needed (`R8`):** Empirically verify with a slow local HTTP download server under both `launch_persistent_context` (`accept_downloads=True`) and `main_chrome` remote CDP mode how `download.save_as()` behaves (greenlet blocking on concurrent asset capture, cancellation semantics, remote CDP exception behavior, and Windows `WinError 32` timing).
-**Plans**: 3 plans
-- [ ] 04-01-PLAN.md — Shadow DOM serializer (`REC-07`), `FrameRegistry`/nav map cleanup (`REC-09`, `REC-10`) & `DevToolsActivePort` validation
-- [ ] 04-02-PLAN.md — Honest download persistence (`REC-08`) & bounded CDP-only reconciliation (`REC-11`)
-- [ ] 04-03-PLAN.md — `AppConfig` honesty audit, dead-flag removal & full `self.cfg` injection (`REC-13`, `I-06`)
+**Plans**: 3/3 plans complete
+- [x] 04-01-PLAN.md — Shadow DOM serializer (`REC-07`), `FrameRegistry`/nav map cleanup (`REC-09`, `REC-10`) & `DevToolsActivePort` validation
+- [x] 04-02-PLAN.md — Honest download persistence (`REC-08`) & bounded CDP-only reconciliation (`REC-11`)
+- [x] 04-03-PLAN.md — `AppConfig` honesty audit, dead-flag removal & full `self.cfg` injection (`REC-13`, `I-06`)
 
 ### Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs
 **Goal**: All 37 remediations are guarded by a fast, deterministic, Windows-first `pytest` suite in CI with pinned manifests, deceptive `run_all.bat` is retired, documentation matches shipped CLI/disk artifacts, and vendored Cookie-Editor carries accurate GPL-3.0 provenance.
@@ -113,5 +113,5 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 | 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | Complete    | 2026-12-23 |
 | 2. Replay Truthfulness, Strict Isolation & Path Safety | 3/3 | Complete    | 2026-12-23 |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 3/3 | Complete    | 2026-12-23 |
-| 4. Capture Completeness, Cleanup & Honest Config | 0/3 | Not started | - |
+| 4. Capture Completeness, Cleanup & Honest Config | 3/3 | Complete    | 2026-12-23 |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/TBD | Not started | - |
