@@ -250,6 +250,11 @@ class DownloadRecord:
     path: Optional[str] = None
     error: Optional[str] = None
     success: bool = False
+    size: int = 0
+    sha256: Optional[str] = None
+    status: str = "UNKNOWN"
+    capture_mode: str = "isolated"
+    truncated: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

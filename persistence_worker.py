@@ -50,6 +50,7 @@ class WriteTask:
       - "navigation":           NavigationRecord snapshot
       - "mutation":             MutationRecord snapshot
       - "download":             DownloadRecord snapshot
+      - "download_finalize":    (DownloadRecord snapshot, temp_path: str, rel_path: str)
       - "interaction":          InteractionRecord snapshot
       - "ws_state":             WebSocketState snapshot (frames=[])
       - "ws_frame":             (ws_state_snap, frame_snap, raw_bytes_or_none, is_text)
@@ -480,6 +481,19 @@ class PersistenceWorker:
 
         if kind == "download":
             self.storage.save_download_record(payload)
+            return
+
+        if kind == "download_finalize":
+            record, temp_path, rel_path = payload
+            try:
+                self.storage.finalize_download_file(record, temp_path, rel_path)
+            except Exception:
+                try:
+                    if temp_path and os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except OSError:
+                    pass
+                raise
             return
 
         if kind == "interaction":

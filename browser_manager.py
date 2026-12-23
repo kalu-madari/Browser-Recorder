@@ -257,6 +257,7 @@ class BrowserManager(threading.Thread):
         self.latest_nav_id = {}
         self.latest_dom_id = {}
         self._page_frame_ids: Dict[str, set] = {}
+        self._active_downloads: Dict[str, set] = {}
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -1279,33 +1280,121 @@ class BrowserManager(threading.Thread):
             return
         url = download.url
         suggested_filename = download.suggested_filename
-        
+
+        frame_id = "unknown"
+        try:
+            dl_page = getattr(download, "page", None)
+            main_frame = getattr(dl_page, "main_frame", None) if dl_page is not None else None
+            if main_frame is not None:
+                frame_id = self.recorder.frame_registry.get_cdp_frame_id(main_frame) or "unknown"
+        except Exception:
+            frame_id = "unknown"
+
+        capture_mode = "main_chrome" if self._cdp_attached else "isolated"
+
         with self.recorder.lock:
             self.recorder.seq_counter += 1
             seq = self.recorder.seq_counter
             self.interaction_counter += 1
             dl_id = f"dl-{self.interaction_counter:06d}"
-            
+
         import datetime
         from models import DownloadRecord
-        
+
         record = DownloadRecord(
             download_id=dl_id,
             sequence=seq,
             page_id=page_id,
-            frame_id="unknown", # Downloads originate from page context in PW
+            frame_id=frame_id,
             timestamp=datetime.datetime.now().isoformat(),
             url=url,
-            suggested_filename=suggested_filename
+            suggested_filename=suggested_filename,
+            capture_mode=capture_mode,
         )
-        
-        # We do not call download.path() because doing so in the Sync API blocks 
-        # the Playwright event loop, preventing concurrent network capture. 
-        # Furthermore, moving it to a background thread violates Playwright's greenlet 
-        # thread-ownership rules and crashes.
-        # Therefore, we only record the metadata of the download initiation.
-        record.success = True
-        record.path = "UNSAVED_METADATA_ONLY"
+
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None:
+            return
+
+        rel_path = storage.predict_download_path(dl_id, suggested_filename, url)
+        final_abs = os.path.join(storage.capture_dir, *rel_path.split("/"))
+        temp_abs = final_abs + ".tmp"
+
+        # Note: in Playwright Sync API, download.save_as() yields to concurrent
+        # network callbacks via greenlet switching, but pauses draining subsequent
+        # command_queue items until the download completes or is cancelled.
+        active_set = self._active_downloads.setdefault(page_id, set())
+        active_set.add(download)
+        failure = None
+        save_exc = None
+        try:
+            download.save_as(temp_abs)
+            failure = download.failure()
+        except Exception as exc:
+            save_exc = exc
+            try:
+                failure = download.failure()
+            except Exception:
+                pass
+        finally:
+            active_set.discard(download)
+            if not active_set and self._active_downloads.get(page_id) is active_set:
+                self._active_downloads.pop(page_id, None)
+            try:
+                download.delete()
+            except Exception:
+                pass
+
+        if save_exc is None and failure is None and os.path.isfile(temp_abs):
+            res = self.recorder.submit_storage_task(
+                WriteTask(
+                    kind="download_finalize",
+                    payload=(record, temp_abs, rel_path),
+                    estimated_bytes=512,
+                    required=True,
+                    seq=seq,
+                )
+            )
+            if not res.accepted:
+                try:
+                    os.remove(temp_abs)
+                except OSError:
+                    pass
+                logger.warning(
+                    "download_finalize rejected for %s (reason=%s); removed temp file",
+                    dl_id,
+                    res.reason,
+                )
+                if res.reason not in ("CLOSED", "WORKER_CRASHED"):
+                    record.success = False
+                    record.path = None
+                    record.size = 0
+                    record.sha256 = None
+                    record.status = "FAILED"
+                    record.error = f"download_finalize rejected: {res.reason}"
+                    self.recorder.submit_storage_task(
+                        WriteTask(
+                            kind="download",
+                            payload=record,
+                            estimated_bytes=512,
+                            required=True,
+                            seq=seq,
+                        )
+                    )
+            return
+
+        try:
+            if os.path.exists(temp_abs):
+                os.remove(temp_abs)
+        except OSError:
+            pass
+        msg = str(failure or save_exc or "download file missing after save_as")
+        record.success = False
+        record.path = None
+        record.size = 0
+        record.sha256 = None
+        record.status = "CANCELLED" if "cancel" in msg.lower() else "FAILED"
+        record.error = msg
         self.recorder.submit_storage_task(
             WriteTask(
                 kind="download",

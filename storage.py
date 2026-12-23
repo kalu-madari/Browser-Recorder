@@ -16,9 +16,25 @@ from models import (
 )
 import logging
 from config import AppConfig, config
-from resource_classifier import _sanitize_extension, sanitize_filename_component
+from resource_classifier import _sanitize_extension, determine_extension, sanitize_filename_component
 
 logger = logging.getLogger(__name__)
+
+
+def _hash_file_chunked(filepath: str, *, chunk_size: int = 65536) -> Tuple[int, str]:
+    """Stream file bytes in fixed chunks and return (total_bytes, hex_sha256)."""
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+        raise ValueError(f"chunk_size must be a positive int, got {chunk_size!r}")
+    hasher = hashlib.sha256()
+    total = 0
+    with open(filepath, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            hasher.update(chunk)
+    return total, hasher.hexdigest()
 
 
 def _write_bytes_atomic_chunked(
@@ -67,6 +83,10 @@ class StorageManager:
         self.dom_dir = os.path.join(self.capture_dir, "dom")
         os.makedirs(self.dom_dir, exist_ok=False)
 
+        # Create downloads/ directory eagerly; keep downloads.jsonl lazy until first download.
+        self.downloads_dir = os.path.join(self.capture_dir, "downloads")
+        os.makedirs(self.downloads_dir, exist_ok=False)
+
         
         self.network_log_path = os.path.join(self.capture_dir, "network_log.txt")
         self.manifest_path = os.path.join(self.capture_dir, "manifest.jsonl")
@@ -86,6 +106,10 @@ class StorageManager:
         self.lock = threading.RLock()
         self._open_handles: Dict[str, Any] = {}
         self.runtime_metrics: Dict[str, Any] = {}
+        self.capabilities: Dict[str, str] = {
+            "downloads": "supported",
+            "shadow_dom": "open_only",
+        }
         
         # Completed transactions are written immediately to disk as they arrive.
         # Sequence numbers are embedded in every record for post-hoc ordering.
@@ -283,6 +307,72 @@ class StorageManager:
         """Merge runtime/worker metrics included in session.json and summary."""
         with self.lock:
             self.runtime_metrics.update(metrics)
+
+    def set_capabilities(self, updates: Dict[str, str]) -> None:
+        """Merge runtime capability flags included in session.json."""
+        if not updates:
+            return
+        with self.lock:
+            self.capabilities.update(updates)
+
+    def predict_download_path(self, dl_id: str, suggested_filename: str, url: str) -> str:
+        """Return synthetic relative download path without using suggested_filename stem."""
+        safe_id = sanitize_filename_component(dl_id, fallback="dl")
+        safe_ext = _sanitize_extension(os.path.splitext(suggested_filename or "")[1])
+        if not safe_ext:
+            safe_ext = _sanitize_extension(determine_extension(url or "", "", ""))
+        if not safe_ext:
+            safe_ext = ".bin"
+        return f"downloads/{safe_id}{safe_ext}"
+
+    def finalize_download_file(self, record, temp_path: str, rel_path: str) -> StorageWriteResult:
+        """Validate, chunk-hash, atomically move temp download file, and append downloads.jsonl."""
+        final_abs = os.path.join(self.capture_dir, *rel_path.split("/"))
+        try:
+            file_size = os.path.getsize(temp_path)
+            if file_size > self.cfg.max_resource_size:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+                record.success = False
+                record.path = None
+                record.size = file_size
+                record.sha256 = None
+                record.status = "SKIPPED_TOO_LARGE"
+                record.truncated = True
+                record.error = (
+                    f"exceeded max_resource_size ({file_size} > {self.cfg.max_resource_size})"
+                )
+                return self.save_download_record(record)
+
+            size, sha256 = _hash_file_chunked(temp_path)
+            os.replace(temp_path, final_abs)
+            record.path = rel_path
+            record.size = size
+            record.sha256 = sha256
+            record.success = True
+            record.status = "COMPLETED"
+            record.error = None
+            return self.save_download_record(record)
+        except Exception as exc:
+            try:
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+            record.success = False
+            record.path = None
+            record.size = 0
+            record.sha256 = None
+            record.status = "FAILED"
+            record.error = f"Failed to finalize download {rel_path}: {exc}"
+            fail_res = self.record_write_failure(record.error, path=rel_path, required=True)
+            try:
+                self.save_download_record(record)
+            except Exception as manifest_exc:
+                logger.error(f"Failed to record failed download metadata: {manifest_exc}")
+            return fail_res
 
     def predict_request_body_path(self, req_id: str) -> str:
         """Return deterministic relative path for a request body without touching disk."""
@@ -755,6 +845,7 @@ class StorageManager:
                     "storage_errors": list(self.storage_errors),
                     "has_required_write_failure": self.has_required_write_failure,
                     "stats": self.stats,
+                    "capabilities": dict(self.capabilities),
                     "runtime_metrics": dict(self.runtime_metrics),
                     "context_cookies": self.final_cookies,
                 }
