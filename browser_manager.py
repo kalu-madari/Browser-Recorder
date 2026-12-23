@@ -496,6 +496,16 @@ class BrowserManager(threading.Thread):
             raise RuntimeError("Connected to Chrome over CDP, but no browser context was exposed.")
         self._cdp_attached = True
         self.context = self.browser.contexts[0]
+        logger.warning(
+            "Connected in main_chrome mode (connect_over_cdp no_defaults=True): "
+            "download file capture is unsupported in this mode."
+        )
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            storage.set_capabilities({
+                "downloads": "unsupported_main_chrome_no_defaults",
+                "shadow_dom": "open_only",
+            })
         return True
         
     def run(self):
@@ -1139,6 +1149,13 @@ class BrowserManager(threading.Thread):
         pass
 
     def _on_page_close(self, page_id):
+        # Runs strictly on the Playwright thread — safe to cancel active downloads here.
+        active_dls = self._active_downloads.pop(page_id, set())
+        for dl in list(active_dls):
+            try:
+                dl.cancel()
+            except Exception as e:
+                logger.debug(f"Error cancelling active download on close for {page_id}: {e}")
         self.pages_by_id.pop(page_id, None)
         frame_ids = self._page_frame_ids.pop(page_id, set())
         for fid in frame_ids:
@@ -1263,6 +1280,8 @@ class BrowserManager(threading.Thread):
         self._enqueue_command({"action": "capture_dom"}, critical=False)
 
     def stop(self):
+        # Do NOT call download.cancel() here: stop() is invoked off the Playwright
+        # thread and Playwright Download objects are greenlet-bound to that thread.
         self.running = False
 
     def _on_download(self, page_id, download):
@@ -1312,6 +1331,27 @@ class BrowserManager(threading.Thread):
             capture_mode=capture_mode,
         )
 
+        if self._cdp_attached:
+            record.success = False
+            record.path = None
+            record.size = 0
+            record.sha256 = None
+            record.status = "UNSUPPORTED_CDP_MODE"
+            record.error = (
+                "Downloads are unsupported in main_chrome mode "
+                "(connect_over_cdp no_defaults=True)"
+            )
+            self.recorder.submit_storage_task(
+                WriteTask(
+                    kind="download",
+                    payload=record,
+                    estimated_bytes=512,
+                    required=True,
+                    seq=seq,
+                )
+            )
+            return
+
         storage = getattr(self.recorder, "storage", None)
         if storage is None:
             return
@@ -1346,32 +1386,26 @@ class BrowserManager(threading.Thread):
                 pass
 
         if save_exc is None and failure is None and os.path.isfile(temp_abs):
-            res = self.recorder.submit_storage_task(
-                WriteTask(
-                    kind="download_finalize",
-                    payload=(record, temp_abs, rel_path),
-                    estimated_bytes=512,
-                    required=True,
-                    seq=seq,
-                )
-            )
-            if not res.accepted:
-                try:
-                    os.remove(temp_abs)
-                except OSError:
-                    pass
-                logger.warning(
-                    "download_finalize rejected for %s (reason=%s); removed temp file",
-                    dl_id,
-                    res.reason,
-                )
-                if res.reason not in ("CLOSED", "WORKER_CRASHED"):
+            try:
+                file_size = os.path.getsize(temp_abs)
+            except OSError as exc:
+                file_size = None
+                save_exc = exc
+            else:
+                if file_size > self.cfg.max_resource_size:
+                    try:
+                        os.remove(temp_abs)
+                    except OSError:
+                        pass
                     record.success = False
                     record.path = None
-                    record.size = 0
+                    record.size = file_size
                     record.sha256 = None
-                    record.status = "FAILED"
-                    record.error = f"download_finalize rejected: {res.reason}"
+                    record.status = "SKIPPED_TOO_LARGE"
+                    record.truncated = True
+                    record.error = (
+                        f"exceeded max_resource_size ({file_size} > {self.cfg.max_resource_size})"
+                    )
                     self.recorder.submit_storage_task(
                         WriteTask(
                             kind="download",
@@ -1381,7 +1415,44 @@ class BrowserManager(threading.Thread):
                             seq=seq,
                         )
                     )
-            return
+                    return
+
+                res = self.recorder.submit_storage_task(
+                    WriteTask(
+                        kind="download_finalize",
+                        payload=(record, temp_abs, rel_path),
+                        estimated_bytes=512,
+                        required=True,
+                        seq=seq,
+                    )
+                )
+                if not res.accepted:
+                    try:
+                        os.remove(temp_abs)
+                    except OSError:
+                        pass
+                    logger.warning(
+                        "download_finalize rejected for %s (reason=%s); removed temp file",
+                        dl_id,
+                        res.reason,
+                    )
+                    if res.reason not in ("CLOSED", "WORKER_CRASHED"):
+                        record.success = False
+                        record.path = None
+                        record.size = 0
+                        record.sha256 = None
+                        record.status = "FAILED"
+                        record.error = f"download_finalize rejected: {res.reason}"
+                        self.recorder.submit_storage_task(
+                            WriteTask(
+                                kind="download",
+                                payload=record,
+                                estimated_bytes=512,
+                                required=True,
+                                seq=seq,
+                            )
+                        )
+                return
 
         try:
             if os.path.exists(temp_abs):
