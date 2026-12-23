@@ -1,4 +1,5 @@
 import os
+import sys
 from dataclasses import dataclass, field
 
 # Project root — the directory this file lives in
@@ -14,6 +15,96 @@ def _default_extension_path() -> str:
 def _default_user_data_dir() -> str:
     env = os.environ.get("BROWSER_RECORDER_USER_DATA_DIR", "")
     return env if env else os.path.join(_HERE, "user_data")
+
+def _default_browser_mode() -> str:
+    env = os.environ.get("BROWSER_RECORDER_MODE", "").strip().lower()
+    if env in ("main_chrome", "isolated"):
+        return env
+    return "isolated"
+
+def _default_chrome_channel() -> str:
+    return os.environ.get("BROWSER_RECORDER_CHROME_CHANNEL", "").strip() or "chrome"
+
+def chrome_user_data_dir(channel: str = "chrome") -> str:
+    env = os.environ.get("BROWSER_RECORDER_CHROME_USER_DATA_DIR", "").strip()
+    if env:
+        return env
+    if sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        folder_map = {
+            "chrome": ("Google", "Chrome", "User Data"),
+            "chrome-beta": ("Google", "Chrome Beta", "User Data"),
+            "chrome-dev": ("Google", "Chrome Dev", "User Data"),
+            "chrome-canary": ("Google", "Chrome SxS", "User Data"),
+            "msedge": ("Microsoft", "Edge", "User Data"),
+        }
+        parts = folder_map.get(channel, ("Google", "Chrome", "User Data"))
+        return os.path.join(local_app_data, *parts)
+    if sys.platform == "darwin":
+        app_sup = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        folder_map = {
+            "chrome": ("Google", "Chrome"),
+            "chrome-beta": ("Google", "Chrome Beta"),
+            "chrome-dev": ("Google", "Chrome Dev"),
+            "chrome-canary": ("Google", "Chrome Canary"),
+            "msedge": ("Microsoft Edge",),
+        }
+        return os.path.join(app_sup, *folder_map.get(channel, ("Google", "Chrome")))
+    cfg_home = os.environ.get("CHROME_CONFIG_HOME") or os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    if os.environ.get("CHROME_USER_DATA_DIR") and channel == "chrome":
+        return os.environ["CHROME_USER_DATA_DIR"]
+    folder_map = {
+        "chrome": "google-chrome",
+        "chrome-beta": "google-chrome-beta",
+        "chrome-dev": "google-chrome-unstable",
+        "msedge": "microsoft-edge",
+    }
+    return os.path.join(cfg_home, folder_map.get(channel, "google-chrome"))
+
+def find_chrome_executable(channel: str = "chrome") -> str:
+    env = os.environ.get("BROWSER_RECORDER_CHROME_EXE", "").strip()
+    if env and os.path.isfile(env):
+        return env
+    if sys.platform == "win32":
+        candidates = []
+        if channel == "msedge":
+            for base in (os.environ.get("PROGRAMFILES(X86)"), os.environ.get("PROGRAMFILES"), os.environ.get("LOCALAPPDATA")):
+                if base:
+                    candidates.append(os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+        else:
+            for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA")):
+                if base:
+                    candidates.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
+            try:
+                import winreg
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    try:
+                        with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as key:
+                            val, _ = winreg.QueryValueEx(key, None)
+                            if val:
+                                candidates.insert(0, val)
+                    except OSError:
+                        pass
+            except ImportError:
+                pass
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+    elif sys.platform == "darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+    else:
+        import shutil
+        for name in ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium"):
+            found = shutil.which(name)
+            if found:
+                return found
+    return ""
 
 @dataclass
 class AppConfig:
@@ -58,6 +149,8 @@ class AppConfig:
     enable_interactions: bool = True
     enable_stealth_mode: bool = True
     headless: bool = True
+    browser_mode: str = field(default_factory=_default_browser_mode)
+    chrome_channel: str = field(default_factory=_default_chrome_channel)
     extension_path: str = field(default_factory=_default_extension_path)
     user_data_dir: str = field(default_factory=_default_user_data_dir)
 

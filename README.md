@@ -45,7 +45,9 @@ Run the main desktop application:
 python main.py
 ```
 
-1. **Launch Browser:** Click "Launch Browser". This opens a visible Chromium window.
+1. **Launch Browser:** Select **Main Chrome (Your Logins & Cookies)** (default) or **Isolated Chromium (Fresh Profile)** and click "Launch Browser".
+   - **Main Chrome mode:** Attaches to your real Google Chrome browser (preserving all logins, auths, tokens, cookies, extensions, and history). Chrome 136+ blocks remote debugging flags on the default profile and encrypts cookies with App-Bound Encryption (`v20`), so if remote debugging isn't active yet, open `chrome://inspect/#remote-debugging` in Chrome, check **"Allow remote debugging for this browser instance"**, and click **Allow** when prompted.
+   - **Isolated mode:** Opens a fresh isolated Playwright Chromium window using `user_data/`.
 2. **Start Recording:** Click "Start Recording" to begin logging network activity.
 3. **Browse Normally:** Use the Chromium browser to navigate to websites. The application will track the activity in real-time.
 4. **Stop Recording:** Click "Stop Recording" to finalize the log.
