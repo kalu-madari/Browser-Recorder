@@ -866,7 +866,11 @@ def test_live_playwright_burst_40_requests_async_persistence(isolated_capture_di
             self.end_headers()
             self.wfile.write(resp)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _BurstHandler)
+    class _BurstServer(ThreadingHTTPServer):
+        # Windows loopback overflows stdlib's default backlog (5) under a 40-fetch burst.
+        request_queue_size = 64
+
+    server = _BurstServer(("127.0.0.1", 0), _BurstHandler)
     port = server.server_address[1]
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
