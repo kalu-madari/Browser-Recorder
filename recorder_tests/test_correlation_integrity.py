@@ -297,3 +297,82 @@ class TestFailureGroupsAndPostDataSha256:
         assert row["schema_version"] == 2
         assert row["post_data_sha256"] == hashlib.sha256(raw_payload).hexdigest()
         assert row["post_data_file"] is not None
+
+    def test_playwright_ipc_reads_occur_off_lock(self, isolated_capture_dir, gui_queue):
+        import threading
+
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        checked = []
+
+        def _assert_lock_free(label: str) -> None:
+            result = []
+
+            def _probe():
+                acquired = recorder.lock.acquire(blocking=False)
+                if acquired:
+                    recorder.lock.release()
+                result.append(acquired)
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=2.0)
+            assert result == [True], f"recorder.lock was held during {label}"
+            checked.append(label)
+
+        class _LockCheckRequest(FakeRequest):
+            @property
+            def timing(self):
+                _assert_lock_free("request.timing")
+                return self._timing
+
+            @timing.setter
+            def timing(self, val):
+                self._timing = val
+
+            @property
+            def headers(self):
+                _assert_lock_free("request.headers")
+                return self._headers
+
+            @headers.setter
+            def headers(self, val):
+                self._headers = val
+
+            def response(self):
+                _assert_lock_free("request.response()")
+                return self._response
+
+        class _LockCheckResponse(FakeResponse):
+            @property
+            def headers(self):
+                _assert_lock_free("response.headers")
+                return self._headers
+
+            @headers.setter
+            def headers(self, val):
+                self._headers = val
+
+        pw_timing = {
+            "domainLookupStart": 0.0,
+            "domainLookupEnd": 1.0,
+            "connectStart": 1.0,
+            "connectEnd": 2.0,
+            "requestStart": 2.0,
+            "responseStart": 5.0,
+        }
+        req = _LockCheckRequest("pw-lock-1", "http://ex.com/lock", frame=frame, timing=pw_timing)
+        resp = _LockCheckResponse(req, body=b"ok")
+        req._response = resp
+        recorder.handle_response(resp)
+        recorder.handle_request_finished(req)
+
+        fail_req = _LockCheckRequest("pw-lock-2", "http://ex.com/fail", frame=frame, failure="net::ERR_FAILED")
+        recorder.handle_request_failed(fail_req)
+
+        assert "request.timing" in checked
+        assert "response.headers" in checked
+        assert "request.headers" in checked
+        assert "request.response()" in checked
+        assert len(_read_manifest(storage)) == 2
