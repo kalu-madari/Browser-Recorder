@@ -352,6 +352,38 @@ class TestRequestMatcher(unittest.TestCase):
         t3 = _make_txn(3, body=b"different")
         self.assertFalse(_candidates_interchangeable([t1, t3]))
 
+        # Differing volatile/hop-by-hop headers or header casing remain interchangeable
+        t_h1 = _make_txn(4, body=b"same")
+        t_h1["response_headers"] = {
+            "Content-Type": "text/html",
+            "Date": "Mon, 01 Jan 2026 00:00:00 GMT",
+            "Content-Length": "4",
+            "Transfer-Encoding": "chunked",
+        }
+        t_h2 = _make_txn(5, body=b"same")
+        t_h2["response_headers"] = {
+            "content-type": "text/html",
+            "date": "Tue, 02 Jan 2026 00:00:00 GMT",
+            "content-length": "999",
+            "transfer-encoding": "identity",
+        }
+        self.assertTrue(_candidates_interchangeable([t_h1, t_h2]))
+
+        # Differing semantic headers are NOT interchangeable
+        for header, val_a, val_b in (
+            ("cache-control", "no-store", "max-age=60"),
+            ("set-cookie", "sid=aaa", "sid=bbb"),
+            ("x-custom", "one", "two"),
+        ):
+            ta = _make_txn(6, body=b"same")
+            ta["response_headers"] = {"content-type": "text/html", header: val_a}
+            tb = _make_txn(7, body=b"same")
+            tb["response_headers"] = {"content-type": "text/html", header: val_b}
+            self.assertFalse(
+                _candidates_interchangeable([ta, tb]),
+                f"Expected differing {header} headers not to be interchangeable",
+            )
+
 
 # ---------------------------------------------------------------------------
 # 3. PageManager
