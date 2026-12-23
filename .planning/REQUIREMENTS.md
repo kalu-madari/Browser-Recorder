@@ -35,8 +35,8 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 - [x] **SAF-07** *(S7)*: Fix CLI startup failure cleanup, validate `--duration` (`isfinite` and `>= 0`), wrap execution in `try/finally`, fix `duration.total_seconds()` 24h wrap, remove `print("DEBUG: ...")` stdout leaks in `browser_manager.py`, and route Stop/CLI through a single idempotent `finalize_capture_session()` owner.
 - [x] **SAF-08** *(S8)*: Make Tkinter Stop and New Session non-blocking by offloading stop/flush wait off the Tk thread while gating `new_session()` on full drain + thread exit and keeping cookie snapshots on the Playwright thread via `command_queue`.
 - [x] **SAF-09** *(S9)*: Restrict `determine_extension` to strict `^\.[a-z0-9]{1,9}$` allowlist on both URL suffix and MIME-guessed extensions with `.bin` fallback and Windows reserved-name safety.
-- [ ] **SAF-10** *(S10)*: Raise `requirements.txt` floor to `playwright>=1.60.0,<1.66` (for `no_defaults=True`) and lock `playwright==1.65.2` + `greenlet==3.5.6` in `requirements.lock`.
-- [ ] **SAF-11** *(S11)*: Add `.github/workflows/ci.yml` running `recorder_tests/` via `pytest -c pytest-recorder.ini` on `windows-latest` (Python `3.10` and `3.12`, `playwright install chromium` without `--with-deps` on Windows, `timeout-minutes: 20`).
+- [x] **SAF-10** *(S10)*: Raise `requirements.txt` floor to `playwright>=1.60.0,<1.66` (for `no_defaults=True`) and lock `playwright==1.65.2` + `greenlet==3.5.6` in `requirements.lock`.
+- [x] **SAF-11** *(S11)*: Add `.github/workflows/ci.yml` running `recorder_tests/` via `pytest -c pytest-recorder.ini` on `windows-latest` (Python `3.10` and `3.12`, `playwright install chromium` without `--with-deps` on Windows, `timeout-minutes: 20`).
 
 ### Replay Engine Truthfulness & Isolation (`RPL`)
 
@@ -50,14 +50,14 @@ All 37 audited findings (`R1–R14`, `S1–S11`, `P1–P7`, `T1`, `D1–D4`) are
 
 ### Tests & Quality Gate (`TST`)
 
-- [ ] **TST-01** *(T1)*: Bootstrap `requirements-dev.txt` (`pytest>=8.4.2,<10`, `pytest-timeout==2.5.0` with `timeout_method = thread`, `websockets==15.0.1`), `pytest-recorder.ini`, and `recorder_tests/` without colliding with `gcode`'s `tests/`; add real assertion-based regression tests in every phase using ephemeral `127.0.0.1:0` ports and isolated temp dirs; cover existing tracked unit/replay tests (`test_recorder_unit.py`, `test_replay_foundation.py`, updating conflicting assertions for `P4`/`P6`); retire deceptive `run_all.bat`.
+- [x] **TST-01** *(T1)*: Bootstrap `requirements-dev.txt` (`pytest>=8.4.2,<10`, `pytest-timeout==2.5.0` with `timeout_method = thread`, `websockets==15.0.1`), `pytest-recorder.ini`, and `recorder_tests/` without colliding with `gcode`'s `tests/`; add real assertion-based regression tests in every phase using ephemeral `127.0.0.1:0` ports and isolated temp dirs; cover existing tracked unit/replay tests (`test_recorder_unit.py`, `test_replay_foundation.py`, updating conflicting assertions for `P4`/`P6`); retire deceptive `run_all.bat`.
 
 ### Docs, Packaging & Licensing (`DOC`)
 
-- [ ] **DOC-01** *(D1)*: Fix replay flag in `README.md` (`--no-strict` -> `--non-strict`).
-- [ ] **DOC-02** *(D2)*: Align capture directory filenames in `README.md` and `SKILL.md` (`manifest.jsonl`, `resources/`, `interaction.jsonl`).
-- [ ] **DOC-03** *(D3)*: Bundle verbatim GPL-3.0 `LICENSE`, notices, and `PROVENANCE.md` for vendored `extensions/cookie-editor/` (`1.13.0` by `Moustachauve`).
-- [ ] **DOC-04** *(D4)*: Document Browser Recorder as script-run-only, clearly separate from `gcode`'s `pyproject.toml`.
+- [x] **DOC-01** *(D1)*: Fix replay flag in `README.md` (`--no-strict` -> `--non-strict`).
+- [x] **DOC-02** *(D2)*: Align capture directory filenames in `README.md` and `SKILL.md` (`manifest.jsonl`, `resources/`, `interaction.jsonl`).
+- [x] **DOC-03** *(D3)*: Bundle verbatim GPL-3.0 `LICENSE`, notices, and `PROVENANCE.md` for vendored `extensions/cookie-editor/` (`1.13.0` by `Moustachauve`).
+- [x] **DOC-04** *(D4)*: Document Browser Recorder as script-run-only, clearly separate from `gcode`'s `pyproject.toml`.
 
 ## v2 Requirements
 
@@ -110,8 +110,8 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | SAF-07 | Phase 1 | Complete |
 | SAF-08 | Phase 3 | Complete |
 | SAF-09 | Phase 1 | Complete |
-| SAF-10 | Phase 5 | Pending |
-| SAF-11 | Phase 5 | Pending |
+| SAF-10 | Phase 5 | Complete |
+| SAF-11 | Phase 5 | Complete |
 | RPL-01 | Phase 2 | Complete |
 | RPL-02 | Phase 2 | Complete |
 | RPL-03 | Phase 2 | Complete |
@@ -119,11 +119,11 @@ Deferred beyond this remediation milestone. Tracked but not in the current roadm
 | RPL-05 | Phase 2 | Complete |
 | RPL-06 | Phase 2 | Complete |
 | RPL-07 | Phase 2 | Complete |
-| TST-01 | Phase 5 | Pending |
-| DOC-01 | Phase 5 | Pending |
-| DOC-02 | Phase 5 | Pending |
-| DOC-03 | Phase 5 | Pending |
-| DOC-04 | Phase 5 | Pending |
+| TST-01 | Phase 5 | Complete |
+| DOC-01 | Phase 5 | Complete |
+| DOC-02 | Phase 5 | Complete |
+| DOC-03 | Phase 5 | Complete |
+| DOC-04 | Phase 5 | Complete |
 
 **Coverage:**
 - v1 requirements: 37 total
