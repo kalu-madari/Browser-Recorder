@@ -18,7 +18,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 - Decimal phases (e.g., 2.1, 2.2): Urgent insertions (created via `/gsd-phase --insert`)
 
 - [x] **Phase 1: Capture Contract, Lifecycle & Test Bootstrap** - Lock the `CaptureState` lifecycle, correlation/body/failure integrity, `schema_version=2` on-disk contract, collision-proof storage with error propagation, safe Windows extensions, and incremental `recorder_tests/` bootstrap. (completed 2026-12-23)
-- [ ] **Phase 2: Replay Truthfulness, Strict Isolation & Path Safety** - Enforce capture-root path containment, strict offline isolation (`service_workers="block"`, `route_web_socket`, TLS policy), binary `post_data_sha256` matching, two-phase consume-after-dispatch, sequence notification, EOF corruption handling, single-pass streaming load, and honest `PASS`/`PARTIAL` verdicts.
+- [x] **Phase 2: Replay Truthfulness, Strict Isolation & Path Safety** - Enforce capture-root path containment, strict offline isolation (`service_workers="block"`, `route_web_socket`, TLS policy), binary `post_data_sha256` matching, two-phase consume-after-dispatch, sequence notification, EOF corruption handling, single-pass streaming load, and honest `PASS`/`PARTIAL` verdicts. (completed 2026-12-23)
 - [ ] **Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX** - Move disk I/O onto a bounded single-consumer `PersistenceWorker`, cap request/response/WS memory, separate control vs UI/command queues, and make Tkinter Stop/New Session non-blocking with O(1) Treeview eviction.
 - [ ] **Phase 4: Capture Completeness, Cleanup & Honest Config** - Fix Shadow DOM serialization, persist real downloads to disk, close frame/nav memory leaks, add bounded CDP-only reconciliation, validate `DevToolsActivePort`, and audit/document `AppConfig` flags.
 - [ ] **Phase 5: Full Quality Gate, Dependency Pinning, CI & Docs** - Complete the `recorder_tests/` regression suite and retire `run_all.bat`, pin Playwright runtime/dev manifests, enable Windows GitHub Actions CI, align `README.md`/`SKILL.md`, and bundle Cookie-Editor GPL-3.0 notices.
@@ -60,7 +60,10 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
   - **Spike needed (`P3`, `P4`):** Empirically verify in Playwright `1.65.2` that (a) `route_web_socket` blocks both `ws://` and `wss://` across pages, iframes, and workers with zero TCP packets hitting a local server, (b) `route.fulfill()` works for mocked `https://` with `ignore_https_errors=False`, (c) SPA `navigator.serviceWorker.register()` behavior under `service_workers="block"` is handled cleanly, and (d) the exact response header normalization policy for `_candidates_interchangeable()` is finalized.
 **Notes**:
   - Intentionally update conflicting existing test assertions (`test_truncated_final_line_tolerated` for `RPL-06` and `test_candidates_interchangeable_helper` for `RPL-04`) in the same plan that lands those behavior changes.
-**Plans**: TBD
+**Plans**: 3/3 plans complete
+- [x] 02-01-PLAN.md — Loader containment, `schema_version` validation, EOF/blank-line handling & single-pass streaming (`SAF-06`, `RPL-06`, `RPL-07`)
+- [x] 02-02-PLAN.md — Matcher binary/header identity, failure groups, two-phase dispatch & `SequenceCoordinator.notify()` (`RPL-02`, `RPL-04`, `RPL-05`)
+- [x] 02-03-PLAN.md — Strict offline isolation (`service_workers="block"`, `route_web_socket`, `ignore_https_errors=False`), honest `PASS`/`PARTIAL`/`FAIL` verdicts & live HTTP+WS+SW tests (`RPL-01`, `RPL-03`)
 
 ### Phase 3: Async Persistence, Resource Bounds & Non-Blocking UX
 **Goal**: Recording stays responsive under heavy traffic and long sessions with bounded RAM and queue usage, disk I/O off the lock and Playwright hot path, and a Tkinter UI that never freezes on Stop or New Session.
@@ -105,7 +108,7 @@ Hardening Browser Recorder and its offline Strict Mock Mode replay engine to rem
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Capture Contract, Lifecycle & Test Bootstrap | 4/4 | Complete    | 2026-12-23 |
-| 2. Replay Truthfulness, Strict Isolation & Path Safety | 0/TBD | Not started | - |
+| 2. Replay Truthfulness, Strict Isolation & Path Safety | 3/3 | Complete    | 2026-12-23 |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0/TBD | Not started | - |
 | 4. Capture Completeness, Cleanup & Honest Config | 0/TBD | Not started | - |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0/TBD | Not started | - |

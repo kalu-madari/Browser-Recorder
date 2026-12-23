@@ -1,19 +1,19 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 2
-current_phase_name: Replay Truthfulness, Strict Isolation & Path Safety
-status: planning
-stopped_at: Phase 01 complete, ready to plan Phase 2
-last_updated: "2026-12-23T05:55:40.496Z"
+current_phase: 3
+current_phase_name: Async Persistence, Resource Bounds & Non-Blocking UX
+status: executing
+stopped_at: Phase 02 complete, ready to plan Phase 3
+last_updated: "2026-12-23T09:22:58.197Z"
 last_activity: 2026-12-23
-last_activity_desc: Phase 01 complete, transitioned to Phase 2
-state_head: ed21365a00e3184c4ca9f7292bfe5f5c055b03e0
+last_activity_desc: Phase 02 complete, transitioned to Phase 3
+state_head: 709108a5bae5889ac4f3c9f6946ecb45a48bd14c
 progress:
   total_phases: 5
-  completed_phases: 1
-  total_plans: 4
-  completed_plans: 4
-  percent: 20
+  completed_phases: 2
+  total_plans: 10
+  completed_plans: 7
+  percent: 40
 ---
 
 # Project State
@@ -27,12 +27,12 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 
 ## Current Position
 
-Phase: 2 — Replay Truthfulness, Strict Isolation & Path Safety
+Phase: 3 (Async Persistence, Resource Bounds & Non-Blocking UX) — READY TO EXECUTE
 Plan: Not started
-Status: Ready to plan
-Last activity: 2026-12-23 — Phase 01 complete, transitioned to Phase 2
+Status: Ready to execute
+Last activity: 2026-12-23 — Phase 02 complete, transitioned to Phase 3
 
-Progress: [██░░░░░░░░] 20%
+Progress: [████░░░░░░] 40%
 
 ## Performance Metrics
 
@@ -46,7 +46,7 @@ Progress: [██░░░░░░░░] 20%
 | Phase | Plans | Total | Completed |
 |-------|-------|-------|-----------|
 | 1. Capture Contract, Lifecycle & Test Bootstrap | 0 | - | - |
-| 2. Replay Truthfulness, Strict Isolation & Path Safety | 0 | - | - |
+| 2. Replay Truthfulness, Strict Isolation & Path Safety | 3 | - | 3 |
 | 3. Async Persistence, Resource Bounds & Non-Blocking UX | 0 | - | - |
 | 4. Capture Completeness, Cleanup & Honest Config | 0 | - | - |
 | 5. Full Quality Gate, Dependency Pinning, CI & Docs | 0 | - | - |
@@ -82,6 +82,9 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Phase 01]: Kept frame_registry.map_frame() pre-gate before can_admit_new() in BrowserManager._handle_navigation_event so IDLE tabs retain CDP frameId mappings
 - [Phase 01]: Preserved all uncommitted main_chrome, no_defaults=True, recorded_hosts, mode-selector, and debug-banner WIP hunks across browser_manager.py, record_cli.py, and gui.py
 - [Phase 01]: Wrapped StorageManager initialization in record_cli.py with except OSError returning exit code 3 and mirrored explicit AppConfig onto config.config until Phase 4 (REC-13)
+- [Phase 02]: Empirical Playwright 1.65.2 discovery — blob: Web Worker ws/wss connections bypassed context.route_web_socket() under default Chromium args; added strict-mode --proxy-server=http://127.0.0.1:1 --proxy-bypass-list=<-loopback> plus page.on("websocket", ...) fallback listener, achieving tcp_connections=0 across all 6 page/iframe/worker WS/WSS channels
+- [Phase 02]: Empirical Playwright 1.65.2 discovery — mocked https:// route.fulfill() succeeds with ignore_https_errors=False, and navigator.serviceWorker.register('/sw.js') under service_workers="block" resolves to undefined (console warning, tcp_connections=0)
+- [Phase 02]: Removed `or self.warnings` from non-strict PARTIAL verdict check so non-degrading legacy v1 schema_warning yields PASS in both strict and non-strict modes; replay_cli.py exits 0 strictly on PASS (1 on PARTIAL/FAIL, 2 on bad dir)
 
 ### Pending Todos
 
@@ -100,6 +103,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-23T05:51:48.374Z
-Stopped at: Phase 01 complete, ready to plan Phase 2
+Last session: 2026-12-23T09:07:12.000Z
+Stopped at: Phase 02 complete, ready to plan Phase 3
 Resume file: None
