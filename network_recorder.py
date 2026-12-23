@@ -1534,7 +1534,7 @@ class NetworkRecorder:
                 success=False,
                 document_request_sequence=txn.sequence,
                 dom_snapshot_id=None,
-                error=request.failure,
+                error=failure_reason,
             )
             if self.storage:
                 self.storage.save_navigation_record(nav_record)
