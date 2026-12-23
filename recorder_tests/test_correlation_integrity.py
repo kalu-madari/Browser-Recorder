@@ -507,3 +507,113 @@ class TestFailureGroupsAndPostDataSha256:
         rows = _read_manifest(storage)
         assert len(rows) == 1
         assert rows[0]["id"] == first_cdp_id
+
+    def test_handle_request_finished_path3_saves_binary_post_data_buffer(
+        self, isolated_capture_dir, gui_queue
+    ):
+        recorder, storage, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        raw_payload = b"\x00\x03finished-bin\xfd\xff"
+
+        req = FakeRequest(
+            "pw-fin-bin",
+            "http://ex.com/fin-upload",
+            method="POST",
+            frame=frame,
+            post_data=None,
+            post_data_buffer=raw_payload,
+        )
+        req._response = FakeResponse(req, body=b"ok")
+        recorder.handle_request_finished(req)
+
+        rows = _read_manifest(storage)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["correlation_state"] == "PLAYWRIGHT_ONLY"
+        assert row["post_data_sha256"] == hashlib.sha256(raw_payload).hexdigest()
+        assert row["post_data_file"] is not None
+        with open(os.path.join(storage.capture_dir, row["post_data_file"]), "rb") as fh:
+            assert fh.read() == raw_payload
+
+    def test_path2_fallback_preserves_body_without_orphans(
+        self, isolated_capture_dir, gui_queue
+    ):
+        # Case A: handle_request_finished Path 2 with pw_rec is None
+        rec1, st1, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        page = FakePage("page-001")
+        frame = FakeFrame("f1", page)
+        raw_fin = b"\x01\x02path2-fin\xff"
+        rec1.attach_cdp_request("http://ex.com/p2-fin", "POST", "cdp-p2-fin", {}, {"frameId": "F1"}, "page-001")
+        rec1.attach_cdp_response({"requestId": "cdp-p2-fin", "response": {"timing": _same_cdp_timing()}})
+        req_fin = FakeRequest(
+            "pw-p2-fin",
+            "http://ex.com/p2-fin",
+            method="POST",
+            frame=frame,
+            timing=_same_pw_timing(),
+            post_data=None,
+            post_data_buffer=raw_fin,
+        )
+        req_fin._response = FakeResponse(req_fin, body=b"done")
+        rec1.handle_request_finished(req_fin)
+
+        rows1 = _read_manifest(st1)
+        assert len(rows1) == 1
+        assert rows1[0]["correlation_state"] == "CDP_CORRELATED"
+        assert rows1[0]["post_data_sha256"] == hashlib.sha256(raw_fin).hexdigest()
+        assert rows1[0]["post_data_file"] is not None
+        assert os.listdir(os.path.join(st1.capture_dir, "request_bodies")) == [
+            os.path.basename(rows1[0]["post_data_file"])
+        ]
+
+        # Case B: handle_request_failed Path 2 with pw_rec is None
+        rec2, st2, _ = _make_recorder(isolated_capture_dir, gui_queue)
+        raw_fail = b"\x03\x04path2-fail\xfe"
+        rec2.attach_cdp_request("http://ex.com/p2-fail", "POST", "cdp-p2-fail", {}, {"frameId": "F1"}, "page-001")
+        rec2.attach_cdp_response({"requestId": "cdp-p2-fail", "response": {"timing": _same_cdp_timing()}})
+        req_fail = FakeRequest(
+            "pw-p2-fail",
+            "http://ex.com/p2-fail",
+            method="POST",
+            frame=frame,
+            timing=_same_pw_timing(),
+            failure="net::ERR_FAILED",
+            post_data=None,
+            post_data_buffer=raw_fail,
+        )
+        rec2.handle_request_failed(req_fail)
+
+        rows2 = _read_manifest(st2)
+        assert len(rows2) == 1
+        assert rows2[0]["correlation_state"] == "FAILED_CORRELATED"
+        assert rows2[0]["post_data_sha256"] == hashlib.sha256(raw_fail).hexdigest()
+        assert rows2[0]["post_data_file"] is not None
+        assert os.listdir(os.path.join(st2.capture_dir, "request_bodies")) == [
+            os.path.basename(rows2[0]["post_data_file"])
+        ]
+
+        # Case C: seal_and_flush() racing before Lock #2 writes NO orphan body file
+        rec3, st3, _ = _make_recorder(isolated_capture_dir, gui_queue)
+
+        class _SealOnBufferReq(FakeRequest):
+            @property
+            def post_data_buffer(self):
+                rec3.seal_and_flush()
+                return b"\x05\x06never-persist"
+
+            @post_data_buffer.setter
+            def post_data_buffer(self, _value):
+                pass
+
+        req_race = _SealOnBufferReq(
+            "pw-race-fail",
+            "http://ex.com/race-fail",
+            method="POST",
+            frame=frame,
+            failure="net::ERR_FAILED",
+        )
+        rec3.handle_request_failed(req_race)
+        assert _read_manifest(st3) == []
+        req_bodies_dir = os.path.join(st3.capture_dir, "request_bodies")
+        assert not os.path.exists(req_bodies_dir) or os.listdir(req_bodies_dir) == []

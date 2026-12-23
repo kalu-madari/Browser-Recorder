@@ -688,6 +688,27 @@ class NetworkRecorder:
         earliest.paired = True
         return (earliest.failure_group_id, True)
 
+    def _persist_fallback_request_body(
+        self,
+        txn: TransactionState,
+        pw_id: str,
+        raw_post: Optional[bytes],
+    ) -> None:
+        """Persist raw binary fallback POST body off-lock only after txn admission."""
+        if (
+            self.cfg.save_request_bodies
+            and not txn.post_data
+            and not txn.post_data_file
+            and raw_post
+            and self.storage
+        ):
+            try:
+                res = self.storage.save_request_body(pw_id, raw_post)
+                if res and res.ok:
+                    txn.post_data_file = res.path
+            except Exception as e:
+                logger.error(f"Request body save error: {e}")
+
     def _finalize_response_body(self, txn: TransactionState, response_obj) -> None:
         """Read and persist a transaction's response body strictly off-lock."""
         if not self.cfg.save_response_bodies:
@@ -1069,6 +1090,7 @@ class NetworkRecorder:
         fallback_resource_type = "other"
         fallback_post_data: Optional[str] = None
         fallback_post_data_sha256: Optional[str] = None
+        raw_post: Optional[bytes] = None
         if need_pw_fallback:
             fallback_headers = dict(request.headers)
             fallback_frame_url = req_frame.url if req_frame else ""
@@ -1085,6 +1107,7 @@ class NetworkRecorder:
 
         txn: Optional[TransactionState] = None
         response_obj_for_body: Any = None
+        used_fallback_body = False
         is_ambiguous = False
         ambiguous_candidates: Optional[List[int]] = None
 
@@ -1127,6 +1150,9 @@ class NetworkRecorder:
                             merged_headers = dict(cdp_rec.request_headers)
                             if pw_rec:
                                 merged_headers.update(pw_rec.request_headers)
+                            else:
+                                merged_headers.update(fallback_headers)
+                                used_fallback_body = True
 
                             txn = TransactionState(
                                 id=cdp_rec.request_id,
@@ -1138,11 +1164,11 @@ class NetworkRecorder:
                                 resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
                                 page_id=cdp_rec.page_id,
                                 frame_id=cdp_rec.frame_id,
-                                frame_url=pw_rec.frame_url if pw_rec else "",
+                                frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
                                 initiator=cdp_rec.initiator,
-                                post_data=pw_rec.post_data if pw_rec else None,
+                                post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
-                                post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                                post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
                                 request_cookies=pw_rec.request_cookies if pw_rec else [],
                                 correlation_state="CDP_CORRELATED",
                                 schema_version=SCHEMA_VERSION,
@@ -1189,6 +1215,7 @@ class NetworkRecorder:
                     frame_url = fallback_frame_url
                     resource_type = fallback_resource_type
                     req_time = ts
+                    used_fallback_body = True
 
                 txn = TransactionState(
                     id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
@@ -1226,6 +1253,9 @@ class NetworkRecorder:
 
         if txn is None:
             return
+
+        if used_fallback_body:
+            self._persist_fallback_request_body(txn, pw_id, raw_post)
 
         # Shared off-lock response lookup and body finalization for Path 1, Path 2, and Path 3
         if response_obj_for_body is None and txn.body_status == BodyStatus.PENDING.value:
@@ -1287,8 +1317,8 @@ class NetworkRecorder:
         fallback_frame_url = ""
         fallback_resource_type = "other"
         fallback_post_data: Optional[str] = None
-        fallback_post_data_file: Optional[str] = None
         fallback_post_data_sha256: Optional[str] = None
+        raw_post: Optional[bytes] = None
         if need_pw_fallback:
             fallback_headers = dict(request.headers)
             fallback_frame_url = req_frame.url if req_frame else ""
@@ -1299,23 +1329,12 @@ class NetworkRecorder:
                 except Exception:
                     pass
             raw_post = _extract_post_data_bytes(request, fallback_post_data)
-            if (
-                self.cfg.save_request_bodies
-                and not fallback_post_data
-                and raw_post
-                and self.storage
-                and self.can_admit_new()
-            ):
-                try:
-                    res = self.storage.save_request_body(pw_id, raw_post)
-                    fallback_post_data_file = res.path if res and res.ok else None
-                except Exception as e:
-                    logger.error(f"Request body save error on failed request: {e}")
             fallback_post_data_sha256 = (
                 hashlib.sha256(raw_post).hexdigest() if raw_post else None
             )
 
         txn: Optional[TransactionState] = None
+        used_fallback_body = False
         is_ambiguous = False
         ambiguous_candidates: Optional[List[int]] = None
 
@@ -1357,6 +1376,9 @@ class NetworkRecorder:
                             merged_headers = dict(cdp_rec.request_headers)
                             if pw_rec:
                                 merged_headers.update(pw_rec.request_headers)
+                            else:
+                                merged_headers.update(fallback_headers)
+                                used_fallback_body = True
                             txn = TransactionState(
                                 id=cdp_rec.request_id,
                                 sequence=cdp_rec.sequence,
@@ -1367,11 +1389,11 @@ class NetworkRecorder:
                                 resource_type=pw_rec.resource_type if pw_rec else cdp_rec.resource_type,
                                 page_id=cdp_rec.page_id,
                                 frame_id=cdp_rec.frame_id,
-                                frame_url=pw_rec.frame_url if pw_rec else "",
+                                frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
                                 initiator=cdp_rec.initiator,
-                                post_data=pw_rec.post_data if pw_rec else None,
+                                post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
-                                post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                                post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
                                 request_cookies=pw_rec.request_cookies if pw_rec else [],
                                 correlation_state="CDP_CORRELATED",
                                 schema_version=SCHEMA_VERSION,
@@ -1410,6 +1432,7 @@ class NetworkRecorder:
                         collision_candidates=ambiguous_candidates if is_ambiguous else None,
                     )
                 else:
+                    used_fallback_body = True
                     txn = TransactionState(
                         id=pw_id if str(pw_id).startswith("pw-") else f"pw-{pw_id}",
                         sequence=seq,
@@ -1422,7 +1445,7 @@ class NetworkRecorder:
                         frame_id=self.frame_registry.get_cdp_frame_id(req_frame) if req_frame else "unknown",
                         frame_url=fallback_frame_url,
                         post_data=fallback_post_data,
-                        post_data_file=fallback_post_data_file,
+                        post_data_file=None,
                         post_data_sha256=fallback_post_data_sha256,
                         correlation_state=corr_state,
                         schema_version=SCHEMA_VERSION,
@@ -1442,6 +1465,9 @@ class NetworkRecorder:
 
         if txn is None:
             return
+
+        if used_fallback_body:
+            self._persist_fallback_request_body(txn, pw_id, raw_post)
 
         txn.completed = True
         txn.completion_time = ts
