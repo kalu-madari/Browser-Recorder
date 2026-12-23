@@ -81,6 +81,123 @@ def _cookie_matches_hosts(cookie_domain: str, hosts: set) -> bool:
     return False
 
 
+# Shared DOM serializer injected via add_init_script (gated on enable_dom_snapshots)
+# and reused inline as a fallback in capture_frame_dom() for pre-existing tabs.
+# NOTE: Captures OPEN shadow roots only as <template shadowrootmode="open">.
+# Closed shadow roots return node.shadowRoot === null and are explicitly unavailable;
+# we do NOT monkey-patch attachShadow here to expose closed shadow trees.
+DOM_SERIALIZER_JS = """(() => {
+    const VOID_ELEMENTS = new Set([
+        'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
+        'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'
+    ]);
+    const RAW_TEXT_ELEMENTS = new Set([
+        'script', 'style', 'xmp', 'iframe', 'noembed',
+        'noframes', 'noscript', 'plaintext'
+    ]);
+
+    function escapeText(s) {
+        return String(s)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    function escapeAttr(s) {
+        return String(s)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+    }
+
+    function serializeDoctype() {
+        const dt = document.doctype;
+        if (!dt || !dt.name) return '';
+        let out = '<!DOCTYPE ' + dt.name;
+        if (dt.publicId) {
+            out += ' PUBLIC "' + dt.publicId + '"';
+            if (dt.systemId) out += ' "' + dt.systemId + '"';
+        } else if (dt.systemId) {
+            out += ' SYSTEM "' + dt.systemId + '"';
+        }
+        return out + '>';
+    }
+
+    function serializeNode(node, inRawText) {
+        if (!node) return '';
+        if (node.nodeType === Node.TEXT_NODE) {
+            const val = node.nodeValue === null ? '' : String(node.nodeValue);
+            return inRawText ? val : escapeText(val);
+        }
+        if (node.nodeType === Node.COMMENT_NODE) {
+            return '<!--' + (node.nodeValue === null ? '' : String(node.nodeValue)) + '-->';
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+        const tag = node.tagName.toLowerCase();
+        const isInput = tag === 'input';
+        const isOption = tag === 'option';
+        const inputType = isInput ? String(node.type || '').toLowerCase() : '';
+        const isCheckable = isInput && (inputType === 'checkbox' || inputType === 'radio');
+
+        let html = '<' + tag;
+        if (node.attributes) {
+            for (const attr of node.attributes) {
+                const attrLower = attr.name.toLowerCase();
+                if (isCheckable && attrLower === 'checked') continue;
+                if (isInput && !isCheckable && attrLower === 'value') continue;
+                if (isOption && attrLower === 'selected') continue;
+                html += ' ' + attr.name + '="' + escapeAttr(String(attr.value)) + '"';
+            }
+        }
+        // Emit live form state without mutating the live DOM (unredacted per data policy,
+        // including input[type="password"]).
+        if (isCheckable) {
+            if (node.checked) html += ' checked';
+        } else if (isInput) {
+            html += ' value="' + escapeAttr(String(node.value)) + '"';
+        } else if (isOption) {
+            if (node.selected) html += ' selected';
+        }
+        html += '>';
+
+        if (VOID_ELEMENTS.has(tag)) return html;
+
+        // Open shadow roots only (closed shadow roots return null and are unavailable).
+        if (node.shadowRoot) {
+            html += '<template shadowrootmode="open">';
+            for (const child of node.shadowRoot.childNodes) {
+                html += serializeNode(child, false);
+            }
+            html += '</template>';
+        }
+
+        if (tag === 'template' && node.content) {
+            for (const child of node.content.childNodes) {
+                html += serializeNode(child, false);
+            }
+        } else if (tag === 'textarea') {
+            html += escapeText(String(node.value));
+        } else {
+            const childInRawText = RAW_TEXT_ELEMENTS.has(tag);
+            for (const child of node.childNodes) {
+                html += serializeNode(child, childInRawText);
+            }
+        }
+
+        html += '</' + tag + '>';
+        return html;
+    }
+
+    window.__recorder_serializeDOM = function() {
+        if (!document.documentElement) return '';
+        return serializeDoctype() + serializeNode(document.documentElement, false);
+    };
+})();
+"""
+
+
 _TERMINAL_CONTROL_STATES = (
     "ERROR",
     "CLOSED",
@@ -413,6 +530,9 @@ class BrowserManager(threading.Thread):
                     if getattr(config, 'enable_stealth_mode', False) and Stealth:
                         Stealth().apply_stealth_sync(self.context)
                 
+                if self.cfg.enable_dom_snapshots:
+                    self.context.add_init_script(DOM_SERIALIZER_JS)
+
                 if config.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
                     self.context.expose_binding("record_mutation", self._on_mutation)
@@ -516,37 +636,7 @@ class BrowserManager(threading.Thread):
         observeMutations(document);
     }
 
-    // 4. Custom DOM Serializer for Shadow DOM (Declarative Shadow DOM format)
-    window.__recorder_serializeDOM = function() {
-        function serializeNode(node) {
-            if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
-            if (node.nodeType === Node.COMMENT_NODE) return '<!--' + node.nodeValue + '-->';
-            if (node.nodeType !== Node.ELEMENT_NODE) return '';
-
-            let html = '<' + node.tagName.toLowerCase();
-            for (let attr of node.attributes) {
-                html += ' ' + attr.name + '="' + attr.value.replace(/"/g, '&quot;') + '"';
-            }
-            html += '>';
-
-            if (node.shadowRoot) {
-                html += '<template shadowrootmode="' + node.shadowRoot.mode + '">';
-                for (let child of node.shadowRoot.childNodes) {
-                    html += serializeNode(child);
-                }
-                html += '</template>';
-            }
-
-            for (let child of node.childNodes) {
-                html += serializeNode(child);
-            }
-            html += '</' + node.tagName.toLowerCase() + '>';
-            return html;
-        }
-        return serializeNode(document.documentElement);
-    };
-
-    // 5. Interaction Tracking (Fixed)
+    // 4. Interaction Tracking (Fixed)
     const eventsToCapture = ['click', 'dblclick', 'mousedown', 'mouseup', 'keydown', 'keyup', 'input', 'change', 'submit', 'scroll', 'focus', 'blur', 'copy', 'cut', 'paste'];
 
     function getCssSelector(el) {
@@ -1036,28 +1126,16 @@ class BrowserManager(threading.Thread):
         if frame_url.startswith(("chrome://", "chrome-extension://", "devtools://", "edge://")):
             return
         try:
-            # Sync values onto an off-DOM clone so outerHTML captures them without mutating the live page
-            sync_js = """(() => {
-                if (!document.documentElement) return '';
-                const clone = document.documentElement.cloneNode(true);
-                try {
-                    const liveEls = document.querySelectorAll('input, textarea, select');
-                    const cloneEls = clone.querySelectorAll('input, textarea, select');
-                    for (let i = 0; i < liveEls.length && i < cloneEls.length; i++) {
-                        const live = liveEls[i];
-                        const c = cloneEls[i];
-                        if (live.type === 'checkbox' || live.type === 'radio') {
-                            if (live.checked) c.setAttribute('checked', 'checked');
-                            else c.removeAttribute('checked');
-                        } else {
-                            c.setAttribute('value', live.value);
-                        }
-                    }
-                } catch(e) {}
-                return clone.outerHTML;
-            })()"""
+            eval_js = (
+                "(() => {\n"
+                "    if (typeof window.__recorder_serializeDOM !== 'function') {\n"
+                f"{DOM_SERIALIZER_JS}\n"
+                "    }\n"
+                "    return window.__recorder_serializeDOM();\n"
+                "})()"
+            )
             eval_start = time.monotonic()
-            html = frame.evaluate(sync_js)
+            html = frame.evaluate(eval_js)
             eval_elapsed = time.monotonic() - eval_start
             if eval_elapsed >= 2.0:
                 logger.warning(
