@@ -1,0 +1,38 @@
+{
+  "contract": "1.0.0",
+  "flavor": "core",
+  "milestone": null,
+  "phases": [
+    {
+      "number": "1",
+      "name": "Capture Contract, Lifecycle & Test Bootstrap",
+      "status": "complete"
+    },
+    {
+      "number": "2",
+      "name": "Replay Truthfulness, Strict Isolation & Path Safety",
+      "status": "complete"
+    },
+    {
+      "number": "3",
+      "name": "Async Persistence, Resource Bounds & Non-Blocking UX",
+      "status": "complete"
+    },
+    {
+      "number": "4",
+      "name": "Capture Completeness, Cleanup & Honest Config",
+      "status": "complete"
+    },
+    {
+      "number": "5",
+      "name": "Full Quality Gate, Dependency Pinning, CI & Docs",
+      "status": "complete"
+    }
+  ],
+  "next": {
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
+  },
+  "updated_at": "2026-12-23T13:56:25.850Z"
+}
