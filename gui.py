@@ -398,8 +398,20 @@ class AppGUI:
             self.lbl_stats.config(text=txt)
 
     def on_closing(self):
-        self.stop_recording()
-        if self.browser_manager and self.browser_manager.is_alive():
+        if self.recorder is not None:
+            res = finalize_capture_session(
+                self.recorder,
+                self.browser_manager,
+                self.storage,
+                stop_browser=True,
+                join_timeout=1.0,
+            )
+            if not res.ok:
+                logger.error(
+                    "Storage finalization failed on close: %s",
+                    "; ".join(res.storage_errors),
+                )
+        elif self.browser_manager and self.browser_manager.is_alive():
             self.browser_manager.stop()
             self.browser_manager.join(timeout=1.0)
         self.root.destroy()
