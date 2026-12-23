@@ -1,11 +1,11 @@
 ---
 phase: 01
 source: 01-REVIEW.md
-updated: 2026-12-23T06:17:30Z
-open: 10
-fixed: 10
+updated: 2026-12-23T06:23:30Z
+open: 0
+fixed: 19
 skipped: 0
-deferred: 0
+deferred: 1
 total: 20
 ---
 
@@ -25,13 +25,13 @@ Tracks triage status for every finding reported in [01-REVIEW.md](01-REVIEW.md).
 | WR-07 | warning | fixed | 01-REVIEW-FIX.md (`efa54ec`): Key `dom_sequence` by sanitized page and frame IDs |
 | WR-08 | warning | fixed | 01-REVIEW-FIX.md (`f84a9af`): Strip trailing dots and spaces after truncation |
 | WR-09 | warning | fixed | 01-REVIEW-FIX.md (`dd077b9`): Catch `OSError` from `StorageManager` and preserve browser errors |
-| IN-01 | info | open | 01-REVIEW.md: `record_cli.py` sets `extension_path=None` against `str` annotation (`record_cli.py:75, 84`) |
-| IN-02 | info | open | 01-REVIEW.md: `record_cli.py` omits `storage_errors` on stderr when `browser_failed` is `True` (`record_cli.py:182-190`) |
-| IN-03 | info | open | 01-REVIEW.md: Double-counting of `fingerprint_collisions` (`network_recorder.py:625, 807`) |
-| IN-04 | info | open | 01-REVIEW.md: `handle_request_failed()` Path 3 skips saving binary `post_data_buffer` (`network_recorder.py:1324-1330`) |
-| IN-05 | info | open | 01-REVIEW.md: Unsynchronized snapshot of `self.recorder.recorded_hosts` (`browser_manager.py:517`) |
-| IN-06 | info | open | 01-REVIEW.md: Remaining global `config` singleton reads in `browser_manager.py` (deferred to Phase 4 / REC-13) |
-| IN-07 | info | open | 01-REVIEW.md: Summary write error omitted from `session.json` (`storage.py:754-760`) |
-| IN-08 | info | open | 01-REVIEW.md: Duplicate `handle_response()` calls for already-correlated `pw_id` (`network_recorder.py:887-995`) |
-| IN-09 | info | open | 01-REVIEW.md: Unguarded `int(record.snapshot_id)` in `save_dom_snapshot()` (`storage.py:213`) |
-| IN-10 | info | open | 01-REVIEW.md: `gui.py` reads `storage.stats` unlocked and runs `stop_recording()` drain on UI thread (`gui.py:212-218, 349-355`) |
+| IN-01 | info | fixed | 01-REVIEW-FIX.md (`e6c353b`): Use empty string for `extension_path` in `record_cli.py` |
+| IN-02 | info | fixed | 01-REVIEW-FIX.md (`7f73a55`): Print `storage_errors` to stderr on browser failure |
+| IN-03 | info | fixed | 01-REVIEW-FIX.md (`9c50c05`): Split `fp_duplicate_registrations` from `fingerprint_collisions` |
+| IN-04 | info | fixed | 01-REVIEW-FIX.md (`dbc6fad`): Save binary `post_data_buffer` in `handle_request_failed()` fallback |
+| IN-05 | info | fixed | 01-REVIEW-FIX.md (`9a36e5f`): Snapshot `recorder.recorded_hosts` under `recorder.lock` |
+| IN-06 | info | deferred | 01-REVIEW-FIX.md (skipped): Remaining global `config` singleton reads in `browser_manager.py` — deferred to Phase 4 (`REC-13`) |
+| IN-07 | info | fixed | 01-REVIEW-FIX.md (`e2725f8`): Write session summary before `session.json` in `finalize()` |
+| IN-08 | info | fixed | 01-REVIEW-FIX.md (`9d8be7a`): Ignore duplicate `handle_response()` for already-correlated `pw_id` |
+| IN-09 | info | fixed | 01-REVIEW-FIX.md (`6631533`): Guard `int(snapshot_id)` in `save_dom_snapshot()` |
+| IN-10 | info | fixed | 01-REVIEW-FIX.md (`0b9124c`): Snapshot `storage.stats` under `storage.lock` in `gui.update_stats` (off-UI-thread drain deferred) |
