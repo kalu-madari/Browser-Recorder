@@ -1,6 +1,40 @@
 import mimetypes
-from urllib.parse import urlparse
 import os
+import re
+from typing import Optional
+from urllib.parse import urlparse
+
+
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,9}$")
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _sanitize_extension(ext: Optional[str]) -> Optional[str]:
+    if not ext or not isinstance(ext, str):
+        return None
+    # Intentionally do NOT call .strip() so whitespace/CRLF suffixes are rejected.
+    cleaned = ext.lower()
+    if _SAFE_EXT_RE.fullmatch(cleaned):
+        return cleaned
+    return None
+
+
+def sanitize_filename_component(value: str, fallback: str = "item", max_len: int = 80) -> str:
+    if not isinstance(value, str):
+        return fallback
+    cleaned = value.strip(" .")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", cleaned)
+    cleaned = cleaned.strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned[:max_len]
 
 def determine_extension(url: str, content_type: str, resource_type: str) -> str:
     if content_type:
@@ -46,17 +80,17 @@ def determine_extension(url: str, content_type: str, resource_type: str) -> str:
         ext = mimetypes.guess_extension(mime)
         if ext:
             if ext == '.jpe':
-                return '.jpg'
-            return ext
+                ext = '.jpg'
+            safe_ext = _sanitize_extension(ext)
+            if safe_ext:
+                return safe_ext
             
     parsed = urlparse(url)
     path = parsed.path
-    ext = os.path.splitext(path)[1].lower()
-    
-    if ext and 1 < len(ext) <= 10 and ext.startswith("."):
-        clean_ext = ext.split('?')[0].split('#')[0]
-        if clean_ext:
-            return clean_ext
+    raw_ext = os.path.splitext(path)[1]
+    safe_ext = _sanitize_extension(raw_ext)
+    if safe_ext:
+        return safe_ext
             
     if resource_type == 'document': return '.html'
     if resource_type == 'script': return '.js'
