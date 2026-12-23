@@ -1,3 +1,5 @@
+import base64
+import copy
 import os
 import queue
 import logging
@@ -21,6 +23,7 @@ from models import (
     SCHEMA_VERSION,
     SessionFinalizeResult,
 )
+from persistence_worker import PersistenceWorker, SubmitResult, WriteTask
 from resource_classifier import determine_extension
 from storage import StorageManager
 from config import AppConfig, config
@@ -50,6 +53,7 @@ class PendingCDPRecord:
     request_time: str
     fp: Optional[str] = None
     loader_id: Optional[str] = None
+    encoded_data_length: Optional[int] = None
 @dataclass
 class PendingPWRecord:
     """
@@ -74,6 +78,8 @@ class PendingPWRecord:
     request_obj: Any     # the Playwright Request object, for body reads in fallback
 
     post_data_sha256: Optional[str] = None
+    post_data_truncated: bool = False
+    request_body_status: Optional[str] = None
     collision_candidates: Optional[List[int]] = None
     pending_response_obj: Any = None
     pending_response_status: Optional[int] = None
@@ -109,6 +115,172 @@ def _should_expect_body(method: str, status: Optional[int]) -> bool:
     if 100 <= status < 200:
         return False
     return True
+
+
+def _parse_content_length(headers: Dict[str, str]) -> Optional[int]:
+    """Parse Content-Length case-insensitively, returning max valid non-negative int.
+
+    Returns 0 for ``Content-Length: 0`` (never None) and ignores malformed or
+    negative values.
+    """
+    if not headers:
+        return None
+    valid: List[int] = []
+    for key, raw_val in headers.items():
+        if str(key).lower() != "content-length" or raw_val is None:
+            continue
+        for part in str(raw_val).split(","):
+            s = part.strip()
+            if not s or s.startswith(("+", "-")):
+                continue
+            try:
+                val = int(s)
+            except (ValueError, TypeError):
+                continue
+            if val >= 0:
+                valid.append(val)
+    return max(valid) if valid else None
+
+
+def _read_bounded_request_body(
+    request,
+    cfg: AppConfig,
+) -> Tuple[Optional[str], Optional[bytes], Optional[str], bool]:
+    """Read request body bounded by cfg.max_request_body_size.
+
+    Returns (post_data_text, raw_post_bytes, post_data_sha256, truncated).
+    Never hashes a truncated or oversized body.
+    """
+    max_bytes = int(cfg.max_request_body_size)
+    raw_post_bytes: Optional[bytes] = None
+    post_data: Optional[str] = None
+    req_url = getattr(request, "url", "")
+
+    try:
+        buf = request.post_data_buffer
+        if buf:
+            raw_post_bytes = bytes(buf)
+    except Exception:
+        pass
+
+    if raw_post_bytes is not None and len(raw_post_bytes) > max_bytes:
+        logger.warning(
+            "Request body exceeded max_request_body_size (%d > %d) for %s; dropping",
+            len(raw_post_bytes),
+            max_bytes,
+            req_url,
+        )
+        return (None, None, None, True)
+
+    encoded_post_data: Optional[bytes] = None
+    if cfg.save_request_bodies:
+        try:
+            post_data = request.post_data
+        except Exception:
+            post_data = None
+        if post_data:
+            if len(post_data) > max_bytes:
+                logger.warning(
+                    "Request post_data exceeded max_request_body_size (>%d) for %s; dropping",
+                    max_bytes,
+                    req_url,
+                )
+                return (None, None, None, True)
+            encoded_post_data = post_data.encode("utf-8")
+            if len(encoded_post_data) > max_bytes:
+                logger.warning(
+                    "Request post_data exceeded max_request_body_size (%d > %d) for %s; dropping",
+                    len(encoded_post_data),
+                    max_bytes,
+                    req_url,
+                )
+                return (None, None, None, True)
+
+    if raw_post_bytes is None and encoded_post_data:
+        raw_post_bytes = encoded_post_data
+
+    post_data_sha256 = (
+        hashlib.sha256(raw_post_bytes).hexdigest() if raw_post_bytes else None
+    )
+    return (post_data, raw_post_bytes, post_data_sha256, False)
+
+
+def _snapshot_txn(txn: TransactionState) -> TransactionState:
+    """Create an immutable copy of TransactionState safe for worker serialization."""
+    res_copy = (
+        ResourceRecord(
+            file_path=txn.resource.file_path,
+            size=txn.resource.size,
+            sha256=txn.resource.sha256,
+            mime_type=txn.resource.mime_type,
+            extension=txn.resource.extension,
+        )
+        if txn.resource is not None
+        else None
+    )
+    return TransactionState(
+        id=txn.id,
+        sequence=txn.sequence,
+        url=txn.url,
+        method=txn.method,
+        request_headers=dict(txn.request_headers) if txn.request_headers else {},
+        request_time=txn.request_time,
+        resource_type=txn.resource_type,
+        page_id=txn.page_id,
+        frame_id=txn.frame_id,
+        frame_url=txn.frame_url,
+        post_data=txn.post_data,
+        post_data_file=txn.post_data_file,
+        post_data_truncated=txn.post_data_truncated,
+        request_body_status=txn.request_body_status,
+        request_cookies=[
+            dict(c) if isinstance(c, dict) else c for c in (txn.request_cookies or [])
+        ],
+        initiator=copy.deepcopy(txn.initiator) if txn.initiator is not None else None,
+        response_time=txn.response_time,
+        status=txn.status,
+        status_text=txn.status_text,
+        response_headers=dict(txn.response_headers) if txn.response_headers else {},
+        content_type=txn.content_type,
+        resource=res_copy,
+        error=txn.error,
+        completed=txn.completed,
+        completion_time=txn.completion_time,
+        finalized=txn.finalized,
+        correlation_state=txn.correlation_state,
+        schema_version=txn.schema_version,
+        body_status=txn.body_status,
+        failure_group_id=txn.failure_group_id,
+        failure_ambiguity=txn.failure_ambiguity,
+        post_data_sha256=txn.post_data_sha256,
+        collision_candidates=(
+            list(txn.collision_candidates)
+            if txn.collision_candidates is not None
+            else None
+        ),
+    )
+
+
+def _snapshot_ws_state(ws_state: WebSocketState) -> WebSocketState:
+    """Create an O(1) immutable snapshot of WebSocketState with frames=[]."""
+    return WebSocketState(
+        id=ws_state.id,
+        page_id=ws_state.page_id,
+        url=ws_state.url,
+        created_time=ws_state.created_time,
+        handshake_request_headers=dict(ws_state.handshake_request_headers) if ws_state.handshake_request_headers else {},
+        handshake_response_headers=dict(ws_state.handshake_response_headers) if ws_state.handshake_response_headers else {},
+        handshake_status=ws_state.handshake_status,
+        handshake_status_text=ws_state.handshake_status_text,
+        frames=[],
+        frame_count=ws_state.frame_count,
+        total_bytes=ws_state.total_bytes,
+        dropped_frames=ws_state.dropped_frames,
+        closed_time=ws_state.closed_time,
+        close_code=ws_state.close_code,
+        close_reason=ws_state.close_reason,
+        status=ws_state.status,
+    )
 
 
 def _extract_post_data_bytes(request, fallback_post_data: Optional[str] = None) -> Optional[bytes]:
@@ -217,10 +389,11 @@ class NetworkRecorder:
     def __init__(
         self,
         storage: StorageManager,
-        gui_queue: queue.Queue,
+        gui_queue: Optional[queue.Queue] = None,
         cfg: Optional[AppConfig] = None,
         drain_timeout: float = 5.0,
         failure_group_window_sec: float = 2.0,
+        persistence_worker: Optional[PersistenceWorker] = None,
     ):
         self.storage = storage
         self.gui_queue = gui_queue
@@ -233,6 +406,14 @@ class NetworkRecorder:
         self.frame_registry = FrameRegistry()
         self._pw_req_ids: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
         self._pw_id_counter: int = 0
+
+        if persistence_worker is not None:
+            self.persistence_worker: Optional[PersistenceWorker] = persistence_worker
+        elif storage is not None:
+            self.persistence_worker = PersistenceWorker(storage, cfg=self.cfg)
+            self.persistence_worker.start()
+        else:
+            self.persistence_worker = None
 
         # -------------------------------------------------------------------
         # State-machine maps
@@ -266,10 +447,16 @@ class NetworkRecorder:
         self._max_finalized_pw_ids: int = 4096
         self._finalized_pw_ids: Dict[str, None] = {}
 
+        # CDP encodedDataLength keyed by CDP requestId (keeps TransactionState clean)
+        self._cdp_encoded_lengths: Dict[str, int] = {}
+
+        # Sequence numbers with an accepted stage_resource task in flight
+        self._staged_body_seqs: set = set()
+
         # Navigation correlation: CDP loaderId -> sequence number of document request
         self.loader_to_seq: Dict[str, int] = {}
 
-        # WebSocket state (unchanged)
+        # WebSocket state (O(1) per connection — ws_state.frames always stays [])
         self.active_websockets: Dict[str, WebSocketState] = {}
 
         # Recorded hostnames (for scoping exported context cookies)
@@ -277,6 +464,10 @@ class NetworkRecorder:
 
         # Recent failure ring buffer (populated by Task 2 _assign_failure_group)
         self._recent_failures: deque = deque(maxlen=256)
+
+        # Separate oversize WS frame drop counter so worker metrics + oversize don't double-count
+        self._oversize_ws_frames: int = 0
+        self._oversize_response_bodies: int = 0
 
         # -------------------------------------------------------------------
         # Instrumentation counters (readable by tests)
@@ -297,11 +488,75 @@ class NetworkRecorder:
             # Non-zero means multiple CDP requests produced an identical timing fingerprint.
             "fingerprint_collisions": 0,
             "fp_duplicate_registrations": 0,
+            # Phase 3 resource & queue drop counters
+            "dropped_ui_events": 0,
+            "dropped_request_bodies": 0,
+            "dropped_ws_frames": 0,
+            "dropped_bodies": 0,
         }
 
     # -----------------------------------------------------------------------
-    # Lifecycle control
+    # Lifecycle control & worker helpers
     # -----------------------------------------------------------------------
+
+    @property
+    def ui_event_queue(self) -> Optional[queue.Queue]:
+        return self.gui_queue
+
+    @property
+    def dropped_ui_events(self) -> int:
+        with self.lock:
+            return self.counters["dropped_ui_events"]
+
+    def _emit_ui_event(self, event_factory) -> None:
+        """Emit a UI event onto the bounded ui_event_queue (None = zero-alloc null sink)."""
+        q = self.gui_queue
+        if q is None:
+            return
+        ev = event_factory()
+        for attempt in range(2):
+            try:
+                q.put_nowait(ev)
+                return
+            except queue.Full:
+                if attempt == 0:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                with self.lock:
+                    self.counters["dropped_ui_events"] += 1
+
+    def submit_storage_task(
+        self,
+        task: WriteTask,
+        *,
+        block_timeout: Optional[float] = None,
+    ) -> SubmitResult:
+        """Submit a storage write task onto the single-consumer PersistenceWorker."""
+        with self.lock:
+            worker = self.persistence_worker
+            storage = self.storage
+        if worker is None:
+            if storage is not None and task.required:
+                storage.record_write_failure(
+                    f"PersistenceWorker unavailable for task {task.kind}",
+                    path=task.kind,
+                    required=True,
+                )
+            return SubmitResult(accepted=False, reason="CLOSED")
+        return worker.submit(task, block_timeout=block_timeout)
+
+    def flush_persistence(self, timeout: float = 10.0) -> bool:
+        """Flush all previously queued tasks on PersistenceWorker."""
+        with self.lock:
+            worker = self.persistence_worker
+            storage = self.storage
+        if worker is None:
+            if storage is None:
+                return True
+            return storage.flush_handles().ok
+        return worker.flush(timeout=timeout)
 
     @property
     def state(self) -> CaptureState:
@@ -383,11 +638,14 @@ class NetworkRecorder:
             time.sleep(min(0.05, remaining))
 
     def seal_and_flush(self) -> None:
+        tasks_to_submit: List[WriteTask] = []
         with self.lock:
             if self._state == CaptureState.SEALED:
                 return
             self._state = CaptureState.SEALED
             logger.info("Sealing recording. Flushing pending records...")
+            worker = self.persistence_worker
+            storage = self.storage
 
             # Flush in-flight CDP_CORRELATED transactions (requestfinished never arrived)
             for txn in list(self.active_transactions.values()):
@@ -398,8 +656,18 @@ class NetworkRecorder:
                     txn.completed = True
                     txn.completion_time = datetime.now().isoformat()
                     txn.finalized = True
-                    if self.storage:
-                        self.storage.finalize_transaction(txn)
+                    self._staged_body_seqs.discard(txn.sequence)
+                    if storage:
+                        snap = _snapshot_txn(txn)
+                        tasks_to_submit.append(
+                            WriteTask(
+                                kind="finalize_transaction",
+                                payload=snap,
+                                estimated_bytes=1024,
+                                required=True,
+                                seq=snap.sequence,
+                            )
+                        )
             self.active_transactions.clear()
             self.pw_to_active.clear()
 
@@ -410,13 +678,13 @@ class NetworkRecorder:
                     sequence=cdp_rec.sequence,
                     url=cdp_rec.url,
                     method=cdp_rec.method,
-                    request_headers=cdp_rec.request_headers,
+                    request_headers=dict(cdp_rec.request_headers) if cdp_rec.request_headers else {},
                     request_time=cdp_rec.request_time,
                     resource_type=cdp_rec.resource_type,
                     page_id=cdp_rec.page_id,
                     frame_id=cdp_rec.frame_id,
                     frame_url="",
-                    initiator=cdp_rec.initiator,
+                    initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
                     error="INCOMPLETE (CDP-only: no Playwright event observed)",
                     completed=True,
                     completion_time=datetime.now().isoformat(),
@@ -425,8 +693,16 @@ class NetworkRecorder:
                     schema_version=SCHEMA_VERSION,
                     body_status=BodyStatus.UNAVAILABLE.value,
                 )
-                if self.storage:
-                    self.storage.finalize_transaction(txn)
+                if storage:
+                    tasks_to_submit.append(
+                        WriteTask(
+                            kind="finalize_transaction",
+                            payload=txn,
+                            estimated_bytes=1024,
+                            required=True,
+                            seq=txn.sequence,
+                        )
+                    )
             self.pending_cdp.clear()
 
             # Flush remaining Playwright-only orphans (no CDP fingerprint observed)
@@ -437,7 +713,7 @@ class NetworkRecorder:
                     sequence=self.seq_counter,
                     url=pw_rec.url,
                     method=pw_rec.method,
-                    request_headers=pw_rec.request_headers,
+                    request_headers=dict(pw_rec.request_headers) if pw_rec.request_headers else {},
                     request_time=pw_rec.request_time,
                     resource_type=pw_rec.resource_type,
                     page_id=pw_rec.page_id,
@@ -445,8 +721,12 @@ class NetworkRecorder:
                     frame_url=pw_rec.frame_url,
                     post_data=pw_rec.post_data,
                     post_data_file=pw_rec.post_data_file,
+                    post_data_truncated=pw_rec.post_data_truncated,
+                    request_body_status=pw_rec.request_body_status,
                     post_data_sha256=pw_rec.post_data_sha256,
-                    request_cookies=pw_rec.request_cookies,
+                    request_cookies=[
+                        dict(c) if isinstance(c, dict) else c for c in (pw_rec.request_cookies or [])
+                    ],
                     error="INCOMPLETE (Playwright-only: no CDP fingerprint observed)",
                     completed=True,
                     completion_time=datetime.now().isoformat(),
@@ -455,8 +735,16 @@ class NetworkRecorder:
                     schema_version=SCHEMA_VERSION,
                     body_status=BodyStatus.UNAVAILABLE.value,
                 )
-                if self.storage:
-                    self.storage.finalize_transaction(txn)
+                if storage:
+                    tasks_to_submit.append(
+                        WriteTask(
+                            kind="finalize_transaction",
+                            payload=txn,
+                            estimated_bytes=1024,
+                            required=True,
+                            seq=txn.sequence,
+                        )
+                    )
             self.pending_pw.clear()
 
             # Clear per-session caches after flushing; preserve frame_registry (REC-12)
@@ -464,16 +752,53 @@ class NetworkRecorder:
             self.loader_to_seq.clear()
             self.recorded_hosts.clear()
             self._finalized_pw_ids.clear()
+            self._cdp_encoded_lengths.clear()
+            self._staged_body_seqs.clear()
 
-            # Finalize open websockets
+            # Finalize open websockets (immutable snapshots, off-lock submission)
             for ws_id, ws_state in list(self.active_websockets.items()):
                 if ws_state.status == "OPEN":
                     ws_state.status = "OPEN_AT_CAPTURE_END"
-                    if self.storage:
-                        self.storage.write_websocket_state(ws_state)
+                    if storage:
+                        tasks_to_submit.append(
+                            WriteTask(
+                                kind="ws_state",
+                                payload=_snapshot_ws_state(ws_state),
+                                estimated_bytes=512,
+                                required=True,
+                            )
+                        )
             self.active_websockets.clear()
 
-        self.gui_queue.put({"type": "COMPLETED"})
+            dropped_ui = self.counters["dropped_ui_events"]
+            dropped_req = self.counters["dropped_request_bodies"]
+            oversize_ws = self._oversize_ws_frames
+            oversize_bodies = self._oversize_response_bodies
+
+        # Strictly outside self.lock: submit snapshots and drain PersistenceWorker.
+        if worker is not None:
+            for task in tasks_to_submit:
+                worker.submit(task)
+            worker.drain_and_stop(timeout=30.0)
+            if storage is not None:
+                worker_metrics = worker.get_metrics()
+                merged_metrics = dict(worker_metrics)
+                merged_metrics["dropped_ui_events"] = dropped_ui
+                merged_metrics["dropped_request_bodies"] = dropped_req
+                merged_metrics["dropped_bodies"] = (
+                    worker_metrics.get("dropped_bodies", 0) + oversize_bodies
+                )
+                merged_metrics["dropped_ws_frames"] = (
+                    worker_metrics.get("dropped_ws_frames", 0) + oversize_ws
+                )
+                storage.update_runtime_metrics(merged_metrics)
+        elif storage is not None:
+            storage.update_runtime_metrics({
+                "dropped_ui_events": dropped_ui,
+                "dropped_request_bodies": dropped_req,
+                "dropped_bodies": oversize_bodies,
+                "dropped_ws_frames": oversize_ws,
+            })
 
     def prepare_next_session(self, new_storage: StorageManager) -> None:
         with self.lock:
@@ -481,7 +806,24 @@ class NetworkRecorder:
                 raise RuntimeError(
                     f"Cannot prepare_next_session() from state {self._state.value}; seal first."
                 )
+            prev_worker = self.persistence_worker
+
+        # Stop previous worker strictly outside self.lock to prevent deadlock.
+        if prev_worker is not None and prev_worker.is_alive():
+            prev_worker.drain_and_stop(timeout=30.0)
+
+        new_worker: Optional[PersistenceWorker] = None
+        if new_storage is not None:
+            new_worker = PersistenceWorker(new_storage, cfg=self.cfg)
+            new_worker.start()
+
+        with self.lock:
+            if self._state not in (CaptureState.IDLE, CaptureState.SEALED):
+                raise RuntimeError(
+                    f"Cannot prepare_next_session() from state {self._state.value}; seal first."
+                )
             self.storage = new_storage
+            self.persistence_worker = new_worker
             self.seq_counter = 0
             self._pw_id_counter = 0
             self._pw_req_ids = weakref.WeakKeyDictionary()
@@ -491,10 +833,14 @@ class NetworkRecorder:
             self.active_transactions.clear()
             self.pw_to_active.clear()
             self._finalized_pw_ids.clear()
+            self._cdp_encoded_lengths.clear()
+            self._staged_body_seqs.clear()
             self.loader_to_seq.clear()
             self.active_websockets.clear()
             self.recorded_hosts.clear()
             self._recent_failures.clear()
+            self._oversize_ws_frames = 0
+            self._oversize_response_bodies = 0
             for key in self.counters:
                 self.counters[key] = 0
             # Preserve live self.frame_registry across Stop -> Start on same browser (REC-12)
@@ -502,11 +848,14 @@ class NetworkRecorder:
 
     
     def handle_page_close(self, page_id: str):
+        tasks_to_submit: List[WriteTask] = []
         with self.lock:
+            storage = self.storage
             # Clean up pending CDP requests
             for req_id, rec in list(self.pending_cdp.items()):
                 if rec.page_id == page_id:
                     del self.pending_cdp[req_id]
+                    self._cdp_encoded_lengths.pop(req_id, None)
                     if rec.fp and rec.fp in self.cdp_timing_fps:
                         if req_id in self.cdp_timing_fps[rec.fp]:
                             self.cdp_timing_fps[rec.fp].remove(req_id)
@@ -517,6 +866,7 @@ class NetworkRecorder:
             for cdp_id, txn in list(self.active_transactions.items()):
                 if txn.page_id == page_id:
                     del self.active_transactions[cdp_id]
+                    self._cdp_encoded_lengths.pop(cdp_id, None)
                     for mapped_pw_id, mapped_cdp_id in list(self.pw_to_active.items()):
                         if mapped_cdp_id == cdp_id:
                             del self.pw_to_active[mapped_pw_id]
@@ -527,8 +877,18 @@ class NetworkRecorder:
                         txn.completed = True
                         txn.completion_time = datetime.now().isoformat()
                         txn.finalized = True
-                        if self.storage:
-                            self.storage.finalize_transaction(txn)
+                        self._staged_body_seqs.discard(txn.sequence)
+                        if storage:
+                            snap = _snapshot_txn(txn)
+                            tasks_to_submit.append(
+                                WriteTask(
+                                    kind="finalize_transaction",
+                                    payload=snap,
+                                    estimated_bytes=1024,
+                                    required=True,
+                                    seq=snap.sequence,
+                                )
+                            )
 
             # Clean up pending Playwright requests belonging to the closed page
             for pw_id, pw_rec in list(self.pending_pw.items()):
@@ -542,10 +902,20 @@ class NetworkRecorder:
                     ws_state.status = "CLOSED"
                     ws_state.closed_time = datetime.now().isoformat()
                     ws_state.close_reason = "Page Closed"
-                    if self.storage:
-                        self.storage.write_websocket_state(ws_state)
+                    if storage:
+                        tasks_to_submit.append(
+                            WriteTask(
+                                kind="ws_state",
+                                payload=_snapshot_ws_state(ws_state),
+                                estimated_bytes=512,
+                                required=True,
+                            )
+                        )
                     del self.active_websockets[ws_id]
             self.frame_registry.handle_page_close(page_id)
+
+        for task in tasks_to_submit:
+            self.submit_storage_task(task)
 
     def stop_recording(
         self,
@@ -605,21 +975,34 @@ class NetworkRecorder:
 
             # Emit a GUI STARTED event with partial CDP data so the UI shows activity.
             # This transaction object is ephemeral — it is not persisted.
-            partial_txn = TransactionState(
-                id=request_id,
-                sequence=seq,
-                url=url,
-                method=method,
-                request_headers=record.request_headers,
-                request_time=ts,
-                resource_type=record.resource_type,
-                page_id=page_id,
-                frame_id=event.get('frameId', 'unknown'),
-                frame_url="",
-                initiator=initiator,
-                correlation_state="PENDING_CDP",
+            # Zero allocation when gui_queue is None (CLI null sink).
+            should_emit = self.gui_queue is not None
+            if should_emit:
+                req_headers_copy = dict(record.request_headers) if record.request_headers else {}
+                res_type = record.resource_type
+                frame_id = record.frame_id
+                init_copy = copy.deepcopy(initiator) if initiator is not None else None
+
+        if should_emit:
+            self._emit_ui_event(
+                lambda: GUIEvent(
+                    type="STARTED",
+                    transaction=TransactionState(
+                        id=request_id,
+                        sequence=seq,
+                        url=url,
+                        method=method,
+                        request_headers=req_headers_copy,
+                        request_time=ts,
+                        resource_type=res_type,
+                        page_id=page_id,
+                        frame_id=frame_id,
+                        frame_url="",
+                        initiator=init_copy,
+                        correlation_state="PENDING_CDP",
+                    ),
+                )
             )
-            self.gui_queue.put(GUIEvent(type="STARTED", transaction=partial_txn))
 
     
     def _match_cdp_by_fingerprint(
@@ -704,34 +1087,62 @@ class NetworkRecorder:
         earliest.paired = True
         return (earliest.failure_group_id, True)
 
+    def _submit_request_body(
+        self,
+        pw_id: str,
+        raw_post_bytes: bytes,
+    ) -> Tuple[Optional[str], bool, Optional[str]]:
+        """Submit a raw request body to PersistenceWorker using a predicted path.
+
+        Returns (post_data_file, post_data_truncated, request_body_status).
+        """
+        if not self.storage:
+            return (None, True, BodyStatus.FAILED_WRITE.value)
+        rel_path = self.storage.predict_request_body_path(pw_id)
+        res = self.submit_storage_task(
+            WriteTask(
+                kind="request_body",
+                payload=(pw_id, raw_post_bytes, rel_path),
+                estimated_bytes=len(raw_post_bytes),
+                required=False,
+            )
+        )
+        if res.accepted:
+            return (rel_path, False, None)
+        if res.reason == "TOO_LARGE":
+            status = BodyStatus.SKIPPED_TOO_LARGE.value
+        else:
+            status = BodyStatus.SKIPPED_QUEUE_OVERFLOW.value
+        with self.lock:
+            self.counters["dropped_bodies"] += 1
+            worker = self.persistence_worker
+        if worker is not None:
+            worker.mark_req_body_status(rel_path, status)
+        return (None, True, status)
+
     def _persist_fallback_request_body(
         self,
         txn: TransactionState,
         pw_id: str,
         raw_post: Optional[bytes],
     ) -> None:
-        """Persist raw binary fallback POST body off-lock only after txn admission.
-
-        Disk I/O intentionally stays outside self.lock to avoid blocking event
-        threads; a concurrent seal_and_flush() can still race this write after
-        admission (see IN-06). WR-04 eliminated pre-admission eager writes.
-        """
+        """Queue raw binary fallback POST body off-lock only after txn admission."""
         if (
             self.cfg.save_request_bodies
             and not txn.post_data
             and not txn.post_data_file
+            and not txn.post_data_truncated
             and raw_post
             and self.storage
         ):
-            try:
-                res = self.storage.save_request_body(pw_id, raw_post)
-                if res and res.ok:
-                    txn.post_data_file = res.path
-            except Exception as e:
-                logger.error(f"Request body save error: {e}")
+            rel_path, truncated, req_status = self._submit_request_body(pw_id, raw_post)
+            txn.post_data_file = rel_path
+            if truncated:
+                txn.post_data_truncated = True
+                txn.request_body_status = req_status
 
     def _finalize_response_body(self, txn: TransactionState, response_obj) -> None:
-        """Read and persist a transaction's response body strictly off-lock."""
+        """Read (bounded) and enqueue a transaction's response body strictly off-lock."""
         if not self.cfg.save_response_bodies:
             with self.lock:
                 if not txn.finalized:
@@ -743,13 +1154,35 @@ class NetworkRecorder:
                     txn.body_status = BodyStatus.NOT_APPLICABLE.value
             return
         with self.lock:
-            if txn.resource is not None or txn.body_status in (
-                BodyStatus.SAVED.value,
-                BodyStatus.EMPTY.value,
-                BodyStatus.SKIPPED_TOO_LARGE.value,
-                BodyStatus.FAILED_WRITE.value,
+            if (
+                txn.finalized
+                or txn.resource is not None
+                or txn.sequence in self._staged_body_seqs
+                or txn.body_status in (
+                    BodyStatus.SAVED.value,
+                    BodyStatus.EMPTY.value,
+                    BodyStatus.SKIPPED_TOO_LARGE.value,
+                    BodyStatus.SKIPPED_QUEUE_OVERFLOW.value,
+                    BodyStatus.FAILED_WRITE.value,
+                )
             ):
                 return
+            enc_len = self._cdp_encoded_lengths.get(txn.id)
+            resp_headers = dict(txn.response_headers) if txn.response_headers else {}
+
+        # Tier 1: Preflight cutoffs BEFORE calling response_obj.body()
+        max_res_size = int(self.cfg.max_resource_size)
+        content_len = _parse_content_length(resp_headers)
+        if (content_len is not None and content_len > max_res_size) or (
+            enc_len is not None and enc_len > max_res_size
+        ):
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+                    self.counters["dropped_bodies"] += 1
+                    self._oversize_response_bodies += 1
+            return
+
         if response_obj is None:
             with self.lock:
                 if not txn.finalized:
@@ -768,74 +1201,114 @@ class NetworkRecorder:
                 if not txn.finalized:
                     txn.body_status = BodyStatus.EMPTY.value
             return
-        if len(body) > self.cfg.max_resource_size:
+        # Tier 2: Post-read cap (guards compressed/chunked responses)
+        if len(body) > max_res_size:
+            body = None
             with self.lock:
                 if not txn.finalized:
                     txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+                    self.counters["dropped_bodies"] += 1
+                    self._oversize_response_bodies += 1
             return
+
+        if not self.storage:
+            with self.lock:
+                if not txn.finalized:
+                    txn.body_status = BodyStatus.FAILED_WRITE.value
+            return
+
         ext = determine_extension(txn.url, txn.content_type, txn.resource_type)
-        # Intentional off-lock write trade-off (IN-06): keeps disk I/O off
-        # self.lock; a concurrent seal_and_flush() may finalize txn before the
-        # re-check below, leaving an unreferenced file on disk.
-        res = self.storage.save_resource(txn.sequence, body, ext) if self.storage else None
+        # Tier 3: Enqueue onto single-consumer PersistenceWorker (off-lock)
+        res = self.submit_storage_task(
+            WriteTask(
+                kind="stage_resource",
+                payload=(txn.sequence, body, ext, txn.content_type),
+                estimated_bytes=len(body),
+                required=False,
+                seq=txn.sequence,
+            )
+        )
         with self.lock:
             if txn.finalized:
                 return
-            if res and res.ok:
-                txn.resource = ResourceRecord(
-                    file_path=res.path,
-                    size=res.bytes_written,
-                    sha256=res.sha256 or "",
-                    mime_type=txn.content_type,
-                    extension=os.path.splitext(res.path)[1],
-                )
-                txn.body_status = BodyStatus.SAVED.value
+            if res.accepted:
+                self._staged_body_seqs.add(txn.sequence)
+            elif res.reason == "TOO_LARGE":
+                txn.body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+                self.counters["dropped_bodies"] += 1
             else:
-                txn.body_status = BodyStatus.FAILED_WRITE.value
+                txn.body_status = BodyStatus.SKIPPED_QUEUE_OVERFLOW.value
+                self.counters["dropped_bodies"] += 1
 
-    def attach_cdp_loading_finished(self, request_id: str, error: str = None):
-        if error:
-            with self.lock:
-                if self._state == CaptureState.RECORDING:
-                    pass
-                elif self._state == CaptureState.DRAINING and request_id in self.pending_cdp:
-                    pass
-                else:
+    def attach_cdp_loading_finished(
+        self,
+        request_id: str,
+        error: str = None,
+        encoded_data_length: Optional[int] = None,
+    ):
+        if not error:
+            if (
+                request_id
+                and encoded_data_length is not None
+                and not isinstance(encoded_data_length, bool)
+            ):
+                try:
+                    length = int(encoded_data_length)
+                except (ValueError, TypeError):
                     return
-                cdp_rec = self.pending_cdp.pop(request_id, None)
-                if cdp_rec:
-                    gid, is_amb = self._assign_failure_group(
-                        cdp_rec.page_id,
-                        cdp_rec.method,
-                        cdp_rec.url,
-                        "CDP",
-                        cdp_rec.sequence,
-                    )
-                    txn = TransactionState(
-                        id=request_id,
-                        sequence=cdp_rec.sequence,
-                        url=cdp_rec.url,
-                        method=cdp_rec.method,
-                        request_headers=cdp_rec.request_headers,
-                        request_time=cdp_rec.request_time,
-                        resource_type=cdp_rec.resource_type,
-                        page_id=cdp_rec.page_id,
-                        frame_id=cdp_rec.frame_id,
-                        frame_url="",
-                        post_data=None,
-                        post_data_file=None,
-                        request_cookies=[],
-                        initiator=cdp_rec.initiator,
-                        error=error,
-                        correlation_state="CDP_ONLY_FAILED",
-                        schema_version=SCHEMA_VERSION,
-                        failure_group_id=gid,
-                        failure_ambiguity=is_amb,
-                        body_status=BodyStatus.NOT_APPLICABLE.value,
-                    )
-                    txn.completed = True
-                    txn.completion_time = datetime.now().isoformat()
-                    self._finalize_txn(txn)
+                if length >= 0:
+                    with self.lock:
+                        if self._state in (CaptureState.RECORDING, CaptureState.DRAINING):
+                            self._cdp_encoded_lengths[request_id] = length
+                            cdp_rec = self.pending_cdp.get(request_id)
+                            if cdp_rec is not None:
+                                cdp_rec.encoded_data_length = length
+            return
+
+        txn: Optional[TransactionState] = None
+        with self.lock:
+            if self._state == CaptureState.RECORDING:
+                pass
+            elif self._state == CaptureState.DRAINING and request_id in self.pending_cdp:
+                pass
+            else:
+                return
+            cdp_rec = self.pending_cdp.pop(request_id, None)
+            if cdp_rec:
+                gid, is_amb = self._assign_failure_group(
+                    cdp_rec.page_id,
+                    cdp_rec.method,
+                    cdp_rec.url,
+                    "CDP",
+                    cdp_rec.sequence,
+                )
+                txn = TransactionState(
+                    id=request_id,
+                    sequence=cdp_rec.sequence,
+                    url=cdp_rec.url,
+                    method=cdp_rec.method,
+                    request_headers=dict(cdp_rec.request_headers) if cdp_rec.request_headers else {},
+                    request_time=cdp_rec.request_time,
+                    resource_type=cdp_rec.resource_type,
+                    page_id=cdp_rec.page_id,
+                    frame_id=cdp_rec.frame_id,
+                    frame_url="",
+                    post_data=None,
+                    post_data_file=None,
+                    request_cookies=[],
+                    initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                    error=error,
+                    correlation_state="CDP_ONLY_FAILED",
+                    schema_version=SCHEMA_VERSION,
+                    failure_group_id=gid,
+                    failure_ambiguity=is_amb,
+                    body_status=BodyStatus.NOT_APPLICABLE.value,
+                )
+                txn.completed = True
+                txn.completion_time = datetime.now().isoformat()
+
+        if txn is not None:
+            self._finalize_txn(txn)
 
     def attach_cdp_response(self, event: dict):
         """
@@ -883,36 +1356,29 @@ class NetworkRecorder:
             pw_id = self.get_pw_request_id(request)
         ts = datetime.now().isoformat()
 
-        # Read post_data here, in the Playwright event callback thread,
-        # before entering the lock (I/O should not block under the lock).
-        post_data = None
-        post_data_file = None
-        raw_post_bytes: Optional[bytes] = None
-        try:
-            buf = request.post_data_buffer
-            if buf:
-                raw_post_bytes = bytes(buf)
-        except Exception:
-            pass
-        if self.cfg.save_request_bodies:
-            try:
-                post_data = request.post_data
-            except Exception:
-                pass
-            if not post_data and raw_post_bytes and self.storage and self.can_admit_new():
-                # Intentional off-lock write trade-off (IN-06): keeps disk I/O
-                # off self.lock; a concurrent seal_and_flush() may drop the
-                # manifest entry at the second lock check below.
-                try:
-                    res = self.storage.save_request_body(pw_id, raw_post_bytes)
-                    post_data_file = res.path if res and res.ok else None
-                except Exception as e:
-                    logger.error(f"Request body read error: {e}")
-        if raw_post_bytes is None and post_data:
-            raw_post_bytes = post_data.encode("utf-8")
-        post_data_sha256 = (
-            hashlib.sha256(raw_post_bytes).hexdigest() if raw_post_bytes else None
+        # Read bounded request body off-lock on the Playwright thread.
+        post_data, raw_post_bytes, post_data_sha256, post_data_truncated = (
+            _read_bounded_request_body(request, self.cfg)
         )
+        post_data_file = None
+        request_body_status: Optional[str] = None
+        if post_data_truncated:
+            request_body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+            with self.lock:
+                self.counters["dropped_request_bodies"] += 1
+        elif (
+            self.cfg.save_request_bodies
+            and not post_data
+            and raw_post_bytes
+            and self.storage
+            and self.can_admit_new()
+        ):
+            post_data_file, req_dropped, req_status = self._submit_request_body(
+                pw_id, raw_post_bytes
+            )
+            if req_dropped:
+                post_data_truncated = True
+                request_body_status = req_status
 
         req_headers = dict(request.headers)
         req_frame = request.frame
@@ -950,6 +1416,8 @@ class NetworkRecorder:
                 request_time=ts,
                 request_obj=request,
                 post_data_sha256=post_data_sha256,
+                post_data_truncated=post_data_truncated,
+                request_body_status=request_body_status,
             )
             self.pending_pw[pw_id] = record
 
@@ -1042,6 +1510,8 @@ class NetworkRecorder:
                             post_data=pw_rec.post_data if pw_rec else None,
                             post_data_file=pw_rec.post_data_file if pw_rec else None,
                             post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
+                            post_data_truncated=pw_rec.post_data_truncated if pw_rec else False,
+                            request_body_status=pw_rec.request_body_status if pw_rec else None,
                             request_cookies=pw_rec.request_cookies if pw_rec else [],
                             response_time=ts,
                             status=resp_status,
@@ -1077,7 +1547,10 @@ class NetworkRecorder:
         # Response body read — outside the lock via shared helper
         self._finalize_response_body(txn, response)
 
-        self.gui_queue.put(GUIEvent(type="UPDATED", transaction=txn))
+        if self.gui_queue is not None:
+            with self.lock:
+                ui_snap = _snapshot_txn(txn)
+            self._emit_ui_event(lambda: GUIEvent(type="UPDATED", transaction=ui_snap))
 
     def handle_request_finished(self, request):
         """
@@ -1118,26 +1591,30 @@ class NetworkRecorder:
         fallback_resource_type = "other"
         fallback_post_data: Optional[str] = None
         fallback_post_data_sha256: Optional[str] = None
+        fallback_post_data_truncated: bool = False
+        fallback_request_body_status: Optional[str] = None
         raw_post: Optional[bytes] = None
         if need_pw_fallback:
             fallback_headers = dict(request.headers)
             fallback_frame_url = req_frame.url if req_frame else ""
             fallback_resource_type = request.resource_type
-            if self.cfg.save_request_bodies:
-                try:
-                    fallback_post_data = request.post_data
-                except Exception:
-                    pass
-            raw_post = _extract_post_data_bytes(request, fallback_post_data)
-            fallback_post_data_sha256 = (
-                hashlib.sha256(raw_post).hexdigest() if raw_post else None
-            )
+            (
+                fallback_post_data,
+                raw_post,
+                fallback_post_data_sha256,
+                fallback_post_data_truncated,
+            ) = _read_bounded_request_body(request, self.cfg)
+            if fallback_post_data_truncated:
+                fallback_request_body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+                with self.lock:
+                    self.counters["dropped_request_bodies"] += 1
 
         txn: Optional[TransactionState] = None
         response_obj_for_body: Any = None
         used_fallback_body = False
         is_ambiguous = False
         ambiguous_candidates: Optional[List[int]] = None
+        body_already_staged = False
 
         with self.lock:
             if self._state == CaptureState.RECORDING:
@@ -1197,6 +1674,8 @@ class NetworkRecorder:
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
+                                post_data_truncated=pw_rec.post_data_truncated if pw_rec else fallback_post_data_truncated,
+                                request_body_status=pw_rec.request_body_status if pw_rec else fallback_request_body_status,
                                 request_cookies=pw_rec.request_cookies if pw_rec else [],
                                 correlation_state="CDP_CORRELATED",
                                 schema_version=SCHEMA_VERSION,
@@ -1224,6 +1703,8 @@ class NetworkRecorder:
                     post_data = pw_rec.post_data
                     post_data_file = pw_rec.post_data_file
                     post_data_sha256 = pw_rec.post_data_sha256
+                    post_data_truncated = pw_rec.post_data_truncated
+                    request_body_status = pw_rec.request_body_status
                     req_headers = pw_rec.request_headers
                     req_cookies = pw_rec.request_cookies
                     frame_url = pw_rec.frame_url
@@ -1238,6 +1719,8 @@ class NetworkRecorder:
                     post_data = fallback_post_data
                     post_data_file = None
                     post_data_sha256 = fallback_post_data_sha256
+                    post_data_truncated = fallback_post_data_truncated
+                    request_body_status = fallback_request_body_status
                     req_headers = fallback_headers
                     req_cookies = []
                     frame_url = fallback_frame_url
@@ -1259,6 +1742,8 @@ class NetworkRecorder:
                     post_data=post_data,
                     post_data_file=post_data_file,
                     post_data_sha256=post_data_sha256,
+                    post_data_truncated=post_data_truncated,
+                    request_body_status=request_body_status,
                     request_cookies=req_cookies,
                     correlation_state="AMBIGUOUS_COLLISION" if is_ambiguous else "PLAYWRIGHT_ONLY",
                     schema_version=SCHEMA_VERSION,
@@ -1280,6 +1765,7 @@ class NetworkRecorder:
                     txn.content_type = pw_rec.content_type or ""
 
             if txn is not None:
+                body_already_staged = txn.sequence in self._staged_body_seqs
                 self._mark_pw_finalized(pw_id)
 
         if txn is None:
@@ -1289,7 +1775,11 @@ class NetworkRecorder:
             self._persist_fallback_request_body(txn, pw_id, raw_post)
 
         # Shared off-lock response lookup and body finalization for Path 1, Path 2, and Path 3
-        if response_obj_for_body is None and txn.body_status == BodyStatus.PENDING.value:
+        if (
+            not body_already_staged
+            and response_obj_for_body is None
+            and txn.body_status == BodyStatus.PENDING.value
+        ):
             try:
                 response_obj_for_body = request.response()
             except Exception:
@@ -1308,7 +1798,8 @@ class NetworkRecorder:
         txn.completed = True
         txn.completion_time = ts
 
-        self._finalize_response_body(txn, response_obj_for_body)
+        if not body_already_staged:
+            self._finalize_response_body(txn, response_obj_for_body)
 
         if not txn.error and txn.body_status == BodyStatus.UNAVAILABLE.value:
             txn.error = "Body unavailable"
@@ -1349,20 +1840,23 @@ class NetworkRecorder:
         fallback_resource_type = "other"
         fallback_post_data: Optional[str] = None
         fallback_post_data_sha256: Optional[str] = None
+        fallback_post_data_truncated: bool = False
+        fallback_request_body_status: Optional[str] = None
         raw_post: Optional[bytes] = None
         if need_pw_fallback:
             fallback_headers = dict(request.headers)
             fallback_frame_url = req_frame.url if req_frame else ""
             fallback_resource_type = request.resource_type
-            if self.cfg.save_request_bodies:
-                try:
-                    fallback_post_data = request.post_data
-                except Exception:
-                    pass
-            raw_post = _extract_post_data_bytes(request, fallback_post_data)
-            fallback_post_data_sha256 = (
-                hashlib.sha256(raw_post).hexdigest() if raw_post else None
-            )
+            (
+                fallback_post_data,
+                raw_post,
+                fallback_post_data_sha256,
+                fallback_post_data_truncated,
+            ) = _read_bounded_request_body(request, self.cfg)
+            if fallback_post_data_truncated:
+                fallback_request_body_status = BodyStatus.SKIPPED_TOO_LARGE.value
+                with self.lock:
+                    self.counters["dropped_request_bodies"] += 1
 
         txn: Optional[TransactionState] = None
         used_fallback_body = False
@@ -1425,6 +1919,8 @@ class NetworkRecorder:
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
+                                post_data_truncated=pw_rec.post_data_truncated if pw_rec else fallback_post_data_truncated,
+                                request_body_status=pw_rec.request_body_status if pw_rec else fallback_request_body_status,
                                 request_cookies=pw_rec.request_cookies if pw_rec else [],
                                 correlation_state="CDP_CORRELATED",
                                 schema_version=SCHEMA_VERSION,
@@ -1457,6 +1953,8 @@ class NetworkRecorder:
                         post_data=pw_rec.post_data,
                         post_data_file=pw_rec.post_data_file,
                         post_data_sha256=pw_rec.post_data_sha256,
+                        post_data_truncated=pw_rec.post_data_truncated,
+                        request_body_status=pw_rec.request_body_status,
                         request_cookies=pw_rec.request_cookies,
                         correlation_state=corr_state,
                         schema_version=SCHEMA_VERSION,
@@ -1478,6 +1976,8 @@ class NetworkRecorder:
                         post_data=fallback_post_data,
                         post_data_file=None,
                         post_data_sha256=fallback_post_data_sha256,
+                        post_data_truncated=fallback_post_data_truncated,
+                        request_body_status=fallback_request_body_status,
                         correlation_state=corr_state,
                         schema_version=SCHEMA_VERSION,
                         collision_candidates=ambiguous_candidates if is_ambiguous else None,
@@ -1548,7 +2048,15 @@ class NetworkRecorder:
                 error=failure_reason,
             )
             if self.storage:
-                self.storage.save_navigation_record(nav_record)
+                self.submit_storage_task(
+                    WriteTask(
+                        kind="navigation",
+                        payload=nav_record,
+                        estimated_bytes=512,
+                        required=True,
+                        seq=txn.sequence,
+                    )
+                )
 
     @staticmethod
     def _resolve_page_id(request) -> str:
@@ -1566,7 +2074,7 @@ class NetworkRecorder:
 
     def _finalize_txn(self, txn: TransactionState):
         """
-        Write txn to manifest exactly once.
+        Enqueue txn to PersistenceWorker for manifest emission exactly once.
         If called on an already-finalized transaction, increments the
         duplicate_finalizations counter and returns without writing.
         """
@@ -1575,21 +2083,36 @@ class NetworkRecorder:
                 self.counters["duplicate_finalizations"] += 1
                 return
             txn.finalized = True
+            self._staged_body_seqs.discard(txn.sequence)
+            self._cdp_encoded_lengths.pop(txn.id, None)
             if txn.url:
                 host = urlparse(txn.url).hostname
                 if host:
                     self.recorded_hosts.add(host.lower())
-            
+            storage = self.storage
+            txn_snap = _snapshot_txn(txn) if (storage or self.gui_queue is not None) else None
 
-        if self.storage:
-            self.storage.finalize_transaction(txn)
-        self.gui_queue.put(GUIEvent(type="COMPLETED", transaction=txn))
+        if storage and txn_snap is not None:
+            self.submit_storage_task(
+                WriteTask(
+                    kind="finalize_transaction",
+                    payload=txn_snap,
+                    estimated_bytes=1024,
+                    required=True,
+                    seq=txn_snap.sequence,
+                )
+            )
+        if txn_snap is not None and self.gui_queue is not None:
+            self._emit_ui_event(
+                lambda: GUIEvent(type="COMPLETED", transaction=_snapshot_txn(txn_snap))
+            )
 
     # -----------------------------------------------------------------------
-    # WebSocket event handlers (unchanged from original)
+    # WebSocket event handlers (O(1) memory per connection — ws_state.frames=[])
     # -----------------------------------------------------------------------
 
     def attach_cdp_websocket(self, url: str, request_id: str, page_id: str, event: dict):
+        ws_snap: Optional[WebSocketState] = None
         with self.lock:
             if self._state != CaptureState.RECORDING:
                 return
@@ -1599,7 +2122,17 @@ class NetworkRecorder:
             )
             self.active_websockets[request_id] = ws_state
             if self.storage:
-                self.storage.write_websocket_state(ws_state)
+                ws_snap = _snapshot_ws_state(ws_state)
+
+        if ws_snap is not None:
+            self.submit_storage_task(
+                WriteTask(
+                    kind="ws_state",
+                    payload=ws_snap,
+                    estimated_bytes=512,
+                    required=True,
+                )
+            )
 
     def attach_cdp_websocket_handshake(
         self,
@@ -1609,6 +2142,7 @@ class NetworkRecorder:
         status: int = None,
         status_text: str = None,
     ):
+        ws_snap: Optional[WebSocketState] = None
         with self.lock:
             if self._state != CaptureState.RECORDING:
                 return
@@ -1616,18 +2150,29 @@ class NetworkRecorder:
             if not ws_state:
                 return
             if is_request:
-                ws_state.handshake_request_headers = headers
+                ws_state.handshake_request_headers = dict(headers) if headers else {}
             else:
-                ws_state.handshake_response_headers = headers
+                ws_state.handshake_response_headers = dict(headers) if headers else {}
                 if status is not None:
                     ws_state.handshake_status = status
                     ws_state.handshake_status_text = status_text
             if self.storage:
-                self.storage.write_websocket_state(ws_state)
+                ws_snap = _snapshot_ws_state(ws_state)
+
+        if ws_snap is not None:
+            self.submit_storage_task(
+                WriteTask(
+                    kind="ws_state",
+                    payload=ws_snap,
+                    estimated_bytes=512,
+                    required=True,
+                )
+            )
 
     def attach_cdp_websocket_close(
         self, request_id: str, ts_close: str, reason: str = None, code: int = None
     ):
+        ws_snap: Optional[WebSocketState] = None
         with self.lock:
             if self._state == CaptureState.RECORDING:
                 pass
@@ -1645,8 +2190,18 @@ class NetworkRecorder:
                 ws_state.close_reason = reason
             ws_state.status = "CLOSED"
             if self.storage:
-                self.storage.write_websocket_state(ws_state)
+                ws_snap = _snapshot_ws_state(ws_state)
             del self.active_websockets[request_id]
+
+        if ws_snap is not None:
+            self.submit_storage_task(
+                WriteTask(
+                    kind="ws_state",
+                    payload=ws_snap,
+                    estimated_bytes=512,
+                    required=True,
+                )
+            )
 
     def attach_cdp_websocket_frame(self, request_id: str, direction: str, response: dict):
         with self.lock:
@@ -1661,37 +2216,56 @@ class NetworkRecorder:
         ts = datetime.now().isoformat()
         opcode = response.get("opcode", 1)
         payload_data = response.get("payloadData", "")
+        if payload_data is None:
+            payload_data = ""
 
         is_text = opcode == 1
         payload_type = "text" if is_text else "binary"
+        max_ws_size = int(self.cfg.max_ws_frame_size)
 
-        import base64
+        raw_bytes: Optional[bytes] = None
+        payload_str: Optional[str] = None
+        truncated = False
+        payload_size = 0
 
+        # Preflight size caps BEFORE base64.b64decode() or UTF-8 encoding
         if is_text:
-            raw_bytes = payload_data.encode("utf-8")
-            payload_str = payload_data
+            if len(payload_data) > max_ws_size:
+                truncated = True
+                payload_size = len(payload_data)
+            else:
+                encoded = payload_data.encode("utf-8")
+                payload_size = len(encoded)
+                if payload_size > max_ws_size:
+                    truncated = True
+                else:
+                    raw_bytes = encoded
+                    payload_str = payload_data
         else:
-            try:
-                raw_bytes = base64.b64decode(payload_data)
-            except Exception:
-                raw_bytes = payload_data.encode("utf-8")
+            est_decoded = (len(payload_data) * 3) // 4
+            if est_decoded > max_ws_size + 3:
+                truncated = True
+                payload_size = est_decoded
+            else:
+                try:
+                    decoded = base64.b64decode(payload_data)
+                except Exception:
+                    decoded = payload_data.encode("utf-8")
+                payload_size = len(decoded)
+                if payload_size > max_ws_size:
+                    truncated = True
+                else:
+                    raw_bytes = decoded
+
+        raw_bytes_for_disk: Optional[bytes] = None
+        if (
+            self.cfg.save_response_bodies
+            and not truncated
+            and raw_bytes is not None
+            and (not is_text or payload_size >= 1000)
+        ):
+            raw_bytes_for_disk = raw_bytes
             payload_str = None
-
-        payload_size = len(raw_bytes)
-
-        payload_file = None
-        if self.cfg.save_response_bodies:
-            if not is_text or payload_size >= 1000:
-                if self.storage and self.can_admit_new():
-                    # Intentional off-lock write trade-off (IN-06): keeps disk
-                    # I/O off self.lock; a concurrent begin_drain()/seal_and_flush()
-                    # drops the frame record at the second lock check below.
-                    res = self.storage.save_websocket_frame(
-                        request_id, seq, raw_bytes, is_text
-                    )
-                    payload_file = res.path if res and res.ok else None
-                    if payload_file:
-                        payload_str = None
 
         frame = WebSocketFrame(
             sequence=seq,
@@ -1700,22 +2274,73 @@ class NetworkRecorder:
             direction=direction,
             payload_type=payload_type,
             payload_size=payload_size,
-            payload_file=payload_file,
+            payload_file=None,
             payload=payload_str,
+            truncated=truncated,
         )
 
+        ws_state_snap: Optional[WebSocketState] = None
+        active_ws_count = 0
+        has_storage = False
         with self.lock:
             if self._state != CaptureState.RECORDING:
                 return
             ws_state = self.active_websockets.get(request_id)
             if not ws_state:
                 return
-            ws_state.frames.append(frame)
-            if self.storage:
-                self.storage.write_websocket_frame(ws_state, frame)
-                self.gui_queue.put(
-                    {"type": "WS_UPDATED", "stats": len(self.active_websockets)}
+            # O(1) retention: never append to ws_state.frames
+            ws_state.frame_count += 1
+            ws_state.total_bytes += payload_size
+            if truncated:
+                ws_state.dropped_frames += 1
+                self.counters["dropped_ws_frames"] += 1
+                self._oversize_ws_frames += 1
+            active_ws_count = len(self.active_websockets)
+            has_storage = self.storage is not None
+            if has_storage:
+                ws_state_snap = _snapshot_ws_state(ws_state)
+
+        if has_storage and ws_state_snap is not None:
+            est_bytes = (
+                len(raw_bytes_for_disk)
+                if raw_bytes_for_disk is not None
+                else len(payload_str or "") + 256
+            )
+            res = self.submit_storage_task(
+                WriteTask(
+                    kind="ws_frame",
+                    payload=(ws_state_snap, frame, raw_bytes_for_disk, is_text),
+                    estimated_bytes=est_bytes,
+                    required=(raw_bytes_for_disk is None),
+                    seq=seq,
                 )
+            )
+            if not res.accepted and raw_bytes_for_disk is not None:
+                # Overflow retry: emit metadata-only row with truncated=True
+                frame.truncated = True
+                frame.payload = None
+                frame.payload_file = None
+                with self.lock:
+                    self.counters["dropped_ws_frames"] += 1
+                    live_ws = self.active_websockets.get(request_id)
+                    if live_ws is not None:
+                        live_ws.dropped_frames += 1
+                        retry_snap = _snapshot_ws_state(live_ws)
+                    else:
+                        ws_state_snap.dropped_frames += 1
+                        retry_snap = ws_state_snap
+                self.submit_storage_task(
+                    WriteTask(
+                        kind="ws_frame",
+                        payload=(retry_snap, frame, None, is_text),
+                        estimated_bytes=256,
+                        required=True,
+                        seq=seq,
+                    )
+                )
+            self._emit_ui_event(
+                lambda: {"type": "WS_UPDATED", "stats": active_ws_count}
+            )
 
 
 def finalize_capture_session(
@@ -1726,12 +2351,14 @@ def finalize_capture_session(
     stop_browser: bool = True,
     drain_timeout: Optional[float] = None,
     join_timeout: float = 10.0,
+    cookie_timeout: float = 3.0,
     startup_failed: bool = False,
     session_status_override: Optional[str] = None,
 ) -> SessionFinalizeResult:
     """Execute the single idempotent 5-step capture teardown sequence.
 
-    Stops/joins BrowserManager BEFORE calling seal_and_flush() so main_chrome
+    Stops/joins BrowserManager (or snapshots cookies on the Playwright thread
+    when stop_browser=False) BEFORE calling seal_and_flush() so main_chrome
     cookie scoping still observes recorder.recorded_hosts.
     """
     target_storage = storage if storage is not None else recorder.storage
@@ -1740,12 +2367,20 @@ def finalize_capture_session(
     # 2. Drain already-tracked in-flight transactions (skip on startup failure)
     if not startup_failed and recorder.state == CaptureState.DRAINING:
         recorder.wait_for_inflight(drain_timeout)
-    # 3. Stop and join BrowserManager while recorded_hosts is still intact
+    # 3. Stop/join BrowserManager OR snapshot cookies on PW thread while recorded_hosts is intact
     if stop_browser and browser_manager is not None:
         browser_manager.stop()
         if getattr(browser_manager, "is_alive", None) and browser_manager.is_alive():
             browser_manager.join(timeout=join_timeout)
-    # 4. Seal recorder, flush orphans, and clear per-session sets
+    elif (
+        not stop_browser
+        and not startup_failed
+        and browser_manager is not None
+        and getattr(browser_manager, "is_alive", lambda: False)()
+        and callable(getattr(browser_manager, "snapshot_cookies", None))
+    ):
+        browser_manager.snapshot_cookies(timeout=cookie_timeout)
+    # 4. Seal recorder, flush orphans, drain PersistenceWorker, and clear per-session sets
     recorder.seal_and_flush()
     # 5. Idempotent storage finalization
     status_override = (
