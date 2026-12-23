@@ -34,7 +34,10 @@ def sanitize_filename_component(value: str, fallback: str = "item", max_len: int
     stem = cleaned.split(".", 1)[0].upper()
     if stem in _WIN_RESERVED_NAMES:
         cleaned = f"_{cleaned}"
-    return cleaned[:max_len]
+    cleaned = cleaned[:max_len].strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
 
 def determine_extension(url: str, content_type: str, resource_type: str) -> str:
     if content_type:

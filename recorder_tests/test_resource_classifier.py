@@ -155,6 +155,10 @@ class TestSanitizeFilenameComponent:
         long_val = "a" * 120
         assert len(sanitize_filename_component(long_val, max_len=40)) == 40
         assert len(sanitize_filename_component(long_val)) == 80
+        # Truncation landing on trailing dots must not leave trailing dots
+        assert sanitize_filename_component("a" * 79 + ".txt", max_len=80) == "a" * 79
+        assert sanitize_filename_component("a" * 78 + "...txt", max_len=80) == "a" * 78
+        assert sanitize_filename_component("a" * 79 + "_txt", max_len=80) == "a" * 79 + "_"
 
 
 class TestValidateSchemaVersion:
