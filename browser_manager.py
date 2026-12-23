@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import socket
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def _read_devtools_active_port(user_data_dir: str):
-    """Read (port, ws_path) from Chrome's DevToolsActivePort file if valid."""
+    """Read and strictly validate (port, ws_path) from Chrome's DevToolsActivePort."""
     if not user_data_dir:
         return None
     dap_path = os.path.join(user_data_dir, "DevToolsActivePort")
@@ -29,13 +30,32 @@ def _read_devtools_active_port(user_data_dir: str):
         return None
     try:
         with open(dap_path, "r", encoding="utf-8") as fh:
-            lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+            raw = fh.read()
+        if any((ord(ch) < 0x20 and ch not in ("\r", "\n")) or ord(ch) == 0x7f for ch in raw):
+            return None
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         if not lines:
             return None
-        port = int(lines[0])
-        ws_path = lines[1] if len(lines) > 1 else "/devtools/browser"
-        if not ws_path.startswith("/"):
-            ws_path = "/" + ws_path
+        port_str = lines[0]
+        if not re.fullmatch(r"[0-9]+", port_str):
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        if len(lines) > 1:
+            ws_path = lines[1]
+            if not ws_path.startswith("/devtools/"):
+                return None
+            if any(ch.isspace() for ch in ws_path):
+                return None
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in ws_path):
+                return None
+            if any(ch in ws_path for ch in ("\\", "?", "#")):
+                return None
+            if ".." in ws_path.split("/"):
+                return None
+        else:
+            ws_path = "/devtools/browser"
         return port, ws_path
     except Exception:
         return None

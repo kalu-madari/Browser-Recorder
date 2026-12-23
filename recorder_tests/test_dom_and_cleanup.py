@@ -541,3 +541,62 @@ def test_nav_cleanup_unknown_frame_id_ignored(tmp_path):
     finally:
         recorder.seal_and_flush()
         storage.finalize()
+
+
+# ---------------------------------------------------------------------------
+# Roadmap SC 3: Strict DevToolsActivePort validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ("9222\n/devtools/browser/abc-123\n", (9222, "/devtools/browser/abc-123")),
+        ("1\n", (1, "/devtools/browser")),
+        ("65535\n", (65535, "/devtools/browser")),
+        ("9222\n/devtools/browser\n", (9222, "/devtools/browser")),
+    ],
+)
+def test_devtools_active_port_valid(tmp_path, content, expected):
+    (tmp_path / "DevToolsActivePort").write_text(content, encoding="utf-8")
+    assert bm_mod._read_devtools_active_port(str(tmp_path)) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content",
+    [
+        "0\n",
+        "-1\n",
+        "65536\n",
+        "99999\n",
+        "+9222\n",
+        "9222abc\n",
+        "",
+        "   \n\t\n",
+        "9222\n/evil\n",
+        "9222\ndevtools/browser\n",
+        "9222\n/devtools/../json\n",
+        "9222\n/devtools/browser/../../secret\n",
+        "9222\n/devtools/browser?token=1\n",
+        "9222\n/devtools/browser#frag\n",
+        "9222\n/devtools/bad path\n",
+        "9222\n/devtools/bad\\path\n",
+        "9222\n/devtools/bad\x00path\n",
+        "9222\n/devtools/bad\x07path\n",
+        "9222\n/devtools/bad\x7fpath\n",
+        "9222\x00\n/devtools/browser\n",
+    ],
+)
+def test_devtools_active_port_invalid_rejected(tmp_path, content):
+    (tmp_path / "DevToolsActivePort").write_bytes(content.encode("utf-8"))
+    assert bm_mod._read_devtools_active_port(str(tmp_path)) is None
+
+
+@pytest.mark.unit
+def test_devtools_active_port_missing_and_empty_dir(tmp_path):
+    assert bm_mod._read_devtools_active_port("") is None
+    assert bm_mod._read_devtools_active_port(None) is None
+    assert bm_mod._read_devtools_active_port(str(tmp_path / "nonexistent")) is None
+    assert bm_mod._read_devtools_active_port(str(tmp_path)) is None
