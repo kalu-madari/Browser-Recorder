@@ -185,11 +185,12 @@ class AppGUI:
             
         self._last_error = None
         self._hide_debug_banner()
-        while True:
-            try:
-                self.gui_msg_queue.get_nowait()
-            except queue.Empty:
-                break
+        for q in (self.gui_msg_queue, self.gui_queue):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
         self.btn_launch.config(state=tk.DISABLED)
         self.cmb_mode.config(state=tk.DISABLED)
         self.lbl_browser_status.config(text="Browser: Starting...", fg="#ff9800")
