@@ -14,6 +14,10 @@ Options:
     --no-dom        Disable DOM snapshot capture
     --no-interactions
                     Disable interaction event capture
+    --screencast    Enable continuous CDP screencast recording (jpeg/png)
+    --screencast-format, --screencast-quality, --screencast-every-nth-frame,
+    --max-screencast-frames, --max-screencast-bytes
+                    Screencast tuning and cap options
 
 Exit codes:
     0  Success (only the capture directory path is printed to stdout).
@@ -77,6 +81,17 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--screenshot-interval-ms", type=int, default=2000, help="Interval in ms when --screenshot-mode=interval (min 100)")
     p.add_argument("--max-screenshots", type=int, default=100, help="Maximum screenshots per session")
     p.add_argument("--max-screenshot-bytes", type=int, default=50 * 1024 * 1024, help="Maximum total screenshot bytes per session")
+    p.add_argument("--screencast", action="store_true", default=False, help="Enable continuous CDP screencast recording")
+    p.add_argument(
+        "--screencast-format",
+        choices=("jpeg", "png"),
+        default="jpeg",
+        help="Screencast image format (default: jpeg)",
+    )
+    p.add_argument("--screencast-quality", type=int, default=70, help="JPEG quality 0-100 for screencast frames (default: 70)")
+    p.add_argument("--screencast-every-nth-frame", type=int, default=2, help="Capture every Nth compositor frame (min 1, default: 2)")
+    p.add_argument("--max-screencast-frames", type=int, default=500, help="Maximum screencast frames per session (default: 500)")
+    p.add_argument("--max-screencast-bytes", type=int, default=100 * 1024 * 1024, help="Maximum logical decoded screencast bytes per session")
     p.add_argument(
         "--dialog-policy",
         choices=("auto", "observe_cdp", "auto_safe", "accept", "dismiss"),
@@ -97,6 +112,14 @@ def _validate_args(args: argparse.Namespace) -> str | None:
         return f"--max-screenshots must be >= 0 (got {args.max_screenshots!r})"
     if args.max_screenshot_bytes < 0:
         return f"--max-screenshot-bytes must be >= 0 (got {args.max_screenshot_bytes!r})"
+    if args.screencast_quality < 0 or args.screencast_quality > 100:
+        return f"--screencast-quality must be between 0 and 100 (got {args.screencast_quality!r})"
+    if args.screencast_every_nth_frame < 1:
+        return f"--screencast-every-nth-frame must be >= 1 (got {args.screencast_every_nth_frame!r})"
+    if args.max_screencast_frames < 0:
+        return f"--max-screencast-frames must be >= 0 (got {args.max_screencast_frames!r})"
+    if args.max_screencast_bytes < 0:
+        return f"--max-screencast-bytes must be >= 0 (got {args.max_screencast_bytes!r})"
     if args.max_indexeddb_size < 0:
         return f"--max-indexeddb-size must be >= 0 (got {args.max_indexeddb_size!r})"
     return None
@@ -133,6 +156,12 @@ def _build_config(args: argparse.Namespace) -> config.AppConfig:
         screenshot_interval_ms=args.screenshot_interval_ms,
         max_screenshots=args.max_screenshots,
         max_screenshot_bytes=args.max_screenshot_bytes,
+        enable_screencast=False if is_pure else args.screencast,
+        screencast_format=args.screencast_format,
+        screencast_quality=args.screencast_quality,
+        screencast_every_nth_frame=args.screencast_every_nth_frame,
+        max_screencast_frames=args.max_screencast_frames,
+        max_screencast_bytes=args.max_screencast_bytes,
         enable_timing_capture=False if is_pure else (not args.no_timing),
         enable_env_metadata=False if is_pure else (not args.no_env_metadata),
         extension_path="",  # not needed for headless CLI

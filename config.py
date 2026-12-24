@@ -165,6 +165,12 @@ class AppConfig:
     screenshot_interval_ms: int = 2000
     max_screenshots: int = 100
     max_screenshot_bytes: int = 50 * 1024 * 1024  # 50 MB
+    enable_screencast: bool = False
+    screencast_format: str = "jpeg"  # jpeg | png
+    screencast_quality: int = 70
+    screencast_every_nth_frame: int = 2
+    max_screencast_frames: int = 500
+    max_screencast_bytes: int = 100 * 1024 * 1024  # 100 MB
     enable_timing_capture: bool = True
     enable_env_metadata: bool = True
     enable_stealth_mode: bool = True

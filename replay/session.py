@@ -60,6 +60,7 @@ _OBSERVATIONAL_V2_STREAMS = (
     ("console events", "console.jsonl"),
     ("timing metrics", "timing.jsonl"),
     ("screenshots", "screenshots.jsonl"),
+    ("screencast frames", "screencast.jsonl"),
 )
 _BEHAVIORAL_V2_STREAMS = (
     ("SSE events", "sse.jsonl"),

@@ -64,6 +64,12 @@ _EXPECTED_COMMITTED_FIELDS = frozenset(
         "screenshot_interval_ms",
         "max_screenshots",
         "max_screenshot_bytes",
+        "enable_screencast",
+        "screencast_format",
+        "screencast_quality",
+        "screencast_every_nth_frame",
+        "max_screencast_frames",
+        "max_screencast_bytes",
         "enable_timing_capture",
         "enable_env_metadata",
         "enable_stealth_mode",
@@ -126,7 +132,7 @@ def test_dead_flags_removed_and_all_fields_accounted() -> None:
     assert _EXPECTED_COMMITTED_FIELDS <= field_names
     extra = field_names - _EXPECTED_COMMITTED_FIELDS
     assert extra <= _OPTIONAL_MAIN_CHROME_WIP_FIELDS, f"Unexpected AppConfig fields: {extra}"
-    assert len(field_names) in (37, 39)
+    assert len(field_names) in (43, 45)
 
 
 @pytest.mark.unit
