@@ -20,6 +20,8 @@ from resource_classifier import _sanitize_extension, determine_extension, saniti
 
 logger = logging.getLogger(__name__)
 
+_DEDUP_STREAM_SUBDIRS = frozenset({"screenshots", "screencast"})
+
 
 def _hash_file_chunked(filepath: str, *, chunk_size: int = 65536) -> Tuple[int, str]:
     """Stream file bytes in fixed chunks and return (total_bytes, hex_sha256)."""
@@ -106,6 +108,10 @@ class StorageManager:
         self.lock = threading.RLock()
         self._open_handles: Dict[str, Any] = {}
         self.runtime_metrics: Dict[str, Any] = {}
+        self._dedup_resources: Dict[str, str] = {}
+        self._dedup_stream_artifacts: Dict[str, Dict[str, str]] = {}
+        self.dedup_hits: int = 0
+        self.dedup_bytes_saved: int = 0
         self.pages_metadata: Dict[str, Dict[str, Any]] = {}
         self.environment: Optional[Dict[str, Any]] = None
         self.capabilities: Dict[str, str] = {
@@ -395,6 +401,45 @@ class StorageManager:
         safe_req_id = sanitize_filename_component(req_id, fallback="req")
         return f"request_bodies/{safe_req_id}_request.bin"
 
+    def _resolve_dedup_hit(
+        self,
+        dedup_map: Dict[str, str],
+        digest: str,
+        logical_size: int,
+    ) -> Optional[str]:
+        """Validate a cached dedup target under self.lock; evict if missing/unsafe."""
+        cached_rel = dedup_map.get(digest)
+        if not cached_rel or not isinstance(cached_rel, str):
+            dedup_map.pop(digest, None)
+            return None
+        if (
+            "\x00" in cached_rel
+            or "\\" in cached_rel
+            or cached_rel.startswith("/")
+            or ".." in cached_rel.split("/")
+        ):
+            dedup_map.pop(digest, None)
+            return None
+        cached_abs = os.path.normpath(os.path.join(self.capture_dir, *cached_rel.split("/")))
+        try:
+            if os.path.islink(cached_abs):
+                dedup_map.pop(digest, None)
+                return None
+            capture_real = os.path.realpath(self.capture_dir)
+            cached_real = os.path.realpath(cached_abs)
+            if os.path.commonpath([capture_real, cached_real]) != capture_real or cached_real == capture_real:
+                dedup_map.pop(digest, None)
+                return None
+            if not os.path.isfile(cached_abs):
+                dedup_map.pop(digest, None)
+                return None
+        except (OSError, ValueError):
+            dedup_map.pop(digest, None)
+            return None
+        self.dedup_hits += 1
+        self.dedup_bytes_saved += logical_size
+        return cached_rel
+
     def save_resource(self, seq: int, body: bytes, ext: str) -> StorageWriteResult:
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
             logger.error(f"Invalid resource sequence {seq!r}")
@@ -414,11 +459,49 @@ class StorageManager:
                 error="exceeded max_resource_size",
                 required=False,
             )
-            
+
         safe_ext = _sanitize_extension(ext) or ".bin"
         filename = f"{seq:06d}{safe_ext}"
         rel_path = f"resources/{filename}"
         filepath = os.path.join(self.resources_dir, filename)
+
+        if self.cfg.enable_dedup:
+            digest = hashlib.sha256(body).hexdigest()
+            with self.lock:
+                hit_rel = self._resolve_dedup_hit(self._dedup_resources, digest, len(body))
+                if hit_rel is not None:
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=hit_rel,
+                            required=True,
+                            bytes_written=len(body),
+                            sha256=digest,
+                        )
+                    )
+                try:
+                    size, sha256 = _write_bytes_atomic_chunked(filepath, body)
+                    self._dedup_resources[digest] = rel_path
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=rel_path,
+                            required=True,
+                            bytes_written=size,
+                            sha256=sha256,
+                        )
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to save resource {filename}: {e}")
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=False,
+                            path=rel_path,
+                            error=f"Failed to save resource {filename}: {e}",
+                            required=True,
+                        )
+                    )
+
         try:
             size, sha256 = _write_bytes_atomic_chunked(filepath, body)
             res = StorageWriteResult(
@@ -1037,6 +1120,9 @@ class StorageManager:
                 else (session_status_override or "OK")
             )
             try:
+                metrics = dict(self.runtime_metrics)
+                metrics["dedup_hits"] = int(self.dedup_hits)
+                metrics["dedup_bytes_saved"] = int(self.dedup_bytes_saved)
                 data = {
                     "schema_version": SCHEMA_VERSION,
                     "session_id": self.session_id,
@@ -1049,7 +1135,7 @@ class StorageManager:
                     "has_required_write_failure": self.has_required_write_failure,
                     "stats": self.stats,
                     "capabilities": dict(self.capabilities),
-                    "runtime_metrics": dict(self.runtime_metrics),
+                    "runtime_metrics": metrics,
                     "pages": {k: dict(v) for k, v in self.pages_metadata.items()},
                     "context_cookies": self.final_cookies,
                 }

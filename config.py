@@ -144,6 +144,7 @@ class AppConfig:
     save_response_bodies: bool = True
     save_request_bodies: bool = True
     save_cookies: bool = True
+    enable_dedup: bool = True
     enable_cdp: bool = True
     enable_dom_snapshots: bool = True
     enable_interactions: bool = True

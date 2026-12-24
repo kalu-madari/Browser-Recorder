@@ -43,6 +43,7 @@ _EXPECTED_COMMITTED_FIELDS = frozenset(
         "save_response_bodies",
         "save_request_bodies",
         "save_cookies",
+        "enable_dedup",
         "enable_cdp",
         "enable_dom_snapshots",
         "enable_interactions",
@@ -125,7 +126,7 @@ def test_dead_flags_removed_and_all_fields_accounted() -> None:
     assert _EXPECTED_COMMITTED_FIELDS <= field_names
     extra = field_names - _EXPECTED_COMMITTED_FIELDS
     assert extra <= _OPTIONAL_MAIN_CHROME_WIP_FIELDS, f"Unexpected AppConfig fields: {extra}"
-    assert len(field_names) in (36, 38)
+    assert len(field_names) in (37, 39)
 
 
 @pytest.mark.unit
