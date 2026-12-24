@@ -25,7 +25,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 ## Active Phases (v3.0)
 
 - [x] **Phase 12: Stop-Time Snapshots, CLI & Docs** - Trigger final storage/timing/cookie snapshots before `begin_drain()`, expose all v2.0 flags + `--export-har` in `record_cli.py`, and update `README.md` / `SKILL.md` for `schema_version: 3`. (completed 2026-12-24)
-- [ ] **Phase 13: GUI Controls, Live Counters & HAR Export** - Add v2.0 capture controls, non-blocking live v2.0 stream counters, and background **Export HAR…** in `gui.py`.
+- [x] **Phase 13: GUI Controls, Live Counters & HAR Export** - Add v2.0 capture controls, non-blocking live v2.0 stream counters, and background **Export HAR…** in `gui.py`. (completed 2026-12-24)
 - [ ] **Phase 14: Content-Addressed Deduplication** - Add SHA-256 deduplication (`enable_dedup`) for `resources/`, `screenshots/`, and `screencast/` with `dedup_hits` / `dedup_bytes_saved` metrics.
 - [ ] **Phase 15: Replay Expansion for State, SSE & Dialogs** - Add opt-in `--seed-storage`, `--replay-sse`, and `--replay-dialogs` on `ReplaySession` / `replay_cli.py` while keeping strict isolation truthful.
 - [ ] **Phase 16: Continuous Screencast Recording** - Add bounded CDP `Page.startScreencast` recording (`screencast/` + `screencast.jsonl`) and optional `ffmpeg`-on-PATH video muxing helper.
@@ -53,8 +53,8 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   1. Operators can configure `screenshot_mode`, `screenshot_format`, `dialog_policy`, and v2.0 capture toggles before Start.
   2. Live v2.0 event counters update smoothly on the Tk main thread without lock contention or queue growth.
   3. **Export HAR…** runs in a background thread and reports success/error cleanly.
-**Plans**: 1 plan
-- [ ] 13-01-PLAN.md — `get_stream_counters()`, compact GUI controls + `Options…` modal, live counter line, and background **Export HAR…** (`GUI-01`..`GUI-03`)
+**Plans**: 1/1 plan complete
+- [x] 13-01-PLAN.md — `get_stream_counters()`, compact GUI controls + `Options…` modal, live counter line, and background **Export HAR…** (`GUI-01`..`GUI-03`)
 
 ### Phase 14: Content-Addressed Deduplication
 **Goal**: Shrink capture directories transparently by deduplicating identical response bodies, screenshots, and screencast frames by SHA-256.
@@ -102,7 +102,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 12. Stop-Time Snapshots, CLI & Docs | 2/2 | Complete | 2026-12-24 |
-| 13. GUI Controls, Live Counters & HAR Export | 0/0 | Not started | - |
+| 13. GUI Controls, Live Counters & HAR Export | 1/1 | Complete | 2026-12-24 |
 | 14. Content-Addressed Deduplication | 0/0 | Not started | - |
 | 15. Replay Expansion for State, SSE & Dialogs | 0/0 | Not started | - |
 | 16. Continuous Screencast Recording | 0/0 | Not started | - |

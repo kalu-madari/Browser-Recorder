@@ -16,9 +16,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### GUI Operator Controls (`GUI`)
 
-- [ ] **GUI-01**: `gui.py` provides compact controls for key v2.0 capture settings (`screenshot_mode`, `screenshot_format`, `dialog_policy`, and stream toggles) applied cleanly before recording starts (disabled while recording).
-- [ ] **GUI-02**: `gui.py` displays live non-blocking v2.0 stream counters (console/errors, dialogs, SSE, workers, screenshots, cookies) polled from bounded snapshots without blocking Tkinter or `NetworkRecorder.lock`.
-- [ ] **GUI-03**: `gui.py` includes an **Export HAR…** button running `har_exporter.export_capture_to_har()` in a background thread with non-blocking completion/error feedback.
+- [x] **GUI-01**: `gui.py` provides compact controls for key v2.0 capture settings (`screenshot_mode`, `screenshot_format`, `dialog_policy`, and stream toggles) applied cleanly before recording starts (disabled while recording).
+- [x] **GUI-02**: `gui.py` displays live non-blocking v2.0 stream counters (console/errors, dialogs, SSE, workers, screenshots, cookies) polled from bounded snapshots without blocking Tkinter or `NetworkRecorder.lock`.
+- [x] **GUI-03**: `gui.py` includes an **Export HAR…** button running `har_exporter.export_capture_to_har()` in a background thread with non-blocking completion/error feedback.
 
 ### Content-Addressed Deduplication (`DED`)
 
@@ -62,9 +62,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 | CLI-02 | Phase 12 | Complete |
 | CLI-03 | Phase 12 | Complete |
 | DOC-05 | Phase 12 | Complete |
-| GUI-01 | Phase 13 | Pending |
-| GUI-02 | Phase 13 | Pending |
-| GUI-03 | Phase 13 | Pending |
+| GUI-01 | Phase 13 | Complete |
+| GUI-02 | Phase 13 | Complete |
+| GUI-03 | Phase 13 | Complete |
 | DED-01 | Phase 14 | Pending |
 | DED-02 | Phase 14 | Pending |
 | DED-03 | Phase 14 | Pending |
