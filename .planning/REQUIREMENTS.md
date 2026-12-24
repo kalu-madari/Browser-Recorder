@@ -9,10 +9,10 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### Stop-Time Snapshots, CLI & Docs (`CLI`, `DOC`)
 
-- [ ] **CLI-01**: `finalize_capture_session()` triggers a bounded final Stop snapshot (`web_storage`, `indexeddb`, `cache_storage`, `timing`, and final `cookies` diff) strictly **before** `begin_drain()` / `seal_and_flush()`, without stalling on closed/unresponsive tabs.
-- [ ] **CLI-02**: `record_cli.py` exposes all v2.0 configuration options (`--screenshot-mode`, `--screenshot-format`, `--screenshot-interval-ms`, `--max-screenshots`, `--max-screenshot-bytes`, `--dialog-policy`, `--max-indexeddb-size`, and `--no-*` toggles for each v2.0 stream).
-- [ ] **CLI-03**: `record_cli.py` supports `--export-har <path>` to export the finalized session cleanly to HAR 1.2 right after recording finishes (without mutating the capture directory).
-- [ ] **DOC-05**: Update `README.md` and `SKILL.md` for `schema_version: 3`, all v2.0/v3.0 manifests and capability flags, `export_har_cli.py`, and new `record_cli.py` flags.
+- [x] **CLI-01**: `finalize_capture_session()` triggers a bounded final Stop snapshot (`web_storage`, `indexeddb`, `cache_storage`, `timing`, and final `cookies` diff) strictly **before** `begin_drain()` / `seal_and_flush()`, without stalling on closed/unresponsive tabs.
+- [x] **CLI-02**: `record_cli.py` exposes all v2.0 configuration options (`--screenshot-mode`, `--screenshot-format`, `--screenshot-interval-ms`, `--max-screenshots`, `--max-screenshot-bytes`, `--dialog-policy`, `--max-indexeddb-size`, and `--no-*` toggles for each v2.0 stream).
+- [x] **CLI-03**: `record_cli.py` supports `--export-har <path>` to export the finalized session cleanly to HAR 1.2 right after recording finishes (without mutating the capture directory).
+- [x] **DOC-05**: Update `README.md` and `SKILL.md` for `schema_version: 3`, all v2.0/v3.0 manifests and capability flags, `export_har_cli.py`, and new `record_cli.py` flags.
 
 ### GUI Operator Controls (`GUI`)
 
@@ -58,10 +58,10 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| CLI-01 | Phase 12 | Pending |
-| CLI-02 | Phase 12 | Pending |
-| CLI-03 | Phase 12 | Pending |
-| DOC-05 | Phase 12 | Pending |
+| CLI-01 | Phase 12 | Complete |
+| CLI-02 | Phase 12 | Complete |
+| CLI-03 | Phase 12 | Complete |
+| DOC-05 | Phase 12 | Complete |
 | GUI-01 | Phase 13 | Pending |
 | GUI-02 | Phase 13 | Pending |
 | GUI-03 | Phase 13 | Pending |

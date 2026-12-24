@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v3.0
 milestone_name: Operator UX, Deduplication, Replay & Media
-current_phase: 12
-current_phase_name: Stop-Time Snapshots, CLI & Docs
-status: ready_to_execute
-stopped_at: Phase 12 planned (12-01, 12-02)
-last_updated: "2026-12-24T17:04:00.000Z"
+current_phase: 13
+current_phase_name: GUI Controls, Live Counters & HAR Export
+status: ready_to_discuss
+stopped_at: Phase 12 completed (490/490 tests passing)
+last_updated: "2026-12-24T17:10:00.000Z"
 last_activity: 2026-12-24
-last_activity_desc: "Phase 12 planned (2 waves: 12-01, 12-02)"
-state_head: 6c985f58b6777cf705c5d860f9c265d34844cb2a
+last_activity_desc: "Phase 12 executed and verified (2/2 plans, 490/490 tests)"
+state_head: b80d4b0
 progress:
   total_phases: 6
-  completed_phases: 0
+  completed_phases: 1
   total_plans: 2
-  completed_plans: 0
+  completed_plans: 2
 ---
 
 # Project State
@@ -24,14 +24,14 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 12 — Stop-Time Snapshots, CLI & Docs
+**Current focus:** Phase 13 — GUI Controls, Live Counters & HAR Export
 
 ## Current Position
 
-Phase: 12 (1 of 6 in v3.0: Phases 12–17)
-Plan: 2 plans (12-01, 12-02)
-Status: Ready to execute Phase 12
-Last activity: 2026-12-24 — Phase 12 planned (2 waves: 12-01, 12-02)
+Phase: 13 (2 of 6 in v3.0: Phases 12–17)
+Plan: Ready to discuss/plan Phase 13
+Status: Phase 12 complete (2/2 plans, 490/490 tests passing)
+Last activity: 2026-12-24 — Phase 12 executed and verified (2/2 plans, 490/490 tests)
 
 ## Accumulated Context
 

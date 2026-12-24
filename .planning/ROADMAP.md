@@ -24,7 +24,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 
 ## Active Phases (v3.0)
 
-- [ ] **Phase 12: Stop-Time Snapshots, CLI & Docs** - Trigger final storage/timing/cookie snapshots before `begin_drain()`, expose all v2.0 flags + `--export-har` in `record_cli.py`, and update `README.md` / `SKILL.md` for `schema_version: 3`.
+- [x] **Phase 12: Stop-Time Snapshots, CLI & Docs** - Trigger final storage/timing/cookie snapshots before `begin_drain()`, expose all v2.0 flags + `--export-har` in `record_cli.py`, and update `README.md` / `SKILL.md` for `schema_version: 3`. (completed 2026-12-24)
 - [ ] **Phase 13: GUI Controls, Live Counters & HAR Export** - Add v2.0 capture controls, non-blocking live v2.0 stream counters, and background **Export HAR…** in `gui.py`.
 - [ ] **Phase 14: Content-Addressed Deduplication** - Add SHA-256 deduplication (`enable_dedup`) for `resources/`, `screenshots/`, and `screencast/` with `dedup_hits` / `dedup_bytes_saved` metrics.
 - [ ] **Phase 15: Replay Expansion for State, SSE & Dialogs** - Add opt-in `--seed-storage`, `--replay-sse`, and `--replay-dialogs` on `ReplaySession` / `replay_cli.py` while keeping strict isolation truthful.
@@ -41,9 +41,9 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   1. `finalize_capture_session()` captures final `web_storage`, `indexeddb`, `cache_storage`, `timing`, and `cookies` diff before `begin_drain()` without hanging on unresponsive tabs.
   2. `record_cli.py` accepts all v2.0 toggles/caps and `--export-har <path>`.
   3. `README.md` and `SKILL.md` accurately document `schema_version: 3`, all manifests, `export_har_cli.py`, and new CLI flags.
-**Plans**: 2 plans
-- [ ] 12-01-PLAN.md — Pre-drain `snapshot_final_state()`, full v2.0 `record_cli.py` flags & `--export-har` (`CLI-01`..`CLI-03`)
-- [ ] 12-02-PLAN.md — Sync `README.md` and `SKILL.md` to `schema_version: 3` (`DOC-05`)
+**Plans**: 2/2 plans complete
+- [x] 12-01-PLAN.md — Pre-drain `snapshot_final_state()`, full v2.0 `record_cli.py` flags & `--export-har` (`CLI-01`..`CLI-03`)
+- [x] 12-02-PLAN.md — Sync `README.md` and `SKILL.md` to `schema_version: 3` (`DOC-05`)
 
 ### Phase 13: GUI Controls, Live Counters & HAR Export
 **Goal**: Give desktop operators direct control, live visibility into v2.0 streams, and one-click background HAR 1.2 export without blocking Tkinter.
@@ -100,7 +100,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 12. Stop-Time Snapshots, CLI & Docs | 0/0 | Not started | - |
+| 12. Stop-Time Snapshots, CLI & Docs | 2/2 | Complete | 2026-12-24 |
 | 13. GUI Controls, Live Counters & HAR Export | 0/0 | Not started | - |
 | 14. Content-Addressed Deduplication | 0/0 | Not started | - |
 | 15. Replay Expansion for State, SSE & Dialogs | 0/0 | Not started | - |
