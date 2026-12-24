@@ -41,6 +41,11 @@ from replay.loader import RecordingLoader
 from replay.matcher import RequestMatcher
 from replay.network import NetworkInterceptor
 from replay.pages import PageManager
+from replay.state import (
+    build_storage_init_script,
+    normalize_cookie_for_playwright,
+    select_earliest_storage_snapshots,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,11 +99,17 @@ class ReplaySession:
         headless: bool = True,
         strict: bool = True,
         ignore_https_errors: bool = False,
+        seed_storage: bool = False,
+        replay_sse: bool = False,
+        replay_dialogs: bool = False,
     ):
         self.capture_dir = capture_dir
         self.headless = headless
         self.strict = strict
         self.ignore_https_errors = ignore_https_errors
+        self.seed_storage = seed_storage
+        self.replay_sse = replay_sse
+        self.replay_dialogs = replay_dialogs
 
         # Sub-components
         self.loader = RecordingLoader(capture_dir)
@@ -112,6 +123,13 @@ class ReplaySession:
         self._warnings: List[ReplayWarning] = []
         self._unsupported_features: List[ReplayWarning] = []
         self._blocked_ws_urls: set[str] = set()
+
+        # Opt-in replay expansion state (Phase 15)
+        self._storage_snapshots: dict[str, dict[str, dict[str, str]]] = {}
+        self._storage_truncated_origins: List[str] = []
+        self._sse_by_seq: dict[int, List[dict]] = {}
+        self._uncorrelated_sse_count: int = 0
+        self._dialog_replayer = None
 
         # Cached navigation records from single-pass recording load
         self._nav_records: List[dict] = []
@@ -132,6 +150,7 @@ class ReplaySession:
             self._load_recording()
             self._launch_browser()
             self._install_network_interceptor()
+            self._seed_initial_state()
             self._replay_navigations()
         except ReplayFatal as exc:
             self._fatal_mismatches.append(exc)
@@ -230,6 +249,30 @@ class ReplaySession:
         # Note: capabilities["workers"] == "supported" without recorded workers.jsonl rows
         # does NOT fail replay (avoids false positives when a page created zero workers).
         for label, filename in _BEHAVIORAL_V2_STREAMS:
+            if filename == "web_storage.jsonl" and self.seed_storage:
+                snapshots, truncated_origins, total_rows = (
+                    select_earliest_storage_snapshots(
+                        self.loader.iter_optional_jsonl(filename, label=label)
+                    )
+                )
+                if snapshots:
+                    self._storage_snapshots = snapshots
+                    self._storage_truncated_origins = truncated_origins
+                    logger.info(
+                        "Loaded %d seedable web storage origin snapshot(s) from %s",
+                        len(snapshots),
+                        filename,
+                    )
+                elif total_rows > 0:
+                    self._unsupported(
+                        UnsupportedReplayFeature(
+                            f"Recorded {label} ({total_rows}) contain no seedable snapshots and are not replayed in Strict Mock Mode",
+                            feature=label,
+                            count=total_rows,
+                        )
+                    )
+                continue
+
             count = _count_optional(
                 self.loader.iter_optional_jsonl(filename, label=label)
             )
@@ -304,6 +347,68 @@ class ReplaySession:
             lambda route, request: self.interceptor.handle_route(route, request),
         )
         logger.info("Strict Mock Mode: HTTP + WebSocket interceptors installed")
+
+    def _seed_initial_state(self) -> None:
+        """Seed earliest Web Storage snapshots and context_cookies when opted in."""
+        if not self.seed_storage:
+            return
+
+        for origin in self._storage_truncated_origins:
+            self._warn(
+                ReplayWarning(
+                    f"Seeded web storage snapshot for origin {origin!r} was truncated during capture",
+                    feature="web storage",
+                    origin=origin,
+                )
+            )
+
+        if self._storage_snapshots:
+            init_script = build_storage_init_script(self._storage_snapshots)
+            self._context.add_init_script(init_script)
+            logger.info(
+                "Installed web storage init script for %d origin(s)",
+                len(self._storage_snapshots),
+            )
+
+        raw_cookies = self.loader.session_info().get("context_cookies") or []
+        if not isinstance(raw_cookies, list):
+            self._warn(
+                ReplayWarning(
+                    "session.json context_cookies is not a list; skipping cookie seeding",
+                    feature="context_cookies",
+                )
+            )
+            return
+
+        seeded_cookies = 0
+        for idx, raw_cookie in enumerate(raw_cookies):
+            normalized = normalize_cookie_for_playwright(raw_cookie)
+            if normalized is None:
+                cookie_name = (
+                    raw_cookie.get("name") if isinstance(raw_cookie, dict) else None
+                )
+                self._warn(
+                    ReplayWarning(
+                        f"Skipped invalid cookie at index {idx} (name={cookie_name!r}) during replay seeding",
+                        feature="context_cookies",
+                        index=idx,
+                    )
+                )
+                continue
+            try:
+                self._context.add_cookies([normalized])
+                seeded_cookies += 1
+            except Exception as exc:
+                self._warn(
+                    ReplayWarning(
+                        f"Skipped cookie {normalized.get('name')!r} during replay seeding: {exc}",
+                        feature="context_cookies",
+                        name=normalized.get("name"),
+                        detail=str(exc),
+                    )
+                )
+
+        logger.info("Seeded %d/%d cookie(s) from context_cookies", seeded_cookies, len(raw_cookies))
 
     def _record_blocked_websocket(self, url: str, *, source: str) -> None:
         """Record a live WebSocket attempt blocked/observed during replay."""
