@@ -46,10 +46,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### Visual, HAR & Session Metadata (`VIS`)
 
-- [ ] **VIS-01**: User can enable configurable screenshot capture (`off` / `navigation` / `interaction` / `interval`, defaulting to `off` or explicit opt-in) saved to `screenshots/` + `screenshots.jsonl` with bounded max count and byte size.
-- [ ] **VIS-02**: User can export any recorded session directory to standard **HAR 1.2** JSON via a dedicated exporter module / CLI (`export_har_cli.py`).
-- [ ] **VIS-03**: Recorder captures Navigation Timing and Resource Timing waterfall metrics (DNS, TCP connect, TLS, TTFB, download, DOMContentLoaded, load) to `timing.jsonl`.
-- [ ] **VIS-04**: Recorder captures session environment metadata (`viewport`, `devicePixelRatio`, `userAgent`, `locale`, `timezone`) in `session.json` and CDP TLS `securityDetails` (protocol, cipher, issuer, subject, validity) on HTTPS responses.
+- [x] **VIS-01**: User can enable configurable screenshot capture (`off` / `navigation` / `interaction` / `interval`, defaulting to `off` or explicit opt-in) saved to `screenshots/` + `screenshots.jsonl` with bounded max count and byte size.
+- [x] **VIS-02**: User can export any recorded session directory to standard **HAR 1.2** JSON via a dedicated exporter module / CLI (`export_har_cli.py`).
+- [x] **VIS-03**: Recorder captures Navigation Timing and Resource Timing waterfall metrics (DNS, TCP connect, TLS, TTFB, download, DOMContentLoaded, load) to `timing.jsonl`.
+- [x] **VIS-04**: Recorder captures session environment metadata (`viewport`, `devicePixelRatio`, `userAgent`, `locale`, `timezone`) in `session.json` and CDP TLS `securityDetails` (protocol, cipher, issuer, subject, validity) on HTTPS responses.
 
 ## Future Requirements (Deferred)
 
@@ -94,10 +94,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 | STR-02 | Phase 10 | Complete |
 | STR-03 | Phase 10 | Complete |
 | STR-04 | Phase 10 | Complete |
-| VIS-01 | Phase 11 | Pending |
-| VIS-02 | Phase 11 | Pending |
-| VIS-03 | Phase 11 | Pending |
-| VIS-04 | Phase 11 | Pending |
+| VIS-01 | Phase 11 | Complete |
+| VIS-02 | Phase 11 | Complete |
+| VIS-03 | Phase 11 | Complete |
+| VIS-04 | Phase 11 | Complete |
 
 **Coverage:**
 - v2.0 requirements: 26 total

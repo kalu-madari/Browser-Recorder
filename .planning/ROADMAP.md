@@ -22,7 +22,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 - [x] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links. (completed 2026-12-24)
 - [x] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes. (completed 2026-12-24)
 - [x] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata. (completed 2026-12-24)
-- [ ] **Phase 11: Visual Capture, HAR Export & Timing Metadata** - Add configurable bounded screenshots, a standalone HAR 1.2 exporter CLI, Navigation/Resource Timing waterfalls, session environment metadata, and CDP TLS `securityDetails`.
+- [x] **Phase 11: Visual Capture, HAR Export & Timing Metadata** - Add configurable bounded screenshots, a standalone HAR 1.2 exporter CLI, Navigation/Resource Timing waterfalls, session environment metadata, and CDP TLS `securityDetails`. (completed 2026-12-24)
 
 ## Phase Details
 
@@ -101,9 +101,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `export_har_cli.py` converts any v1/v2/v3 capture directory into valid HAR 1.2 JSON (verified structurally against HAR 1.2 required fields) without mutating the source capture.
   3. `timing.jsonl` captures Navigation Timing and Resource Timing waterfall metrics (DNS, connect, TLS, TTFB, download, DOMContentLoaded, load).
   4. `session.json` records `viewport`, `devicePixelRatio`, `userAgent`, `locale`, and `timezone`, and HTTPS response records include CDP TLS `securityDetails`.
-**Plans**: 2 plans
-- [ ] 11-01-PLAN.md — Bounded screenshots, Navigation/Resource Timing waterfalls, env metadata & TLS `securityDetails` (`VIS-01`, `VIS-03`, `VIS-04`)
-- [ ] 11-02-PLAN.md — Standalone HAR 1.2 exporter module & CLI (`VIS-02`)
+**Plans**: 2/2 plans complete
+- [x] 11-01-PLAN.md — Bounded screenshots, Navigation/Resource Timing waterfalls, env metadata & TLS `securityDetails` (`VIS-01`, `VIS-03`, `VIS-04`)
+- [x] 11-02-PLAN.md — Standalone HAR 1.2 exporter module & CLI (`VIS-02`)
 
 ## Progress
 
@@ -114,4 +114,4 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 | 8. Console, Errors, Dialogs & Browser Events | 2/2 | Complete | 2026-12-24 |
 | 9. Client-Side Storage & Live State | 2/2 | Complete | 2026-12-24 |
 | 10. SSE, Workers & Cross-Context Messaging | 2/2 | Complete | 2026-12-24 |
-| 11. Visual Capture, HAR Export & Timing Metadata | 0/0 | Not started | - |
+| 11. Visual Capture, HAR Export & Timing Metadata | 2/2 | Complete | 2026-12-24 |
