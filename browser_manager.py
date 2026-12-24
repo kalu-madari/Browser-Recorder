@@ -19,6 +19,10 @@ from storage_probes import (
     WEB_STORAGE_HOOK_JS,
     WEB_STORAGE_SNAPSHOT_JS,
 )
+from stream_probes import MESSAGING_HOOK_JS, WEBRTC_HOOK_JS
+
+_MAX_SSE_DATA_LEN = 65536
+_WORKER_TARGET_TYPES = ("worker", "service_worker", "shared_worker")
 
 try:
     from playwright_stealth import Stealth
@@ -462,6 +466,12 @@ class BrowserManager(threading.Thread):
         self._last_cookie_state: Dict[tuple, dict] = {}
         self._cookie_storage_ref = None
         self._cookie_event_counter = 0
+        self._sse_counter = 0
+        self._worker_counter = 0
+        self._messaging_counter = 0
+        self._webrtc_counter = 0
+        self._cdp_req_sequences: Dict[str, int] = {}
+        self._attached_worker_sessions: set = set()
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -888,6 +898,10 @@ class BrowserManager(threading.Thread):
             "indexeddb": "supported" if getattr(self.cfg, "enable_indexeddb_capture", True) else "disabled",
             "cache_storage": "supported" if getattr(self.cfg, "enable_cache_storage_capture", True) else "disabled",
             "cookies_live": "supported" if (getattr(self.cfg, "save_cookies", True) and getattr(self.cfg, "enable_live_cookies", True)) else "disabled",
+            "sse": "supported" if getattr(self.cfg, "enable_sse_capture", True) else "disabled",
+            "workers": "supported" if getattr(self.cfg, "enable_worker_capture", True) else "disabled",
+            "messaging": "supported" if getattr(self.cfg, "enable_messaging_capture", True) else "disabled",
+            "webrtc": "supported" if getattr(self.cfg, "enable_webrtc_capture", True) else "disabled",
         }
         if self._cdp_attached:
             caps["downloads"] = "unsupported_main_chrome_no_defaults"
@@ -963,6 +977,14 @@ class BrowserManager(threading.Thread):
                 if getattr(self.cfg, "enable_web_storage_capture", True):
                     self.context.expose_binding("record_web_storage", self._on_web_storage_event)
                     self.context.add_init_script(WEB_STORAGE_HOOK_JS)
+
+                if getattr(self.cfg, "enable_messaging_capture", True):
+                    self.context.expose_binding("record_messaging", self._on_messaging_event)
+                    self.context.add_init_script(MESSAGING_HOOK_JS)
+
+                if getattr(self.cfg, "enable_webrtc_capture", True):
+                    self.context.expose_binding("record_webrtc", self._on_webrtc_event)
+                    self.context.add_init_script(WEBRTC_HOOK_JS)
 
                 if self.cfg.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
@@ -1921,6 +1943,31 @@ class BrowserManager(threading.Thread):
             if getattr(self.cfg, "enable_dialog_capture", True) and self._resolve_dialog_policy() == "observe_cdp":
                 cdp.on("Page.javascriptDialogOpening", lambda event: self._on_cdp_dialog_opening(page_id, event))
                 cdp.on("Page.javascriptDialogClosed", lambda event: self._on_cdp_dialog_closed(page_id, event))
+            if getattr(self.cfg, "enable_sse_capture", True):
+                cdp.on("Network.eventSourceMessageReceived", lambda event: self._on_cdp_sse_message(page_id, event))
+            if getattr(self.cfg, "enable_worker_capture", True):
+                cdp.on("Target.attachedToTarget", lambda event: self._on_cdp_target_attached(page_id, event))
+                cdp.on("Target.detachedFromTarget", lambda event: self._on_cdp_target_detached(page_id, event))
+                try:
+                    cdp.send(
+                        "Target.setAutoAttach",
+                        {
+                            "autoAttach": True,
+                            "waitForDebuggerOnStart": False,
+                            "flatten": True,
+                        },
+                    )
+                except Exception as exc:
+                    logger.debug("Target.setAutoAttach unsupported/failed for %s: %s", page_id, exc)
+                    self._emit_worker_event(
+                        page_id,
+                        {
+                            "kind": "lifecycle",
+                            "event": "attach_error",
+                            "target_type": "auto_attach",
+                            "error": str(exc),
+                        },
+                    )
             cdp.send("Network.enable")
             cdp.send("Page.enable")
         except Exception as e:
@@ -2004,6 +2051,8 @@ class BrowserManager(threading.Thread):
             page.on("crash", lambda p: self._on_page_crash(page_id, p))
         if getattr(self.cfg, "enable_dialog_capture", True) and self._resolve_dialog_policy() != "observe_cdp":
             page.on("dialog", lambda d: self._on_playwright_dialog(page_id, d))
+        if getattr(self.cfg, "enable_worker_capture", True):
+            page.on("worker", lambda w: self._on_worker_attached(page_id, w))
         
         # Schedule CDP attachment outside the on("page") callback
         if self.cfg.enable_cdp:
@@ -2599,6 +2648,182 @@ class BrowserManager(threading.Thread):
         request_id = event.get("requestId")
         if url and initiator and request_id:
             self.recorder.attach_cdp_request(url, method, request_id, initiator, event, page_id)
+            try:
+                rec = self.recorder.pending_cdp.get(request_id)
+                if rec is not None and rec.sequence is not None:
+                    if len(self._cdp_req_sequences) > 10000:
+                        self._cdp_req_sequences.clear()
+                    self._cdp_req_sequences[request_id] = rec.sequence
+            except Exception:
+                pass
+
+    def _on_cdp_sse_message(self, page_id: str, event: dict) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_sse_capture", True):
+            return
+        if not isinstance(event, dict):
+            return
+        import datetime
+        request_id = event.get("requestId")
+        txn_seq = self._cdp_req_sequences.get(request_id) if request_id else None
+        if txn_seq is None and request_id:
+            try:
+                rec = self.recorder.pending_cdp.get(request_id)
+                if rec is not None:
+                    txn_seq = rec.sequence
+            except Exception:
+                txn_seq = None
+        data, truncated = _truncate_str(event.get("data", ""), _MAX_SSE_DATA_LEN)
+        with self.recorder.lock:
+            self._sse_counter += 1
+            eid = f"sse-{self._sse_counter:06d}"
+        record = {
+            "event_id": eid,
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "request_id": request_id,
+            "transaction_sequence": txn_seq,
+            "event_name": event.get("eventName"),
+            "sse_event_id": event.get("eventId"),
+            "data": data,
+            "truncated": truncated,
+            "cdp_timestamp": event.get("timestamp"),
+        }
+        self._submit_stream_event("sse", "sse.jsonl", record, required=False)
+
+    def _emit_worker_event(self, page_id: str, fields: dict) -> None:
+        if not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_worker_capture", True):
+            return
+        import datetime
+        with self.recorder.lock:
+            self._worker_counter += 1
+            wid = f"wrk-{self._worker_counter:06d}"
+        record = dict(fields)
+        record["event_id"] = wid
+        record["page_id"] = page_id
+        record["timestamp"] = datetime.datetime.now().isoformat()
+        self._submit_stream_event("workers", "workers.jsonl", record, required=False)
+
+    def _on_worker_attached(self, page_id: str, worker) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        url = ""
+        try:
+            url = getattr(worker, "url", "") or ""
+        except Exception:
+            url = ""
+        self._emit_worker_event(
+            page_id,
+            {
+                "kind": "lifecycle",
+                "event": "created",
+                "target_type": "worker",
+                "url": url,
+                "source": "playwright",
+            },
+        )
+        try:
+            worker.on(
+                "close",
+                lambda w: self._emit_worker_event(
+                    page_id,
+                    {
+                        "kind": "lifecycle",
+                        "event": "closed",
+                        "target_type": "worker",
+                        "url": getattr(w, "url", url) or url,
+                        "source": "playwright",
+                    },
+                ),
+            )
+        except Exception:
+            pass
+
+    def _on_cdp_target_attached(self, page_id: str, event: dict) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not isinstance(event, dict):
+            return
+        tinfo = event.get("targetInfo") or {}
+        ttype = str(tinfo.get("type", "") or "").lower()
+        if ttype not in _WORKER_TARGET_TYPES:
+            return
+        session_id = event.get("sessionId")
+        if session_id:
+            self._attached_worker_sessions.add(session_id)
+        self._emit_worker_event(
+            page_id,
+            {
+                "kind": "lifecycle",
+                "event": "attached",
+                "target_type": ttype,
+                "target_id": tinfo.get("targetId"),
+                "session_id": session_id,
+                "url": tinfo.get("url", ""),
+                "source": "cdp_target",
+            },
+        )
+
+    def _on_cdp_target_detached(self, page_id: str, event: dict) -> None:
+        if not self.recorder.can_admit_new():
+            return
+        if not isinstance(event, dict):
+            return
+        session_id = event.get("sessionId")
+        if not session_id or session_id not in self._attached_worker_sessions:
+            return
+        self._attached_worker_sessions.discard(session_id)
+        self._emit_worker_event(
+            page_id,
+            {
+                "kind": "lifecycle",
+                "event": "detached",
+                "target_id": event.get("targetId"),
+                "session_id": session_id,
+                "source": "cdp_target",
+            },
+        )
+
+    def _on_messaging_event(self, source, payload) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_messaging_capture", True):
+            return
+        if not isinstance(payload, dict):
+            return
+        page = source.get("page") if isinstance(source, dict) else None
+        page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
+        import datetime
+        with self.recorder.lock:
+            self._messaging_counter += 1
+            mid = f"msg-{self._messaging_counter:06d}"
+        record = dict(payload)
+        record["event_id"] = mid
+        record["page_id"] = page_id
+        record["timestamp"] = datetime.datetime.now().isoformat()
+        self._submit_stream_event("messaging", "messaging.jsonl", record, required=False)
+
+    def _on_webrtc_event(self, source, payload) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_webrtc_capture", True):
+            return
+        if not isinstance(payload, dict):
+            return
+        page = source.get("page") if isinstance(source, dict) else None
+        page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
+        import datetime
+        with self.recorder.lock:
+            self._webrtc_counter += 1
+            wid = f"rtc-{self._webrtc_counter:06d}"
+        record = dict(payload)
+        record["event_id"] = wid
+        record["page_id"] = page_id
+        record["timestamp"] = datetime.datetime.now().isoformat()
+        self._submit_stream_event("webrtc", "webrtc.jsonl", record, required=False)
 
     def trigger_dom_snapshot(self):
         self._enqueue_command({"action": "capture_dom"}, critical=False)
