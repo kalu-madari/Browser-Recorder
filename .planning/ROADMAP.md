@@ -17,7 +17,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 - Integer phases (6, 7, 8, 9, 10, 11): Planned v2.0 milestone work (continues from v1.0 Phases 1–5)
 - Decimal phases (e.g., 6.1, 6.2): Urgent insertions (created via `/gsd-phase --insert`)
 
-- [ ] **Phase 6: Schema v3 Foundation & Replay Compatibility** - Bump `SCHEMA_VERSION = 3` (with `v1`/`v2` replay compat), standardize `session.json` capability reporting for new streams, and define generic bounded `PersistenceWorker` write paths.
+- [x] **Phase 6: Schema v3 Foundation & Replay Compatibility** - Bump `SCHEMA_VERSION = 3` (with `v1`/`v2` replay compat), standardize `session.json` capability reporting for new streams, and define generic bounded `PersistenceWorker` write paths. (completed 2026-12-24)
 - [ ] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes.
 - [ ] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links.
 - [ ] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes.
@@ -35,9 +35,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `session.json` emits explicit `capabilities` entries for every v2.0 stream, and `replay_cli.py` / `ReplaySession` reports captured un-replayed v2.0 streams honestly under strict and non-strict policies (never crashing or falsely passing).
   3. `PersistenceWorker` and `StorageManager` expose clean bounded JSONL/artifact write helpers that enforce caps and propagate `StorageWriteResult` errors to session finalize status.
   4. All existing v1.0 regression tests (`pytest -c pytest-recorder.ini`) stay green alongside new `v3` contract tests.
-**Plans**: 2 plans
-- [ ] 06-01-PLAN.md — `SCHEMA_VERSION = 3`, v2.0 capability defaults, lazy stream helpers & generic `PersistenceWorker` tasks (`SCH-01`, `SCH-03`)
-- [ ] 06-02-PLAN.md — Replay loader v3 compat & split observational/behavioral stream verdict policy (`SCH-01`, `SCH-02`)
+**Plans**: 2/2 plans complete
+- [x] 06-01-PLAN.md — `SCHEMA_VERSION = 3`, v2.0 capability defaults, lazy stream helpers & generic `PersistenceWorker` tasks (`SCH-01`, `SCH-03`)
+- [x] 06-02-PLAN.md — Replay loader v3 compat & split observational/behavioral stream verdict policy (`SCH-01`, `SCH-02`)
 
 ### Phase 7: DOM & Interaction Completeness
 **Goal**: Eliminate silent mutation drops, enrich DOM/mutation fidelity (including newly created closed shadow roots), capture all modern user interactions and keyboard/clipboard/file details, and snapshot SPA navigations.
@@ -99,7 +99,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 6. Schema v3 Foundation & Replay Compatibility | 0/0 | Not started | - |
+| 6. Schema v3 Foundation & Replay Compatibility | 2/2 | Complete | 2026-12-24 |
 | 7. DOM & Interaction Completeness | 0/0 | Not started | - |
 | 8. Console, Errors, Dialogs & Browser Events | 0/0 | Not started | - |
 | 9. Client-Side Storage & Live State | 0/0 | Not started | - |

@@ -9,9 +9,9 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### Schema & Replay Compatibility (`SCH`)
 
-- [ ] **SCH-01**: Bump `SCHEMA_VERSION` from `2` to `3` in `models.py`, `session.json`, and manifests, while `replay/loader.py` accepts `v1`, `v2`, and `v3` (warning on legacy `v1` and rejecting future/invalid versions).
-- [ ] **SCH-02**: Record explicit per-feature capability flags in `session.json` (`capabilities`) and have strict replay report new un-replayed captured streams honestly rather than falsely passing or crashing.
-- [ ] **SCH-03**: Route every new v2.0 disk write through the bounded single-consumer `PersistenceWorker` with configurable item/byte caps and structured `StorageWriteResult` error propagation.
+- [x] **SCH-01**: Bump `SCHEMA_VERSION` from `2` to `3` in `models.py`, `session.json`, and manifests, while `replay/loader.py` accepts `v1`, `v2`, and `v3` (warning on legacy `v1` and rejecting future/invalid versions).
+- [x] **SCH-02**: Record explicit per-feature capability flags in `session.json` (`capabilities`) and have strict replay report new un-replayed captured streams honestly rather than falsely passing or crashing.
+- [x] **SCH-03**: Route every new v2.0 disk write through the bounded single-consumer `PersistenceWorker` with configurable item/byte caps and structured `StorageWriteResult` error propagation.
 
 ### Client-Side Storage & State (`STO`)
 
@@ -72,9 +72,9 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| SCH-01 | Phase 6 | Pending |
-| SCH-02 | Phase 6 | Pending |
-| SCH-03 | Phase 6 | Pending |
+| SCH-01 | Phase 6 | Complete |
+| SCH-02 | Phase 6 | Complete |
+| SCH-03 | Phase 6 | Complete |
 | DOM-01 | Phase 7 | Pending |
 | DOM-02 | Phase 7 | Pending |
 | DOM-03 | Phase 7 | Pending |
