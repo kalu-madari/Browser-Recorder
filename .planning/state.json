@@ -31,13 +31,13 @@
     {
       "number": "17",
       "name": "`main_chrome` Download Capture via CDP",
-      "status": "pending"
+      "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 17)",
-    "reason": "Phase 6 of 6 — needs a plan"
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
   },
-  "updated_at": "2026-12-24T18:32:19.711Z"
+  "updated_at": "2026-12-24T18:56:16.897Z"
 }

@@ -41,8 +41,8 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### `main_chrome` Downloads (`DWN`)
 
-- [ ] **DWN-01**: In `main_chrome` mode (`_cdp_attached=True`), attempt CDP `Browser.setDownloadBehavior(behavior="allowAndName", downloadPath=..., eventsEnabled=True)` + `Browser.downloadWillBegin` / `Browser.downloadProgress` to capture real downloaded files into `downloads/` (bounded by `max_resource_size`, Windows-safe finalized names).
-- [ ] **DWN-02**: Report capability honestly (`"supported_cdp_behavior"` when Chrome accepts `Browser.setDownloadBehavior`, falling back to `"unsupported_main_chrome_no_defaults"` if rejected or unsupported), verified safely against an isolated temp Chromium CDP instance (never touching real user profiles).
+- [x] **DWN-01**: In `main_chrome` mode (`_cdp_attached=True`), attempt CDP `Browser.setDownloadBehavior(behavior="allowAndName", downloadPath=..., eventsEnabled=True)` + `Browser.downloadWillBegin` / `Browser.downloadProgress` to capture real downloaded files into `downloads/` (bounded by `max_resource_size`, Windows-safe finalized names).
+- [x] **DWN-02**: Report capability honestly (`"supported_cdp_behavior"` when Chrome accepts `Browser.setDownloadBehavior`, falling back to `"unsupported_main_chrome_no_defaults"` if rejected or unsupported), verified safely against an isolated temp Chromium CDP instance (never touching real user profiles).
 
 ## Out of Scope
 
@@ -75,8 +75,8 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 | SCR-01 | Phase 16 | Complete |
 | SCR-02 | Phase 16 | Complete |
 | SCR-03 | Phase 16 | Complete |
-| DWN-01 | Phase 17 | Pending |
-| DWN-02 | Phase 17 | Pending |
+| DWN-01 | Phase 17 | Complete |
+| DWN-02 | Phase 17 | Complete |
 
 **Coverage:**
 - v3.0 requirements: 19 total
