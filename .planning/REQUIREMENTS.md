@@ -23,10 +23,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### Console, Errors, Dialogs & Browser Events (`EVT`)
 
-- [ ] **EVT-01**: User can capture `console.*` messages (`log`, `warn`, `error`, `info`, `debug`, serialized args, source location, timestamp, `page_id`) to `console.jsonl`.
-- [ ] **EVT-02**: User can capture uncaught page errors and unhandled promise rejections (`pageerror`) with message, stack trace, and `page_id` to `console.jsonl`.
-- [ ] **EVT-03**: User can capture browser dialogs (`alert`, `confirm`, `prompt`, `beforeunload`) with type, message, default value, and user/default action to `dialogs.jsonl` without breaking normal interaction.
-- [ ] **EVT-04**: User can capture renderer `crash` events and `filechooser` events (metadata + selected file names/sizes) and link popup/new-tab `opener_page_id` relationships across `session.json` / `navigation.jsonl`.
+- [x] **EVT-01**: User can capture `console.*` messages (`log`, `warn`, `error`, `info`, `debug`, serialized args, source location, timestamp, `page_id`) to `console.jsonl`.
+- [x] **EVT-02**: User can capture uncaught page errors and unhandled promise rejections (`pageerror`) with message, stack trace, and `page_id` to `console.jsonl`.
+- [x] **EVT-03**: User can capture browser dialogs (`alert`, `confirm`, `prompt`, `beforeunload`) with type, message, default value, and user/default action to `dialogs.jsonl` without breaking normal interaction.
+- [x] **EVT-04**: User can capture renderer `crash` events and `filechooser` events (metadata + selected file names/sizes) and link popup/new-tab `opener_page_id` relationships across `session.json` / `navigation.jsonl`.
 
 ### SSE, Workers & Cross-Context Messaging (`STR`)
 
@@ -81,10 +81,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 | DOM-04 | Phase 7 | Complete |
 | DOM-05 | Phase 7 | Complete |
 | DOM-06 | Phase 7 | Complete |
-| EVT-01 | Phase 8 | Pending |
-| EVT-02 | Phase 8 | Pending |
-| EVT-03 | Phase 8 | Pending |
-| EVT-04 | Phase 8 | Pending |
+| EVT-01 | Phase 8 | Complete |
+| EVT-02 | Phase 8 | Complete |
+| EVT-03 | Phase 8 | Complete |
+| EVT-04 | Phase 8 | Complete |
 | STO-01 | Phase 9 | Pending |
 | STO-02 | Phase 9 | Pending |
 | STO-03 | Phase 9 | Pending |

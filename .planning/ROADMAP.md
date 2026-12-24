@@ -19,7 +19,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 
 - [x] **Phase 6: Schema v3 Foundation & Replay Compatibility** - Bump `SCHEMA_VERSION = 3` (with `v1`/`v2` replay compat), standardize `session.json` capability reporting for new streams, and define generic bounded `PersistenceWorker` write paths. (completed 2026-12-24)
 - [x] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes. (completed 2026-12-24)
-- [ ] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links.
+- [x] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links. (completed 2026-12-24)
 - [ ] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes.
 - [ ] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata.
 - [ ] **Phase 11: Visual Capture, HAR Export & Timing Metadata** - Add configurable bounded screenshots, a standalone HAR 1.2 exporter CLI, Navigation/Resource Timing waterfalls, session environment metadata, and CDP TLS `securityDetails`.
@@ -62,9 +62,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `console.jsonl` records uncaught `pageerror` exceptions and unhandled promise rejections with message and stack trace.
   3. `dialogs.jsonl` records `alert`, `confirm`, `prompt`, and `beforeunload` events (type, message, default value, action) without deadlocking Playwright or breaking user interaction.
   4. Renderer `crash` events, `filechooser` metadata (file names/sizes), and popup/new-tab `opener_page_id` links are captured and verified against local test pages.
-**Plans**: 2 plans
-- [ ] 08-01-PLAN.md — Console, `pageerror`, renderer `crash`, bounded arg serialization & auto dialog handling (`EVT-01`..`EVT-03`)
-- [ ] 08-02-PLAN.md — Popup `opener_page_id` links & non-blocking `filechooser` tracking (`EVT-04`)
+**Plans**: 2/2 plans complete
+- [x] 08-01-PLAN.md — Console, `pageerror`, renderer `crash`, bounded arg serialization & auto dialog handling (`EVT-01`..`EVT-03`)
+- [x] 08-02-PLAN.md — Popup `opener_page_id` links & non-blocking `filechooser` tracking (`EVT-04`)
 
 ### Phase 9: Client-Side Storage & Live State
 **Goal**: Capture full browser-side persistence state — not just end-of-session cookies — with bounded snapshots and live mutation timelines.
@@ -105,7 +105,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 |-------|----------------|--------|-----------|
 | 6. Schema v3 Foundation & Replay Compatibility | 2/2 | Complete | 2026-12-24 |
 | 7. DOM & Interaction Completeness | 2/2 | Complete | 2026-12-24 |
-| 8. Console, Errors, Dialogs & Browser Events | 0/0 | Not started | - |
+| 8. Console, Errors, Dialogs & Browser Events | 2/2 | Complete | 2026-12-24 |
 | 9. Client-Side Storage & Live State | 0/0 | Not started | - |
 | 10. SSE, Workers & Cross-Context Messaging | 0/0 | Not started | - |
 | 11. Visual Capture, HAR Export & Timing Metadata | 0/0 | Not started | - |
