@@ -75,7 +75,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `indexeddb.jsonl` / `indexeddb/` captures database/object-store/record snapshots bounded by `max_indexeddb_size` (with explicit truncation metadata when capped).
   3. `cache_storage.jsonl` records cache names, request URLs, response headers, and sizes within configured bounds.
   4. `cookies.jsonl` records live cookie jar additions, updates, and deletions during `RECORDING` alongside the final Stop snapshot.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 09-01-PLAN.md — Config flags, `storage_probes.py`, Web Storage hooks/snapshots & 1.5s live cookie polling (`STO-01`, `STO-02`, `STO-05`)
+- [ ] 09-02-PLAN.md — Bounded `IndexedDB` `"stream_artifact"` snapshots & `Cache Storage` metadata (`STO-03`, `STO-04`)
 
 ### Phase 10: SSE, Workers & Cross-Context Messaging
 **Goal**: Capture streaming events, background worker contexts, cross-frame messaging, and WebRTC signaling so modern reactive/real-time web apps are fully recorded.

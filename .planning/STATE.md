@@ -3,16 +3,16 @@ gsd_state_version: "1.0"
 milestone: v2.0
 current_phase: 09
 current_phase_name: Client-Side Storage & Live State
-status: ready_to_discuss
-stopped_at: Phase 9 context gathered
-last_updated: "2026-12-24T16:18:46.483Z"
+status: ready_to_execute
+stopped_at: Phase 9 planned (09-01, 09-02)
+last_updated: "2026-12-24T16:21:00.000Z"
 last_activity: 2026-12-24
-last_activity_desc: Phase 8 executed and verified (2/2 plans, 471/471 tests)
+last_activity_desc: Phase 9 planned (2 waves: 09-01, 09-02)
 state_head: 925cf94cc47618cf69ee5f077ff623c3fedfe346
 progress:
   total_phases: 6
   completed_phases: 3
-  total_plans: 6
+  total_plans: 8
   completed_plans: 6
 milestone_name: Full-Fidelity Browser Capture
 ---
@@ -29,9 +29,9 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
 ## Current Position
 
 Phase: 09 (4 of 6 in v2.0: Phases 6–11)
-Plan: Ready to discuss/plan Phase 9
-Status: Phase 8 complete (2/2 plans, 471/471 tests passing)
-Last activity: 2026-12-24 — Phase 8 executed and verified (2/2 plans, 471/471 tests)
+Plan: 2 plans (09-01, 09-02)
+Status: Ready to execute Phase 9
+Last activity: 2026-12-24 — Phase 9 planned (2 waves: 09-01, 09-02)
 
 ## Performance Metrics
 
