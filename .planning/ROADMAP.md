@@ -49,7 +49,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   3. `interaction.jsonl` captures `pointer*`, `touch*`, `drag*`/`drop`, `wheel`, `contextmenu`, `resize`, `visibilitychange`, `selectionchange`, and hover events (with throttling for high-frequency streams) plus modifier flags, `code`, `repeat`, clipboard content, `contenteditable` values, and file input metadata.
   4. Newly created `closed` shadow roots tracked via `WeakMap` inside the `attachShadow` hook appear in DOM snapshots alongside `open` shadow roots (pre-existing closed roots remain documented as unavailable).
   5. SPA route changes (`pushState`/`replaceState`/`popstate`/`hashchange`) and unload transitions trigger DOM snapshots alongside `page.on("load")`.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 07-01-PLAN.md — Rich mutations, 250ms idle/unload/SPA flush, expanded throttled interactions & `InteractionRecord` details (`DOM-01`..`DOM-04`)
+- [ ] 07-02-PLAN.md — Closed shadow DOM `WeakMap` tracking & debounced SPA/unload DOM snapshots (`DOM-05`, `DOM-06`)
 
 ### Phase 8: Console, Errors, Dialogs & Browser Events
 **Goal**: Capture runtime diagnostics and browser-level UI/lifecycle events without interrupting page behavior.
