@@ -1,43 +1,43 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.0",
+  "milestone": "v3.0 — Operator UX, Deduplication, Replay & Media",
   "phases": [
     {
-      "number": "6",
-      "name": "Schema v3 Foundation & Replay Compatibility",
+      "number": "12",
+      "name": "Stop-Time Snapshots, CLI & Docs",
       "status": "complete"
     },
     {
-      "number": "7",
-      "name": "DOM & Interaction Completeness",
+      "number": "13",
+      "name": "GUI Controls, Live Counters & HAR Export",
       "status": "complete"
     },
     {
-      "number": "8",
-      "name": "Console, Errors, Dialogs & Browser Events",
+      "number": "14",
+      "name": "Content-Addressed Deduplication",
       "status": "complete"
     },
     {
-      "number": "9",
-      "name": "Client-Side Storage & Live State",
-      "status": "complete"
+      "number": "15",
+      "name": "Replay Expansion for State, SSE & Dialogs",
+      "status": "pending"
     },
     {
-      "number": "10",
-      "name": "SSE, Workers & Cross-Context Messaging",
-      "status": "complete"
+      "number": "16",
+      "name": "Continuous Screencast Recording",
+      "status": "pending"
     },
     {
-      "number": "11",
-      "name": "Visual Capture, HAR Export & Timing Metadata",
-      "status": "complete"
+      "number": "17",
+      "name": "`main_chrome` Download Capture via CDP",
+      "status": "pending"
     }
   ],
   "next": {
-    "command": "/gsd-new-milestone",
-    "label": "Start a new milestone",
-    "reason": "All phases complete — start a new milestone"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step (plan phase 15)",
+    "reason": "Phase 4 of 6 — needs a plan"
   },
-  "updated_at": "2026-12-24T16:54:15.677Z"
+  "updated_at": "2026-12-24T17:48:10.284Z"
 }
