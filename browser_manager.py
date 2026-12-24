@@ -3953,6 +3953,8 @@ class BrowserManager(threading.Thread):
     def _handle_download(self, page_id, download):
         if not self.recorder.can_admit_new():
             return
+        if self._cdp_attached and self._cdp_download_capture_active:
+            return
         url = download.url
         suggested_filename = download.suggested_filename
 
@@ -4009,8 +4011,6 @@ class BrowserManager(threading.Thread):
         )
 
         if self._cdp_attached:
-            if self._cdp_download_capture_active:
-                return
             record.success = False
             record.path = None
             record.size = 0
