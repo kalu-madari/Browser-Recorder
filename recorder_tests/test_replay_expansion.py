@@ -840,3 +840,651 @@ def test_honesty_matrix_all_unreplayed_streams_stay_unsupported(tmp_path: Path) 
     ]
     assert any("(1)" in m and "not consumed" in m for m in dlg_msgs)
     assert any("(1)" in m and "unresolved" in m for m in dlg_msgs)
+
+
+# ---------------------------------------------------------------------------
+# Integration helpers: ephemeral 127.0.0.1:0 listener + waiting sessions
+# ---------------------------------------------------------------------------
+
+class _RawTcpListener:
+    """Ephemeral 127.0.0.1:0 TCP listener proving zero live network traffic."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(16)
+        self._sock.settimeout(0.1)
+        self._stop = threading.Event()
+        self.connections: List[tuple[tuple[str, int], bytes]] = []
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            data = b""
+            try:
+                conn.settimeout(0.2)
+                data = conn.recv(4096)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            with self._lock:
+                self.connections.append((addr, data))
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self.connections)
+
+
+class _WaitingReplaySession(ReplaySession):
+    """ReplaySession subclass that waits for an async JS sentinel before shutdown."""
+
+    def __init__(
+        self,
+        *args,
+        wait_js: str = "() => true",
+        result_js: str = "() => window.__RESULT ?? null",
+        reload_after_nav: bool = False,
+        timeout_ms: int = 5000,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._wait_js = wait_js
+        self._result_js = result_js
+        self._reload_after_nav = reload_after_nav
+        self._timeout_ms = timeout_ms
+        self.observed: Any = None
+        self.reloaded_observed: Any = None
+        self.console_messages: List[str] = []
+        self.page_errors: List[str] = []
+
+    def _launch_browser(self) -> None:
+        super()._launch_browser()
+        self._context.on(
+            "console",
+            lambda msg: self.console_messages.append(msg.text),
+        )
+
+    def _replay_navigations(self) -> None:
+        super()._replay_navigations()
+        page = self._initial_page
+        if page is None:
+            return
+        try:
+            page.wait_for_function(self._wait_js, timeout=self._timeout_ms)
+        except Exception as exc:
+            self.page_errors.append(f"wait_for_function: {exc}")
+        try:
+            self.observed = page.evaluate(self._result_js)
+        except Exception as exc:
+            self.page_errors.append(f"evaluate: {exc}")
+        if self._reload_after_nav:
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=self._timeout_ms)
+                self.reloaded_observed = page.evaluate(self._result_js)
+            except Exception as exc:
+                self.page_errors.append(f"reload: {exc}")
+
+
+def _extract_console_json(messages: List[str], prefix: str) -> Optional[dict]:
+    for msg in messages:
+        if msg.startswith(prefix):
+            return json.loads(msg[len(prefix) :])
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Integration tests (real Chromium, offline, tcp_connections == 0)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.integration
+def test_seed_storage_and_cookies_once_per_origin_offline(tmp_path: Path) -> None:
+    listener = _RawTcpListener()
+    listener.start()
+    try:
+        origin = f"http://127.0.0.1:{listener.port}"
+        url_a = f"{origin}/a"
+        url_b = f"{origin}/b"
+
+        html_a = (
+            "<!doctype html><html><body><script>"
+            "const state = {"
+            "  cookie: document.cookie,"
+            "  lsLen: localStorage.length,"
+            "  lsKeys: Object.keys(localStorage).sort(),"
+            "  k: localStorage.getItem('k'),"
+            "  tok: localStorage.getItem('tok'),"
+            "  gone: localStorage.getItem('gone'),"
+            "  ssLen: sessionStorage.length,"
+            "  ssKeys: Object.keys(sessionStorage).sort(),"
+            "  tab: sessionStorage.getItem('tab'),"
+            "};"
+            "console.log('PAGE_A:' + JSON.stringify(state));"
+            "localStorage.setItem('k', 'mutated');"
+            "</script></body></html>"
+        ).encode("utf-8")
+        html_b = (
+            "<!doctype html><html><body><script>"
+            "window.__RESULT = {"
+            "  k: localStorage.getItem('k'),"
+            "  tok: localStorage.getItem('tok'),"
+            "  lsLen: localStorage.length,"
+            "  lsKeys: Object.keys(localStorage).sort(),"
+            "  tab: sessionStorage.getItem('tab'),"
+            "  cookie: document.cookie,"
+            "};"
+            "</script></body></html>"
+        ).encode("utf-8")
+
+        t1, r1 = _html_txn(1, url_a, html_a)
+        t2, r2 = _html_txn(2, url_b, html_b)
+        t3, r3 = _html_txn(3, url_b, html_b, rel_path="resources/000003.html")
+
+        session_meta = {
+            "session_id": "seed-int",
+            "browser": "Chromium",
+            "schema_version": 3,
+            "context_cookies": [
+                {
+                    "name": "auth_tok",
+                    "value": "raw-unredacted-secret=123",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                },
+                {
+                    # Malformed: missing domain and url -> skipped with ReplayWarning
+                    "name": "broken_cookie",
+                    "value": "should-skip",
+                },
+            ],
+        }
+        web_storage_rows = [
+            {
+                "kind": "mutation",
+                "origin": origin,
+                "storage": "localStorage",
+                "key": "k",
+                "value": "pre-snapshot-mutation",
+            },
+            {
+                "kind": "snapshot",
+                "origin": origin,
+                "storages": {
+                    "localStorage": {
+                        "k": "initial",
+                        "tok": "raw-ls-secret",
+                        "gone": None,
+                    },
+                    "sessionStorage": {"tab": "s-init"},
+                },
+                "truncated": True,
+            },
+            {
+                "kind": "snapshot",
+                "origin": origin,
+                "storages": {
+                    "localStorage": {"k": "later-overwrite"},
+                    "sessionStorage": {"tab": "s-later"},
+                },
+                "truncated": False,
+            },
+        ]
+
+        cap = _write_capture(
+            tmp_path / "clean",
+            session=session_meta,
+            txns=[t1, t2, t3],
+            navs=[_nav(url_a, seq=1), _nav(url_b, seq=2)],
+            resources={**r1, **r2, **r3},
+            extra_jsonl={"web_storage.jsonl": _jsonl(web_storage_rows)},
+        )
+
+        sess = _WaitingReplaySession(
+            str(cap),
+            seed_storage=True,
+            strict=True,
+            reload_after_nav=True,
+        )
+        res = sess.run()
+        assert sess.page_errors == []
+        assert listener.count() == 0
+        assert res.verdict == "PASS"
+        assert not any(
+            f.ctx.get("feature") == "web storage" for f in res.unsupported_features
+        )
+        assert any("broken_cookie" in w.message for w in res.warnings)
+        assert any("truncated" in w.message.lower() for w in res.warnings)
+
+        page_a = _extract_console_json(sess.console_messages, "PAGE_A:")
+        assert page_a is not None
+        assert "auth_tok=raw-unredacted-secret=123" in page_a["cookie"]
+        assert page_a["lsLen"] == 2
+        assert page_a["lsKeys"] == ["k", "tok"]
+        assert page_a["k"] == "initial"
+        assert page_a["tok"] == "raw-ls-secret"
+        assert page_a["gone"] is None
+        assert page_a["ssLen"] == 1
+        assert page_a["ssKeys"] == ["tab"]
+        assert page_a["tab"] == "s-init"
+
+        # Same-origin navigation and reload must NOT overwrite the runtime mutation
+        assert sess.observed["k"] == "mutated"
+        assert sess.observed["lsKeys"] == ["k", "tok"]
+        assert sess.observed["tab"] == "s-init"
+        assert sess.reloaded_observed["k"] == "mutated"
+        assert sess.reloaded_observed["lsKeys"] == ["k", "tok"]
+
+        # Companion check: presence of cookies.jsonl keeps replay honest
+        cap_with_cookies = _write_capture(
+            tmp_path / "with_cookies",
+            session=session_meta,
+            txns=[t1, t2, t3],
+            navs=[_nav(url_a, seq=1), _nav(url_b, seq=2)],
+            resources={**r1, **r2, **r3},
+            extra_jsonl={
+                "web_storage.jsonl": _jsonl(web_storage_rows),
+                "cookies.jsonl": _jsonl([{"name": "auth_tok", "value": "diff", "action": "set"}]),
+            },
+        )
+        strict_res = ReplaySession(str(cap_with_cookies), seed_storage=True, strict=True).run()
+        assert strict_res.verdict == "FAIL"
+        assert any(
+            f.ctx.get("feature") == "live cookie changes"
+            for f in strict_res.unsupported_features
+        )
+        non_strict_res = ReplaySession(
+            str(cap_with_cookies), seed_storage=True, strict=False
+        ).run()
+        assert non_strict_res.verdict == "PARTIAL"
+        assert listener.count() == 0
+    finally:
+        listener.stop()
+
+
+@pytest.mark.integration
+def test_replay_sse_live_eventsource_offline_zero_tcp(tmp_path: Path) -> None:
+    listener = _RawTcpListener()
+    listener.start()
+    try:
+        origin = f"http://127.0.0.1:{listener.port}"
+        page_url = f"{origin}/sse"
+        stream_url = f"{origin}/stream"
+
+        html = (
+            "<!doctype html><html><body><pre id='out'></pre><script>"
+            "window.__SSE_EVENTS = [];"
+            "window.__SSE_DONE = false;"
+            "const es = new EventSource('/stream');"
+            "es.onmessage = (e) => {"
+            "  window.__SSE_EVENTS.push({id: e.lastEventId, type: 'message', data: e.data});"
+            "};"
+            "es.addEventListener('update', (e) => {"
+            "  window.__SSE_EVENTS.push({id: e.lastEventId, type: 'update', data: e.data});"
+            "});"
+            "es.addEventListener('done', (e) => {"
+            "  window.__SSE_EVENTS.push({id: e.lastEventId, type: 'done', data: e.data});"
+            "  es.close();"
+            "  document.getElementById('out').textContent = JSON.stringify(window.__SSE_EVENTS);"
+            "  window.__SSE_DONE = true;"
+            "});"
+            "</script></body></html>"
+        ).encode("utf-8")
+
+        t_page, r_page = _html_txn(1, page_url, html)
+        t_stream, r_stream = _html_txn(
+            2,
+            stream_url,
+            b"WRONG_BODY",
+            rel_path="resources/000002.txt",
+            content_type="text/plain",
+        )
+        sse_rows = [
+            {
+                "transaction_sequence": 2,
+                "event_name": "message",
+                "sse_event_id": None,
+                "data": "first-line\nsecond-line",
+                "truncated": False,
+            },
+            {
+                "transaction_sequence": 2,
+                "event_name": "update",
+                "sse_event_id": "ev-2",
+                "data": "secret-sse-payload",
+                "truncated": True,
+            },
+            {
+                "transaction_sequence": 2,
+                "event_name": "done",
+                "sse_event_id": "ev-3",
+                "data": "bye",
+                "truncated": False,
+            },
+        ]
+
+        cap = _write_capture(
+            tmp_path / "sse_ok",
+            txns=[t_page, t_stream],
+            navs=[_nav(page_url, seq=1)],
+            resources={**r_page, **r_stream},
+            extra_jsonl={"sse.jsonl": _jsonl(sse_rows)},
+        )
+
+        sess = _WaitingReplaySession(
+            str(cap),
+            replay_sse=True,
+            strict=True,
+            wait_js="() => window.__SSE_DONE === true",
+            result_js="() => window.__SSE_EVENTS",
+        )
+        res = sess.run()
+        assert sess.page_errors == []
+        assert listener.count() == 0
+        assert res.verdict == "PASS"
+        assert not any(
+            f.ctx.get("feature") == "SSE events" for f in res.unsupported_features
+        )
+        assert any("truncated" in w.message.lower() for w in res.warnings)
+        assert sess.observed == [
+            {"id": "", "type": "message", "data": "first-line\nsecond-line"},
+            {"id": "ev-2", "type": "update", "data": "secret-sse-payload"},
+            {"id": "ev-3", "type": "done", "data": "bye"},
+        ]
+        assert "WRONG_BODY" not in json.dumps(sess.observed)
+
+        # Uncorrelated SSE row -> FAIL (strict) / PARTIAL (non-strict)
+        cap_uncorr = _write_capture(
+            tmp_path / "sse_uncorr",
+            txns=[t_page, t_stream],
+            navs=[_nav(page_url, seq=1)],
+            resources={**r_page, **r_stream},
+            extra_jsonl={
+                "sse.jsonl": _jsonl(
+                    sse_rows + [{"transaction_sequence": None, "data": "orphan"}]
+                )
+            },
+        )
+        res_uncorr_strict = _WaitingReplaySession(
+            str(cap_uncorr),
+            replay_sse=True,
+            strict=True,
+            wait_js="() => window.__SSE_DONE === true",
+        ).run()
+        assert res_uncorr_strict.verdict == "FAIL"
+        assert any(
+            f.ctx.get("feature") == "SSE events"
+            and f.ctx.get("count") == 1
+            for f in res_uncorr_strict.unsupported_features
+        )
+        res_uncorr_ns = _WaitingReplaySession(
+            str(cap_uncorr),
+            replay_sse=True,
+            strict=False,
+            wait_js="() => window.__SSE_DONE === true",
+        ).run()
+        assert res_uncorr_ns.verdict == "PARTIAL"
+
+        # Default replay_sse=False leaves SSE events unsupported
+        res_default = ReplaySession(str(cap), replay_sse=False, strict=True).run()
+        assert res_default.verdict == "FAIL"
+        assert any(
+            f.ctx.get("feature") == "SSE events"
+            for f in res_default.unsupported_features
+        )
+        assert listener.count() == 0
+    finally:
+        listener.stop()
+
+
+@pytest.mark.integration
+def test_replay_dialogs_deterministic_offline(tmp_path: Path) -> None:
+    listener = _RawTcpListener()
+    listener.start()
+    try:
+        origin = f"http://127.0.0.1:{listener.port}"
+        page_url = f"{origin}/dialogs"
+
+        html = (
+            "<!doctype html><html><body><script>"
+            "alert('hi');"
+            "const ok = confirm('ok?');"
+            "const name = prompt('name?', 'default');"
+            "window.__RESULT = {ok: ok, name: name};"
+            "window.__DONE = true;"
+            "</script></body></html>"
+        ).encode("utf-8")
+        t_page, r_page = _html_txn(1, page_url, html)
+        dialogs_ok = [
+            {"type": "alert", "message": "hi", "action": "accepted"},
+            {"type": "confirm", "message": "ok?", "action": "dismissed"},
+            {
+                "type": "prompt",
+                "message": "name?",
+                "action": "accepted",
+                "user_input": "alice-secret",
+            },
+        ]
+
+        cap = _write_capture(
+            tmp_path / "dialogs_ok",
+            txns=[t_page],
+            navs=[_nav(page_url, seq=1)],
+            resources=r_page,
+            extra_jsonl={"dialogs.jsonl": _jsonl(dialogs_ok)},
+        )
+        sess = _WaitingReplaySession(
+            str(cap),
+            replay_dialogs=True,
+            strict=True,
+            wait_js="() => window.__DONE === true",
+        )
+        res = sess.run()
+        assert sess.page_errors == []
+        assert listener.count() == 0
+        assert res.verdict == "PASS"
+        assert sess.observed == {"ok": False, "name": "alice-secret"}
+
+        # (a) Unexpected extra live dialog dismissed without hanging
+        html_extra = (
+            "<!doctype html><html><body><script>"
+            "alert('hi');"
+            "alert('surprise');"
+            "window.__DONE = true;"
+            "</script></body></html>"
+        ).encode("utf-8")
+        t_extra, r_extra = _html_txn(1, page_url, html_extra)
+        cap_extra = _write_capture(
+            tmp_path / "dialogs_extra",
+            txns=[t_extra],
+            navs=[_nav(page_url, seq=1)],
+            resources=r_extra,
+            extra_jsonl={
+                "dialogs.jsonl": _jsonl(
+                    [{"type": "alert", "message": "hi", "action": "accepted"}]
+                )
+            },
+        )
+        res_extra_strict = _WaitingReplaySession(
+            str(cap_extra),
+            replay_dialogs=True,
+            strict=True,
+            wait_js="() => window.__DONE === true",
+        ).run()
+        assert res_extra_strict.verdict == "FAIL"
+        assert any("Unexpected live alert dialog" in f.message for f in res_extra_strict.fatal_mismatches)
+
+        res_extra_ns = _WaitingReplaySession(
+            str(cap_extra),
+            replay_dialogs=True,
+            strict=False,
+            wait_js="() => window.__DONE === true",
+        ).run()
+        # Per D-12, unexpected extra live dialog emits ReplayWarning (not ReplayFatal or UnsupportedReplayFeature) in non-strict mode.
+        assert res_extra_ns.verdict == "PASS"
+        assert res_extra_ns.fatal_mismatches == []
+        assert any("Unexpected live alert dialog" in w.message for w in res_extra_ns.warnings)
+
+        # (b) Unconsumed dialogs.jsonl entry -> count == 1 unsupported
+        cap_unconsumed = _write_capture(
+            tmp_path / "dialogs_unconsumed",
+            txns=[t_page],
+            navs=[_nav(page_url, seq=1)],
+            resources=r_page,
+            extra_jsonl={
+                "dialogs.jsonl": _jsonl(
+                    dialogs_ok + [{"type": "alert", "message": "never-fired", "action": "accepted"}]
+                )
+            },
+        )
+        res_unc_strict = _WaitingReplaySession(
+            str(cap_unconsumed), replay_dialogs=True, strict=True, wait_js="() => window.__DONE === true"
+        ).run()
+        assert res_unc_strict.verdict == "FAIL"
+        assert any(
+            f.ctx.get("feature") == "dialogs" and f.ctx.get("count") == 1
+            for f in res_unc_strict.unsupported_features
+        )
+        res_unc_ns = _WaitingReplaySession(
+            str(cap_unconsumed), replay_dialogs=True, strict=False, wait_js="() => window.__DONE === true"
+        ).run()
+        assert res_unc_ns.verdict == "PARTIAL"
+
+        # (c) Matched error / unknown_open_at_close dismissed without hanging and fail strict replay
+        html_err = (
+            "<!doctype html><html><body><script>"
+            "const c1 = confirm('err-dlg');"
+            "const c2 = confirm('open-dlg');"
+            "window.__RESULT = {c1: c1, c2: c2};"
+            "window.__DONE = true;"
+            "</script></body></html>"
+        ).encode("utf-8")
+        t_err, r_err = _html_txn(1, page_url, html_err)
+        cap_err = _write_capture(
+            tmp_path / "dialogs_err",
+            txns=[t_err],
+            navs=[_nav(page_url, seq=1)],
+            resources=r_err,
+            extra_jsonl={
+                "dialogs.jsonl": _jsonl(
+                    [
+                        {"type": "confirm", "message": "err-dlg", "action": "error"},
+                        {"type": "confirm", "message": "open-dlg", "action": "unknown_open_at_close"},
+                    ]
+                )
+            },
+        )
+        sess_err = _WaitingReplaySession(
+            str(cap_err), replay_dialogs=True, strict=True, wait_js="() => window.__DONE === true"
+        )
+        res_err = sess_err.run()
+        assert sess_err.observed == {"c1": False, "c2": False}
+        assert res_err.verdict == "FAIL"
+        assert len(res_err.fatal_mismatches) == 2
+        assert any(
+            f.ctx.get("feature") == "dialogs" and f.ctx.get("count") == 2
+            for f in res_err.unsupported_features
+        )
+        res_err_ns = _WaitingReplaySession(
+            str(cap_err), replay_dialogs=True, strict=False, wait_js="() => window.__DONE === true"
+        ).run()
+        assert res_err_ns.verdict == "PARTIAL"
+        assert res_err_ns.fatal_mismatches == []
+        assert any(
+            f.ctx.get("feature") == "dialogs" and f.ctx.get("count") == 2
+            for f in res_err_ns.unsupported_features
+        )
+        assert listener.count() == 0
+    finally:
+        listener.stop()
+
+
+@pytest.mark.integration
+def test_replay_cli_expansion_exit_codes(tmp_path: Path) -> None:
+    listener = _RawTcpListener()
+    listener.start()
+    try:
+        origin = f"http://127.0.0.1:{listener.port}"
+        page_url = f"{origin}/combined"
+        stream_url = f"{origin}/events"
+
+        # Synchronous XHR guarantees /events completes before domcontentloaded
+        # so replay_cli.main() deterministically observes consumed SSE seq 2.
+        html = (
+            "<!doctype html><html><body><script>"
+            "alert('ready');"
+            "const xhr = new XMLHttpRequest();"
+            "xhr.open('GET', '/events', false);"
+            "xhr.send();"
+            "window.__OK = localStorage.getItem('k') === 'v' && xhr.responseText.includes('data: ok');"
+            "</script></body></html>"
+        ).encode("utf-8")
+        t1, r1 = _html_txn(1, page_url, html)
+        t2, r2 = _html_txn(
+            2, stream_url, b"WRONG", rel_path="resources/000002.txt", content_type="text/plain"
+        )
+        cap = _write_capture(
+            tmp_path / "combined",
+            session={
+                "session_id": "cli-combined",
+                "browser": "Chromium",
+                "schema_version": 3,
+                "context_cookies": [
+                    {"name": "c", "value": "val", "domain": "127.0.0.1", "path": "/"}
+                ],
+            },
+            txns=[t1, t2],
+            navs=[_nav(page_url, seq=1)],
+            resources={**r1, **r2},
+            extra_jsonl={
+                "web_storage.jsonl": _jsonl(
+                    [
+                        {
+                            "kind": "snapshot",
+                            "origin": origin,
+                            "storages": {"localStorage": {"k": "v"}},
+                        }
+                    ]
+                ),
+                "sse.jsonl": _jsonl(
+                    [{"transaction_sequence": 2, "event_name": "message", "data": "ok"}]
+                ),
+                "dialogs.jsonl": _jsonl(
+                    [{"type": "alert", "message": "ready", "action": "accepted"}]
+                ),
+            },
+        )
+
+        # Default flags off -> unsupported features present -> exit 1
+        assert replay_cli.main([str(cap)]) == 1
+        # All three opt-in flags enabled -> PASS -> exit 0
+        assert (
+            replay_cli.main(
+                [str(cap), "--seed-storage", "--replay-sse", "--replay-dialogs"]
+            )
+            == 0
+        )
+        assert listener.count() == 0
+    finally:
+        listener.stop()
