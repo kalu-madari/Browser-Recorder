@@ -35,7 +35,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `session.json` emits explicit `capabilities` entries for every v2.0 stream, and `replay_cli.py` / `ReplaySession` reports captured un-replayed v2.0 streams honestly under strict and non-strict policies (never crashing or falsely passing).
   3. `PersistenceWorker` and `StorageManager` expose clean bounded JSONL/artifact write helpers that enforce caps and propagate `StorageWriteResult` errors to session finalize status.
   4. All existing v1.0 regression tests (`pytest -c pytest-recorder.ini`) stay green alongside new `v3` contract tests.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 06-01-PLAN.md — `SCHEMA_VERSION = 3`, v2.0 capability defaults, lazy stream helpers & generic `PersistenceWorker` tasks (`SCH-01`, `SCH-03`)
+- [ ] 06-02-PLAN.md — Replay loader v3 compat & split observational/behavioral stream verdict policy (`SCH-01`, `SCH-02`)
 
 ### Phase 7: DOM & Interaction Completeness
 **Goal**: Eliminate silent mutation drops, enrich DOM/mutation fidelity (including newly created closed shadow roots), capture all modern user interactions and keyboard/clipboard/file details, and snapshot SPA navigations.
