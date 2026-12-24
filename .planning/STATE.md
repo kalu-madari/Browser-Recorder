@@ -1,20 +1,20 @@
 ---
 gsd_state_version: "1.0"
 milestone: v3.0
+milestone_name: Operator UX, Deduplication, Replay & Media
 current_phase: 12
 current_phase_name: Stop-Time Snapshots, CLI & Docs
 status: ready_to_discuss
-stopped_at: Milestone v3.0 initialized (Phases 12–17)
-last_updated: "2026-12-24T17:02:00.000Z"
+stopped_at: Phase 12 context gathered
+last_updated: "2026-12-24T17:02:12.319Z"
 last_activity: 2026-12-24
-last_activity_desc: Milestone v3.0 roadmap created (6 phases: Phases 12–17)
-state_head: 4306939
+last_activity_desc: "Milestone v3.0 roadmap created (6 phases: Phases 12–17)"
+state_head: 6c985f58b6777cf705c5d860f9c265d34844cb2a
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
-milestone_name: Operator UX, Deduplication, Replay & Media
 ---
 
 # Project State
@@ -45,6 +45,6 @@ Last activity: 2026-12-24 — Milestone v3.0 created (Phases 12–17, 19 require
 
 ## Session Continuity
 
-Last session: 2026-12-24T17:02:00.000Z
-Stopped at: Milestone v3.0 initialized (Phases 12–17)
-Resume file: .planning/ROADMAP.md
+Last session: 2026-12-24T17:02:12.270Z
+Stopped at: Phase 12 context gathered
+Resume file: .planning/phases/12-stop-time-snapshots-cli-docs/12-CONTEXT.md
