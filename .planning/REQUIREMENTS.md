@@ -15,11 +15,11 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### Client-Side Storage & State (`STO`)
 
-- [ ] **STO-01**: User can capture `localStorage` and `sessionStorage` snapshots (per-origin, per-page) on navigation/load and session stop, written to `web_storage.jsonl`.
-- [ ] **STO-02**: User can capture live `localStorage` / `sessionStorage` mutations (`setItem`, `removeItem`, `clear`) as they happen during `RECORDING`.
-- [ ] **STO-03**: User can capture `IndexedDB` database/object-store/record snapshots bounded by configurable size limits (`max_indexeddb_size`), written to `indexeddb.jsonl` / `indexeddb/`.
-- [ ] **STO-04**: User can capture `Cache Storage` metadata (cache names, request URLs, response headers, sizes) bounded by configurable limits, written to `cache_storage.jsonl`.
-- [ ] **STO-05**: User can capture live cookie jar changes (`cookies.jsonl`) during `RECORDING` (in addition to the final cookie snapshot at Stop).
+- [x] **STO-01**: User can capture `localStorage` and `sessionStorage` snapshots (per-origin, per-page) on navigation/load and session stop, written to `web_storage.jsonl`.
+- [x] **STO-02**: User can capture live `localStorage` / `sessionStorage` mutations (`setItem`, `removeItem`, `clear`) as they happen during `RECORDING`.
+- [x] **STO-03**: User can capture `IndexedDB` database/object-store/record snapshots bounded by configurable size limits (`max_indexeddb_size`), written to `indexeddb.jsonl` / `indexeddb/`.
+- [x] **STO-04**: User can capture `Cache Storage` metadata (cache names, request URLs, response headers, sizes) bounded by configurable limits, written to `cache_storage.jsonl`.
+- [x] **STO-05**: User can capture live cookie jar changes (`cookies.jsonl`) during `RECORDING` (in addition to the final cookie snapshot at Stop).
 
 ### Console, Errors, Dialogs & Browser Events (`EVT`)
 
@@ -85,11 +85,11 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 | EVT-02 | Phase 8 | Complete |
 | EVT-03 | Phase 8 | Complete |
 | EVT-04 | Phase 8 | Complete |
-| STO-01 | Phase 9 | Pending |
-| STO-02 | Phase 9 | Pending |
-| STO-03 | Phase 9 | Pending |
-| STO-04 | Phase 9 | Pending |
-| STO-05 | Phase 9 | Pending |
+| STO-01 | Phase 9 | Complete |
+| STO-02 | Phase 9 | Complete |
+| STO-03 | Phase 9 | Complete |
+| STO-04 | Phase 9 | Complete |
+| STO-05 | Phase 9 | Complete |
 | STR-01 | Phase 10 | Pending |
 | STR-02 | Phase 10 | Pending |
 | STR-03 | Phase 10 | Pending |

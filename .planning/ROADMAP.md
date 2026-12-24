@@ -20,7 +20,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 - [x] **Phase 6: Schema v3 Foundation & Replay Compatibility** - Bump `SCHEMA_VERSION = 3` (with `v1`/`v2` replay compat), standardize `session.json` capability reporting for new streams, and define generic bounded `PersistenceWorker` write paths. (completed 2026-12-24)
 - [x] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes. (completed 2026-12-24)
 - [x] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links. (completed 2026-12-24)
-- [ ] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes.
+- [x] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes. (completed 2026-12-24)
 - [ ] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata.
 - [ ] **Phase 11: Visual Capture, HAR Export & Timing Metadata** - Add configurable bounded screenshots, a standalone HAR 1.2 exporter CLI, Navigation/Resource Timing waterfalls, session environment metadata, and CDP TLS `securityDetails`.
 
@@ -75,9 +75,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `indexeddb.jsonl` / `indexeddb/` captures database/object-store/record snapshots bounded by `max_indexeddb_size` (with explicit truncation metadata when capped).
   3. `cache_storage.jsonl` records cache names, request URLs, response headers, and sizes within configured bounds.
   4. `cookies.jsonl` records live cookie jar additions, updates, and deletions during `RECORDING` alongside the final Stop snapshot.
-**Plans**: 2 plans
-- [ ] 09-01-PLAN.md — Config flags, `storage_probes.py`, Web Storage hooks/snapshots & 1.5s live cookie polling (`STO-01`, `STO-02`, `STO-05`)
-- [ ] 09-02-PLAN.md — Bounded `IndexedDB` `"stream_artifact"` snapshots & `Cache Storage` metadata (`STO-03`, `STO-04`)
+**Plans**: 2/2 plans complete
+- [x] 09-01-PLAN.md — Config flags, `storage_probes.py`, Web Storage hooks/snapshots & 1.5s live cookie polling (`STO-01`, `STO-02`, `STO-05`)
+- [x] 09-02-PLAN.md — Bounded `IndexedDB` `"stream_artifact"` snapshots & `Cache Storage` metadata (`STO-03`, `STO-04`)
 
 ### Phase 10: SSE, Workers & Cross-Context Messaging
 **Goal**: Capture streaming events, background worker contexts, cross-frame messaging, and WebRTC signaling so modern reactive/real-time web apps are fully recorded.
@@ -108,6 +108,6 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 | 6. Schema v3 Foundation & Replay Compatibility | 2/2 | Complete | 2026-12-24 |
 | 7. DOM & Interaction Completeness | 2/2 | Complete | 2026-12-24 |
 | 8. Console, Errors, Dialogs & Browser Events | 2/2 | Complete | 2026-12-24 |
-| 9. Client-Side Storage & Live State | 0/0 | Not started | - |
+| 9. Client-Side Storage & Live State | 2/2 | Complete | 2026-12-24 |
 | 10. SSE, Workers & Cross-Context Messaging | 0/0 | Not started | - |
 | 11. Visual Capture, HAR Export & Timing Metadata | 0/0 | Not started | - |
