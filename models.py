@@ -148,6 +148,7 @@ class TransactionState:
     failure_ambiguity: bool = False
     post_data_sha256: Optional[str] = None
     collision_candidates: Optional[List[int]] = None
+    tls_security_details: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> dict:
         d = asdict(self)

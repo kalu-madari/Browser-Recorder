@@ -33,6 +33,24 @@ logger = logging.getLogger(__name__)
 # Intermediate pending records — kept separate until fingerprint proves match
 # ---------------------------------------------------------------------------
 
+def _extract_tls_details(resp: dict) -> Optional[Dict[str, Any]]:
+    """Extract compact TLS security details from a CDP Network.responseReceived response."""
+    if not isinstance(resp, dict):
+        return None
+    sec = resp.get("securityDetails")
+    if not isinstance(sec, dict) or not sec:
+        return None
+    return {
+        "protocol": sec.get("protocol"),
+        "cipher": sec.get("cipher"),
+        "keyExchange": sec.get("keyExchange"),
+        "issuer": sec.get("issuer"),
+        "subjectName": sec.get("subjectName"),
+        "validFrom": sec.get("validFrom"),
+        "validTo": sec.get("validTo"),
+    }
+
+
 @dataclass
 class PendingCDPRecord:
     """
@@ -62,6 +80,7 @@ class PendingCDPRecord:
     loading_finished: bool = False
     loading_finished_monotonic: Optional[float] = None
     completion_time: Optional[str] = None
+    tls_security_details: Optional[Dict[str, Any]] = None
 @dataclass
 class PendingPWRecord:
     """
@@ -1371,6 +1390,7 @@ class NetworkRecorder:
             status_text=cdp_rec.response_status_text,
             response_headers=dict(cdp_rec.response_headers) if cdp_rec.response_headers else {},
             content_type=cdp_rec.content_type or "",
+            tls_security_details=cdp_rec.tls_security_details,
             error=None,
             completed=True,
             completion_time=cdp_rec.completion_time or datetime.now().isoformat(),
@@ -1549,6 +1569,7 @@ class NetworkRecorder:
         if not content_type:
             content_type = str(resp.get("mimeType") or "")
         resp_time = datetime.now().isoformat()
+        tls_details = _extract_tls_details(resp)
         t = resp.get("timing")
         fp = compute_cdp_timing_fingerprint(t) if t else None
         with self.lock:
@@ -1562,6 +1583,8 @@ class NetworkRecorder:
             cdp_rec.response_headers = headers
             cdp_rec.content_type = content_type
             cdp_rec.response_time = resp_time
+            if tls_details is not None:
+                cdp_rec.tls_security_details = tls_details
             if fp:
                 bucket = self.cdp_timing_fps.get(fp)
                 if bucket and request_id in bucket:
@@ -1742,6 +1765,7 @@ class NetworkRecorder:
                             frame_id=cdp_rec.frame_id,
                             frame_url=pw_rec.frame_url if pw_rec else "",
                             initiator=cdp_rec.initiator,
+                            tls_security_details=cdp_rec.tls_security_details,
                             post_data=pw_rec.post_data if pw_rec else None,
                             post_data_file=pw_rec.post_data_file if pw_rec else None,
                             post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
@@ -1906,6 +1930,7 @@ class NetworkRecorder:
                                 frame_id=cdp_rec.frame_id,
                                 frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
                                 initiator=cdp_rec.initiator,
+                            tls_security_details=cdp_rec.tls_security_details,
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
@@ -2156,6 +2181,7 @@ class NetworkRecorder:
                                 frame_id=cdp_rec.frame_id,
                                 frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
                                 initiator=cdp_rec.initiator,
+                            tls_security_details=cdp_rec.tls_security_details,
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,

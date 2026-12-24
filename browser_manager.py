@@ -20,9 +20,12 @@ from storage_probes import (
     WEB_STORAGE_SNAPSHOT_JS,
 )
 from stream_probes import MESSAGING_HOOK_JS, WEBRTC_HOOK_JS
+from timing_probes import ENV_METADATA_JS, TIMING_SNAPSHOT_JS
 
 _MAX_SSE_DATA_LEN = 65536
 _WORKER_TARGET_TYPES = ("worker", "service_worker", "shared_worker")
+_MAX_TIMING_ENTRIES = 500
+_VALID_SCREENSHOT_MODES = ("off", "navigation", "interaction", "interval")
 
 try:
     from playwright_stealth import Stealth
@@ -472,6 +475,15 @@ class BrowserManager(threading.Thread):
         self._webrtc_counter = 0
         self._cdp_req_sequences: Dict[str, int] = {}
         self._attached_worker_sessions: set = set()
+        self._ss_counter = 0
+        self._ss_bytes_written = 0
+        self._ss_truncated_logged = False
+        self._ss_storage_ref = None
+        self._last_interaction_ss_mono = 0.0
+        self._seen_timing_keys: Dict[str, set] = {}
+        self._timing_counter = 0
+        self._env_captured = False
+        self._env_storage_ref = None
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -599,6 +611,15 @@ class BrowserManager(threading.Thread):
         if storage is not self._idb_storage_ref:
             self._idb_storage_ref = storage
             self._idb_bytes_written = 0
+        if storage is not self._ss_storage_ref:
+            self._ss_storage_ref = storage
+            self._ss_counter = 0
+            self._ss_bytes_written = 0
+            self._ss_truncated_logged = False
+        if storage is not self._env_storage_ref:
+            self._env_storage_ref = storage
+            self._env_captured = False
+            self._seen_timing_keys.clear()
 
     def _poll_live_cookies(self, pre_fetched: Optional[list] = None) -> None:
         """Diff context cookies against previous snapshot and emit added/updated/deleted rows."""
@@ -902,6 +923,10 @@ class BrowserManager(threading.Thread):
             "workers": "supported" if getattr(self.cfg, "enable_worker_capture", True) else "disabled",
             "messaging": "supported" if getattr(self.cfg, "enable_messaging_capture", True) else "disabled",
             "webrtc": "supported" if getattr(self.cfg, "enable_webrtc_capture", True) else "disabled",
+            "screenshots": "supported" if str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower() != "off" else "disabled",
+            "timing": "supported" if getattr(self.cfg, "enable_timing_capture", True) else "disabled",
+            "env_metadata": "supported" if getattr(self.cfg, "enable_env_metadata", True) else "disabled",
+            "tls_security": "supported" if getattr(self.cfg, "enable_cdp", True) else "disabled",
         }
         if self._cdp_attached:
             caps["downloads"] = "unsupported_main_chrome_no_defaults"
@@ -1682,6 +1707,7 @@ class BrowserManager(threading.Thread):
 
                 last_cdp_reconcile = time.monotonic()
                 last_cookie_poll = time.monotonic()
+                last_screenshot_poll = time.monotonic()
                 while self.running:
                     if self._cdp_attached:
                         if not self.browser or not self.browser.is_connected():
@@ -1705,6 +1731,15 @@ class BrowserManager(threading.Thread):
                             self._poll_live_cookies()
                         except Exception as exc:
                             logger.debug(f"live cookie poll tick failed: {exc}")
+
+                    ss_mode = str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower()
+                    if ss_mode == "interval":
+                        interval_s = max(0.25, float(getattr(self.cfg, "screenshot_interval_ms", 2000)) / 1000.0)
+                        if (now_mono - last_screenshot_poll) >= interval_s:
+                            last_screenshot_poll = now_mono
+                            pg = self.primary_page
+                            if pg is not None and not pg.is_closed():
+                                self._capture_screenshot(pg, getattr(pg, "_page_id", "unknown"), "interval")
 
                     if not self.running:
                         break
@@ -1912,6 +1947,16 @@ class BrowserManager(threading.Thread):
                 target_pg = self.pages_by_id.get(target_pid)
                 if target_pg is not None and not target_pg.is_closed():
                     self._collect_page_storage_now(target_pg, target_pid, cmd.get("reason", "load"))
+            elif action == "capture_meta":
+                target_pid = cmd.get("page_id")
+                target_pg = self.pages_by_id.get(target_pid)
+                if target_pg is not None and not target_pg.is_closed():
+                    reason = cmd.get("reason", "load")
+                    self._capture_env_metadata(target_pg)
+                    self._capture_timing_snapshot(target_pg, target_pid, reason)
+                    ss_mode = str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower()
+                    if ss_mode == "navigation":
+                        self._capture_screenshot(target_pg, target_pid, "navigation")
 
     def _attach_cdp_session(self, page, page_id):
         if not self.cfg.enable_cdp or not page or not page_id:
@@ -2043,6 +2088,12 @@ class BrowserManager(threading.Thread):
             or getattr(self.cfg, "enable_cache_storage_capture", True)
         ):
             page.on("load", lambda p: self._enqueue_command({"action": "capture_storage", "reason": "load", "page_id": page_id}, critical=False))
+        if (
+            getattr(self.cfg, "enable_timing_capture", True)
+            or getattr(self.cfg, "enable_env_metadata", True)
+            or str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower() == "navigation"
+        ):
+            page.on("load", lambda p: self._enqueue_command({"action": "capture_meta", "reason": "load", "page_id": page_id}, critical=False))
         page.on("framedetached", lambda f: self._on_frame_detached(page_id, f))
         page.on("download", lambda d: self._on_download(page_id, d))
         if getattr(self.cfg, "enable_console_capture", True):
@@ -2292,6 +2343,193 @@ class BrowserManager(threading.Thread):
             "truncated": bool(snap.get("truncated", False)),
         }
         self._submit_stream_event("cache_storage", "cache_storage.jsonl", record, required=False)
+
+    def _capture_screenshot(self, page, page_id: str, reason: str) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        mode = str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower()
+        if mode == "off" or mode not in _VALID_SCREENSHOT_MODES:
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None:
+            return
+        self._sync_storage_session_refs(storage)
+        try:
+            if page is None or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                return
+            url = getattr(page, "url", "") or ""
+        except Exception:
+            return
+        if not self._is_storage_capturable_url(url):
+            return
+
+        max_count = int(getattr(self.cfg, "max_screenshots", 100))
+        max_bytes = int(getattr(self.cfg, "max_screenshot_bytes", 50 * 1024 * 1024))
+        import datetime
+        if self._ss_counter >= max_count or self._ss_bytes_written >= max_bytes:
+            if not self._ss_truncated_logged:
+                self._ss_truncated_logged = True
+                self._submit_stream_event(
+                    "screenshots",
+                    "screenshots.jsonl",
+                    {
+                        "screenshot_id": f"ss-cap-{self._ss_counter:06d}",
+                        "page_id": page_id,
+                        "url": url,
+                        "reason": reason,
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "truncated": True,
+                        "truncation_reason": "max_screenshots" if self._ss_counter >= max_count else "max_screenshot_bytes",
+                        "file_path": None,
+                    },
+                    required=False,
+                )
+            return
+
+        fmt = str(getattr(self.cfg, "screenshot_format", "jpeg") or "jpeg").lower()
+        if fmt not in ("jpeg", "png"):
+            fmt = "jpeg"
+        ext = "jpg" if fmt == "jpeg" else "png"
+        kwargs = {"type": fmt, "full_page": False, "timeout": 5000}
+        if fmt == "jpeg":
+            kwargs["quality"] = 80
+        try:
+            raw_bytes = page.screenshot(**kwargs)
+        except Exception as exc:
+            logger.debug("screenshot failed for %s: %s", page_id, exc)
+            return
+        if not raw_bytes or not self.recorder.can_admit_new():
+            return
+        if (self._ss_bytes_written + len(raw_bytes)) > max_bytes:
+            if not self._ss_truncated_logged:
+                self._ss_truncated_logged = True
+                self._submit_stream_event(
+                    "screenshots",
+                    "screenshots.jsonl",
+                    {
+                        "screenshot_id": f"ss-cap-{self._ss_counter:06d}",
+                        "page_id": page_id,
+                        "url": url,
+                        "reason": reason,
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "truncated": True,
+                        "truncation_reason": "max_screenshot_bytes",
+                        "file_path": None,
+                    },
+                    required=False,
+                )
+            return
+
+        self._ss_counter += 1
+        self._ss_bytes_written += len(raw_bytes)
+        ss_id = f"ss-{self._ss_counter:06d}"
+        artifact_name = f"{ss_id}.{ext}"
+        record = {
+            "screenshot_id": ss_id,
+            "page_id": page_id,
+            "url": url,
+            "reason": reason,
+            "format": fmt,
+            "size": len(raw_bytes),
+            "timestamp": datetime.datetime.now().isoformat(),
+            "truncated": False,
+            "file_path": None,
+        }
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="stream_artifact",
+                payload=(
+                    "screenshots",
+                    "screenshots",
+                    artifact_name,
+                    raw_bytes,
+                    "screenshots.jsonl",
+                    record,
+                    "file_path",
+                ),
+                estimated_bytes=len(raw_bytes) + 256,
+                required=False,
+            )
+        )
+
+    def _capture_timing_snapshot(self, page, page_id: str, reason: str) -> None:
+        if not getattr(self.cfg, "enable_timing_capture", True):
+            return
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            self._sync_storage_session_refs(storage)
+        try:
+            if page is None or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                return
+            url = getattr(page, "url", "") or ""
+        except Exception:
+            return
+        if not self._is_storage_capturable_url(url):
+            return
+        try:
+            snap = page.evaluate(TIMING_SNAPSHOT_JS, {"maxEntries": _MAX_TIMING_ENTRIES})
+        except Exception as exc:
+            logger.debug("timing snapshot failed for %s: %s", page_id, exc)
+            return
+        if not isinstance(snap, dict) or not snap.get("entries"):
+            return
+        seen = self._seen_timing_keys.setdefault(page_id, set())
+        new_entries = []
+        for entry in snap["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            key = (entry.get("entryType"), entry.get("name"), entry.get("startTime"))
+            if key in seen:
+                continue
+            seen.add(key)
+            new_entries.append(entry)
+        if not new_entries:
+            return
+        import datetime
+        with self.recorder.lock:
+            self._timing_counter += 1
+            tid = f"tm-{self._timing_counter:06d}"
+        self._submit_stream_event(
+            "timing",
+            "timing.jsonl",
+            {
+                "snapshot_id": tid,
+                "page_id": page_id,
+                "origin": snap.get("origin", ""),
+                "reason": reason,
+                "timestamp": datetime.datetime.now().isoformat(),
+                "entry_count": len(new_entries),
+                "entries": new_entries,
+                "truncated": bool(snap.get("truncated", False)),
+            },
+            required=False,
+        )
+
+    def _capture_env_metadata(self, page) -> None:
+        if not getattr(self.cfg, "enable_env_metadata", True) or self._env_captured:
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None or not hasattr(storage, "set_environment"):
+            return
+        self._sync_storage_session_refs(storage)
+        try:
+            if page is None or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                return
+            url = getattr(page, "url", "") or ""
+        except Exception:
+            return
+        if not self._is_storage_capturable_url(url):
+            return
+        try:
+            env = page.evaluate(ENV_METADATA_JS)
+        except Exception as exc:
+            logger.debug("env metadata capture failed: %s", exc)
+            return
+        if isinstance(env, dict):
+            storage.set_environment(env)
+            self._env_captured = True
 
     def _collect_page_storage_now(self, page, page_id: str, reason: str) -> None:
         if not self.running or not self.recorder.can_admit_new():
@@ -3248,3 +3486,8 @@ class BrowserManager(threading.Thread):
                 seq=seq,
             )
         )
+        if str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower() == "interaction":
+            now_mono = time.monotonic()
+            if (now_mono - self._last_interaction_ss_mono) >= 0.5:
+                self._last_interaction_ss_mono = now_mono
+                self._capture_screenshot(page, page_id, "interaction")

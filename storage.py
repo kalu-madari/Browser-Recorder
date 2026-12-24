@@ -107,6 +107,7 @@ class StorageManager:
         self._open_handles: Dict[str, Any] = {}
         self.runtime_metrics: Dict[str, Any] = {}
         self.pages_metadata: Dict[str, Dict[str, Any]] = {}
+        self.environment: Optional[Dict[str, Any]] = None
         self.capabilities: Dict[str, str] = {
             "downloads": "supported",
             "shadow_dom": "open_and_new_closed",
@@ -1013,6 +1014,12 @@ class StorageManager:
             if created_time is not None and not entry.get("created_time"):
                 entry["created_time"] = created_time
 
+    def set_environment(self, env: Dict[str, Any]) -> None:
+        if not isinstance(env, dict):
+            return
+        with self.lock:
+            self.environment = dict(env)
+
     def mark_page_closed(self, page_id: str, *, closed_time: Optional[str] = None) -> None:
         if not page_id:
             return
@@ -1046,6 +1053,8 @@ class StorageManager:
                     "pages": {k: dict(v) for k, v in self.pages_metadata.items()},
                     "context_cookies": self.final_cookies,
                 }
+                if self.environment is not None:
+                    data["environment"] = dict(self.environment)
                 encoded = json.dumps(data, indent=2).encode("utf-8")
                 with open(temp_path, "wb") as f:
                     f.write(encoded)
