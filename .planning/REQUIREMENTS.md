@@ -35,9 +35,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### Continuous Screencast (`SCR`)
 
-- [ ] **SCR-01**: Add `AppConfig` flags (`enable_screencast: bool = False`, `screencast_format: str = "jpeg"`, `screencast_quality: int = 70`, `screencast_every_nth_frame: int = 2`, `max_screencast_frames: int = 500`, `max_screencast_bytes: int = 100 * 1024 * 1024`).
-- [ ] **SCR-02**: Capture CDP `Page.startScreencast` frames (calling `Page.screencastFrameAck` immediately so Chromium never stalls) via causal `PersistenceWorker` `"stream_artifact"` to `screencast/` + `screencast.jsonl` (dedup-aware, capped with single `truncated=True` marker, observational `ReplayWarning`).
-- [ ] **SCR-03**: Provide optional `export_screencast_video()` helper (and `export_har_cli.py` or dedicated flag) that muxes captured frames into WebM/MP4 **only** when `ffmpeg` is present on `PATH` (zero new required Python dependencies).
+- [x] **SCR-01**: Add `AppConfig` flags (`enable_screencast: bool = False`, `screencast_format: str = "jpeg"`, `screencast_quality: int = 70`, `screencast_every_nth_frame: int = 2`, `max_screencast_frames: int = 500`, `max_screencast_bytes: int = 100 * 1024 * 1024`).
+- [x] **SCR-02**: Capture CDP `Page.startScreencast` frames (calling `Page.screencastFrameAck` immediately so Chromium never stalls) via causal `PersistenceWorker` `"stream_artifact"` to `screencast/` + `screencast.jsonl` (dedup-aware, capped with single `truncated=True` marker, observational `ReplayWarning`).
+- [x] **SCR-03**: Provide optional `export_screencast_video()` helper (and `export_har_cli.py` or dedicated flag) that muxes captured frames into WebM/MP4 **only** when `ffmpeg` is present on `PATH` (zero new required Python dependencies).
 
 ### `main_chrome` Downloads (`DWN`)
 
@@ -72,9 +72,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 | RPL-09 | Phase 15 | Complete |
 | RPL-10 | Phase 15 | Complete |
 | RPL-11 | Phase 15 | Complete |
-| SCR-01 | Phase 16 | Pending |
-| SCR-02 | Phase 16 | Pending |
-| SCR-03 | Phase 16 | Pending |
+| SCR-01 | Phase 16 | Complete |
+| SCR-02 | Phase 16 | Complete |
+| SCR-03 | Phase 16 | Complete |
 | DWN-01 | Phase 17 | Pending |
 | DWN-02 | Phase 17 | Pending |
 

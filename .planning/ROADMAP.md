@@ -28,7 +28,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 - [x] **Phase 13: GUI Controls, Live Counters & HAR Export** - Add v2.0 capture controls, non-blocking live v2.0 stream counters, and background **Export HAR…** in `gui.py`. (completed 2026-12-24)
 - [x] **Phase 14: Content-Addressed Deduplication** - Add SHA-256 deduplication (`enable_dedup`) for `resources/`, `screenshots/`, and `screencast/` with `dedup_hits` / `dedup_bytes_saved` metrics. (completed 2026-12-24)
 - [x] **Phase 15: Replay Expansion for State, SSE & Dialogs** - Add opt-in `--seed-storage`, `--replay-sse`, and `--replay-dialogs` on `ReplaySession` / `replay_cli.py` while keeping strict isolation truthful. (completed 2026-12-24)
-- [ ] **Phase 16: Continuous Screencast Recording** - Add bounded CDP `Page.startScreencast` recording (`screencast/` + `screencast.jsonl`) and optional `ffmpeg`-on-PATH video muxing helper.
+- [x] **Phase 16: Continuous Screencast Recording** - Add bounded CDP `Page.startScreencast` recording (`screencast/` + `screencast.jsonl`) and optional `ffmpeg`-on-PATH video muxing helper. (completed 2026-12-25)
 - [ ] **Phase 17: `main_chrome` Download Capture via CDP** - Implement CDP `Browser.setDownloadBehavior` + `downloadWillBegin`/`downloadProgress` in `main_chrome` mode with honest fallback reporting.
 
 ## Phase Details (v3.0)
@@ -105,5 +105,5 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 | 13. GUI Controls, Live Counters & HAR Export | 1/1 | Complete | 2026-12-24 |
 | 14. Content-Addressed Deduplication | 1/1 | Complete    | 2026-12-24 |
 | 15. Replay Expansion for State, SSE & Dialogs | 2/2 | Complete    | 2026-12-24 |
-| 16. Continuous Screencast Recording | 0/0 | Not started | - |
+| 16. Continuous Screencast Recording | 2/2 | Complete    | 2026-12-25 |
 | 17. `main_chrome` Download Capture via CDP | 0/0 | Not started | - |
