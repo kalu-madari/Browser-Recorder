@@ -18,7 +18,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 - Decimal phases (e.g., 6.1, 6.2): Urgent insertions (created via `/gsd-phase --insert`)
 
 - [x] **Phase 6: Schema v3 Foundation & Replay Compatibility** - Bump `SCHEMA_VERSION = 3` (with `v1`/`v2` replay compat), standardize `session.json` capability reporting for new streams, and define generic bounded `PersistenceWorker` write paths. (completed 2026-12-24)
-- [ ] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes.
+- [x] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes. (completed 2026-12-24)
 - [ ] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links.
 - [ ] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes.
 - [ ] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata.
@@ -49,9 +49,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   3. `interaction.jsonl` captures `pointer*`, `touch*`, `drag*`/`drop`, `wheel`, `contextmenu`, `resize`, `visibilitychange`, `selectionchange`, and hover events (with throttling for high-frequency streams) plus modifier flags, `code`, `repeat`, clipboard content, `contenteditable` values, and file input metadata.
   4. Newly created `closed` shadow roots tracked via `WeakMap` inside the `attachShadow` hook appear in DOM snapshots alongside `open` shadow roots (pre-existing closed roots remain documented as unavailable).
   5. SPA route changes (`pushState`/`replaceState`/`popstate`/`hashchange`) and unload transitions trigger DOM snapshots alongside `page.on("load")`.
-**Plans**: 2 plans
-- [ ] 07-01-PLAN.md — Rich mutations, 250ms idle/unload/SPA flush, expanded throttled interactions & `InteractionRecord` details (`DOM-01`..`DOM-04`)
-- [ ] 07-02-PLAN.md — Closed shadow DOM `WeakMap` tracking & debounced SPA/unload DOM snapshots (`DOM-05`, `DOM-06`)
+**Plans**: 2/2 plans complete
+- [x] 07-01-PLAN.md — Rich mutations, 250ms idle/unload/SPA flush, expanded throttled interactions & `InteractionRecord` details (`DOM-01`..`DOM-04`)
+- [x] 07-02-PLAN.md — Closed shadow DOM `WeakMap` tracking & debounced SPA/unload DOM snapshots (`DOM-05`, `DOM-06`)
 
 ### Phase 8: Console, Errors, Dialogs & Browser Events
 **Goal**: Capture runtime diagnostics and browser-level UI/lifecycle events without interrupting page behavior.
@@ -102,7 +102,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 6. Schema v3 Foundation & Replay Compatibility | 2/2 | Complete | 2026-12-24 |
-| 7. DOM & Interaction Completeness | 0/0 | Not started | - |
+| 7. DOM & Interaction Completeness | 2/2 | Complete | 2026-12-24 |
 | 8. Console, Errors, Dialogs & Browser Events | 0/0 | Not started | - |
 | 9. Client-Side Storage & Live State | 0/0 | Not started | - |
 | 10. SSE, Workers & Cross-Context Messaging | 0/0 | Not started | - |

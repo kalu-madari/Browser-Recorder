@@ -37,12 +37,12 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### DOM & Interaction Completeness (`DOM`)
 
-- [ ] **DOM-01**: Pending DOM mutations flush automatically on an idle timer, on `pagehide`/`beforeunload`, and before SPA navigations so the final `<= 50` JS-driven mutations are never dropped.
-- [ ] **DOM-02**: Mutation records capture bounded serialized HTML for `childList` additions/removals and `oldValue` / `oldText` for `attributes` and `characterData` mutations.
-- [ ] **DOM-03**: Interaction capture includes `pointer*`, `touch*`, `drag*`/`drop`, `wheel`, `contextmenu`, `resize`, `visibilitychange`, `selectionchange`, and hover events alongside existing events (with throttling/bounds for high-frequency events).
-- [ ] **DOM-04**: Interaction records include keyboard modifier flags (`ctrlKey`, `shiftKey`, `altKey`, `metaKey`, `code`, `repeat`), clipboard event content (`copy`/`cut`/`paste`), `contenteditable` text values, and file input metadata (names/sizes/types).
-- [ ] **DOM-05**: The `attachShadow` hook tracks newly created `closed` shadow roots in a `WeakMap` so `__recorder_serializeDOM` can serialize them alongside `open` shadow roots (still documenting pre-existing closed roots as unavailable).
-- [ ] **DOM-06**: DOM snapshots trigger automatically on SPA route changes (`pushState`/`replaceState`/`popstate`/`hashchange`) and before unload in addition to `page.on("load")`.
+- [x] **DOM-01**: Pending DOM mutations flush automatically on an idle timer, on `pagehide`/`beforeunload`, and before SPA navigations so the final `<= 50` JS-driven mutations are never dropped.
+- [x] **DOM-02**: Mutation records capture bounded serialized HTML for `childList` additions/removals and `oldValue` / `oldText` for `attributes` and `characterData` mutations.
+- [x] **DOM-03**: Interaction capture includes `pointer*`, `touch*`, `drag*`/`drop`, `wheel`, `contextmenu`, `resize`, `visibilitychange`, `selectionchange`, and hover events alongside existing events (with throttling/bounds for high-frequency events).
+- [x] **DOM-04**: Interaction records include keyboard modifier flags (`ctrlKey`, `shiftKey`, `altKey`, `metaKey`, `code`, `repeat`), clipboard event content (`copy`/`cut`/`paste`), `contenteditable` text values, and file input metadata (names/sizes/types).
+- [x] **DOM-05**: The `attachShadow` hook tracks newly created `closed` shadow roots in a `WeakMap` so `__recorder_serializeDOM` can serialize them alongside `open` shadow roots (still documenting pre-existing closed roots as unavailable).
+- [x] **DOM-06**: DOM snapshots trigger automatically on SPA route changes (`pushState`/`replaceState`/`popstate`/`hashchange`) and before unload in addition to `page.on("load")`.
 
 ### Visual, HAR & Session Metadata (`VIS`)
 
@@ -75,12 +75,12 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 | SCH-01 | Phase 6 | Complete |
 | SCH-02 | Phase 6 | Complete |
 | SCH-03 | Phase 6 | Complete |
-| DOM-01 | Phase 7 | Pending |
-| DOM-02 | Phase 7 | Pending |
-| DOM-03 | Phase 7 | Pending |
-| DOM-04 | Phase 7 | Pending |
-| DOM-05 | Phase 7 | Pending |
-| DOM-06 | Phase 7 | Pending |
+| DOM-01 | Phase 7 | Complete |
+| DOM-02 | Phase 7 | Complete |
+| DOM-03 | Phase 7 | Complete |
+| DOM-04 | Phase 7 | Complete |
+| DOM-05 | Phase 7 | Complete |
+| DOM-06 | Phase 7 | Complete |
 | EVT-01 | Phase 8 | Pending |
 | EVT-02 | Phase 8 | Pending |
 | EVT-03 | Phase 8 | Pending |
