@@ -21,7 +21,7 @@
     {
       "number": "15",
       "name": "Replay Expansion for State, SSE & Dialogs",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "16",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 15)",
-    "reason": "Phase 4 of 6 — needs a plan"
+    "label": "Advance to the next step (plan phase 16)",
+    "reason": "Phase 5 of 6 — needs a plan"
   },
-  "updated_at": "2026-12-24T17:48:10.284Z"
+  "updated_at": "2026-12-24T18:12:27.289Z"
 }

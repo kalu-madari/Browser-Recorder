@@ -28,10 +28,10 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### Replay Expansion (`RPL`)
 
-- [ ] **RPL-08**: Add opt-in `--seed-storage` on `replay_cli.py` / `ReplaySession` to seed recorded cookies and per-origin `localStorage` / `sessionStorage` snapshots before navigation.
-- [ ] **RPL-09**: Add opt-in `--replay-sse` on `replay_cli.py` / `ReplaySession` to fulfill recorded `sse.jsonl` streams as synthetic `text/event-stream` responses inside `NetworkInterceptor` (strictly offline, `tcp_connections == 0`).
-- [ ] **RPL-10**: Add opt-in `--replay-dialogs` on `replay_cli.py` / `ReplaySession` to deterministically resolve `alert`/`confirm`/`prompt`/`beforeunload` dialogs using recorded `dialogs.jsonl` actions and `user_input`.
-- [ ] **RPL-11**: Preserve strict replay honesty: replayed features clear their corresponding `UnsupportedReplayFeature` entries while un-replayed streams (`webrtc`, `indexeddb`, `workers`, `messaging`, etc.) remain honestly reported.
+- [x] **RPL-08**: Add opt-in `--seed-storage` on `replay_cli.py` / `ReplaySession` to seed recorded cookies and per-origin `localStorage` / `sessionStorage` snapshots before navigation.
+- [x] **RPL-09**: Add opt-in `--replay-sse` on `replay_cli.py` / `ReplaySession` to fulfill recorded `sse.jsonl` streams as synthetic `text/event-stream` responses inside `NetworkInterceptor` (strictly offline, `tcp_connections == 0`).
+- [x] **RPL-10**: Add opt-in `--replay-dialogs` on `replay_cli.py` / `ReplaySession` to deterministically resolve `alert`/`confirm`/`prompt`/`beforeunload` dialogs using recorded `dialogs.jsonl` actions and `user_input`.
+- [x] **RPL-11**: Preserve strict replay honesty: replayed features clear their corresponding `UnsupportedReplayFeature` entries while un-replayed streams (`webrtc`, `indexeddb`, `workers`, `messaging`, etc.) remain honestly reported.
 
 ### Continuous Screencast (`SCR`)
 
@@ -68,10 +68,10 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 | DED-01 | Phase 14 | Complete |
 | DED-02 | Phase 14 | Complete |
 | DED-03 | Phase 14 | Complete |
-| RPL-08 | Phase 15 | Pending |
-| RPL-09 | Phase 15 | Pending |
-| RPL-10 | Phase 15 | Pending |
-| RPL-11 | Phase 15 | Pending |
+| RPL-08 | Phase 15 | Complete |
+| RPL-09 | Phase 15 | Complete |
+| RPL-10 | Phase 15 | Complete |
+| RPL-11 | Phase 15 | Complete |
 | SCR-01 | Phase 16 | Pending |
 | SCR-02 | Phase 16 | Pending |
 | SCR-03 | Phase 16 | Pending |
