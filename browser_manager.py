@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import json
 import time
 import socket
 import subprocess
@@ -101,11 +102,149 @@ def _cookie_matches_hosts(cookie_domain: str, hosts: set) -> bool:
     return False
 
 
+# Idempotent WeakMap tracker for newly attached closed shadow roots.
+# Installed whenever enable_dom_snapshots is True (even if enable_interactions is False),
+# without mutating the live DOM or altering attachShadow's return value.
+# Pre-existing closed shadow roots created before init script injection remain unavailable.
+SHADOW_TRACKER_JS = """(() => {
+    if (window.__recorder_shadowTrackerInstalled) return;
+    try {
+        Object.defineProperty(window, '__recorder_shadowTrackerInstalled', {
+            value: true,
+            writable: false,
+            configurable: false,
+            enumerable: false
+        });
+    } catch (e) {
+        return;
+    }
+
+    const closedRoots = new WeakMap();
+    const origAttachShadow = Element.prototype.attachShadow;
+    if (typeof origAttachShadow === 'function') {
+        Element.prototype.attachShadow = function(init) {
+            const shadowRoot = origAttachShadow.call(this, init);
+            if (init && init.mode === 'closed') {
+                closedRoots.set(this, shadowRoot);
+            }
+            if (typeof window.__recorder_observeShadowRoot === 'function') {
+                try { window.__recorder_observeShadowRoot(shadowRoot); } catch (e) {}
+            }
+            return shadowRoot;
+        };
+    }
+
+    try {
+        Object.defineProperty(window, '__recorder_getShadowRoot', {
+            value: function(node) {
+                if (!node) return null;
+                return node.shadowRoot || closedRoots.get(node) || null;
+            },
+            writable: false,
+            configurable: false,
+            enumerable: false
+        });
+    } catch (e) {}
+})();
+"""
+
+
+# Idempotent SPA route-change (200 ms debounced) and unload DOM snapshot trigger.
+# Shares window.__recorder_historyHooks with the mutation/interaction script so
+# history.pushState/replaceState are wrapped at most once and mutations flush first.
+SPA_DOM_SNAPSHOT_JS = """(() => {
+    if (window.__recorder_spaSnapshotInstalled) return;
+    try {
+        Object.defineProperty(window, '__recorder_spaSnapshotInstalled', {
+            value: true,
+            writable: false,
+            configurable: false,
+            enumerable: false
+        });
+    } catch (e) {
+        return;
+    }
+
+    const SPA_DEBOUNCE_MS = 200;
+    let spaTimer = null;
+
+    function ensureHistoryHooks() {
+        let hooks = window.__recorder_historyHooks;
+        if (!hooks) {
+            hooks = { before: [], after: [], installed: false };
+            try {
+                Object.defineProperty(window, '__recorder_historyHooks', {
+                    value: hooks,
+                    configurable: true,
+                    enumerable: false
+                });
+            } catch (e) {
+                window.__recorder_historyHooks = hooks;
+            }
+        }
+        if (!hooks.installed && window.history) {
+            hooks.installed = true;
+            for (const methodName of ['pushState', 'replaceState']) {
+                const orig = window.history[methodName];
+                if (typeof orig !== 'function') continue;
+                window.history[methodName] = function(...args) {
+                    for (const fn of hooks.before) {
+                        try { fn(methodName); } catch (e) {}
+                    }
+                    const res = orig.apply(this, args);
+                    for (const fn of hooks.after) {
+                        try { fn(methodName); } catch (e) {}
+                    }
+                    return res;
+                };
+            }
+        }
+        return hooks;
+    }
+
+    function sendTrigger(reason) {
+        if (typeof window.notify_dom_snapshot === 'function') {
+            try {
+                window.notify_dom_snapshot({
+                    reason: reason,
+                    url: String(window.location ? window.location.href : '')
+                }).catch(() => {});
+            } catch (e) {}
+        }
+    }
+
+    function scheduleSpaSnapshot() {
+        if (spaTimer !== null) {
+            clearTimeout(spaTimer);
+        }
+        spaTimer = setTimeout(() => {
+            spaTimer = null;
+            sendTrigger('spa_navigation');
+        }, SPA_DEBOUNCE_MS);
+    }
+
+    function sendUnloadSnapshot(ev) {
+        if (spaTimer !== null) {
+            clearTimeout(spaTimer);
+            spaTimer = null;
+        }
+        sendTrigger((ev && ev.type) ? ev.type : 'unload');
+    }
+
+    ensureHistoryHooks().after.push(scheduleSpaSnapshot);
+    window.addEventListener('popstate', scheduleSpaSnapshot, { capture: true, passive: true });
+    window.addEventListener('hashchange', scheduleSpaSnapshot, { capture: true, passive: true });
+    window.addEventListener('beforeunload', sendUnloadSnapshot, { capture: true, passive: true });
+    window.addEventListener('pagehide', sendUnloadSnapshot, { capture: true, passive: true });
+})();
+"""
+
+
 # Shared DOM serializer injected via add_init_script (gated on enable_dom_snapshots)
 # and reused inline as a fallback in capture_frame_dom() for pre-existing tabs.
-# NOTE: Captures OPEN shadow roots only as <template shadowrootmode="open">.
-# Closed shadow roots return node.shadowRoot === null and are explicitly unavailable;
-# we do NOT monkey-patch attachShadow here to expose closed shadow trees.
+# Captures OPEN shadow roots and newly attached CLOSED shadow roots tracked by
+# SHADOW_TRACKER_JS (as <template shadowrootmode="open|closed">).
+# Pre-existing closed shadow roots created before init script injection remain unavailable.
 DOM_SERIALIZER_JS = """(() => {
     const VOID_ELEMENTS = new Set([
         'area', 'base', 'br', 'col', 'embed', 'hr', 'img',
@@ -184,10 +323,12 @@ DOM_SERIALIZER_JS = """(() => {
 
         if (VOID_ELEMENTS.has(tag)) return html;
 
-        // Open shadow roots only (closed shadow roots return null and are unavailable).
-        if (node.shadowRoot) {
-            html += '<template shadowrootmode="open">';
-            for (const child of node.shadowRoot.childNodes) {
+        // Open shadow roots and newly attached closed shadow roots tracked via WeakMap.
+        const sr = node.shadowRoot || (window.__recorder_getShadowRoot ? window.__recorder_getShadowRoot(node) : null);
+        if (sr) {
+            const mode = node.shadowRoot ? 'open' : 'closed';
+            html += '<template shadowrootmode="' + mode + '">';
+            for (const child of sr.childNodes) {
                 html += serializeNode(child, false);
             }
             html += '</template>';
@@ -577,7 +718,7 @@ class BrowserManager(threading.Thread):
             })
             return
         caps = {
-            "shadow_dom": "open_only" if self.cfg.enable_dom_snapshots else "disabled",
+            "shadow_dom": "open_and_new_closed" if self.cfg.enable_dom_snapshots else "disabled",
         }
         if self._cdp_attached:
             caps["downloads"] = "unsupported_main_chrome_no_defaults"
@@ -642,13 +783,70 @@ class BrowserManager(threading.Thread):
                         Stealth().apply_stealth_sync(self.context)
                 
                 if self.cfg.enable_dom_snapshots:
+                    self.context.add_init_script(SHADOW_TRACKER_JS)
                     self.context.add_init_script(DOM_SERIALIZER_JS)
+                    self.context.expose_binding("notify_dom_snapshot", self._on_dom_snapshot_trigger)
+                    self.context.add_init_script(SPA_DOM_SNAPSHOT_JS)
 
                 if self.cfg.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
                     self.context.expose_binding("record_mutation", self._on_mutation)
                     self.context.add_init_script("""
 (() => {
+    const MAX_NODE_HTML = 4096;
+    const MAX_MUTATION_HTML = 16384;
+    const MAX_ATTR_OR_TEXT = 2048;
+    const MAX_CLIPBOARD_LEN = 65536;
+    const MUTATION_IDLE_MS = 250;
+    const THROTTLE_MS = 100;
+
+    function truncStr(s, maxLen) {
+        const str = String(s);
+        if (str.length > maxLen) {
+            return { value: str.slice(0, maxLen), truncated: true };
+        }
+        return { value: str, truncated: false };
+    }
+
+    function previewNode(node, maxLen) {
+        if (!node || maxLen <= 0) return { value: '', truncated: Boolean(node && maxLen <= 0) };
+        let raw = '';
+        if (node.nodeType === Node.ELEMENT_NODE) {
+            raw = node.outerHTML || '';
+        } else if (node.nodeType === Node.TEXT_NODE) {
+            raw = node.nodeValue === null ? '' : String(node.nodeValue);
+        } else if (node.nodeType === Node.COMMENT_NODE) {
+            raw = '<!--' + (node.nodeValue === null ? '' : String(node.nodeValue)) + '-->';
+        } else {
+            return { value: '', truncated: false };
+        }
+        return truncStr(raw, maxLen);
+    }
+
+    function previewNodeList(nodeList, budget) {
+        const items = [];
+        let truncated = false;
+        let remaining = budget;
+        if (nodeList) {
+            for (const node of nodeList) {
+                if (remaining <= 0) {
+                    truncated = true;
+                    break;
+                }
+                const limit = Math.min(MAX_NODE_HTML, remaining);
+                const res = previewNode(node, limit);
+                if (res.value) {
+                    items.push(res.value);
+                    remaining -= res.value.length;
+                }
+                if (res.truncated) {
+                    truncated = true;
+                }
+            }
+        }
+        return { html: items, remaining: remaining, truncated: truncated };
+    }
+
     // 1. Non-mutating Stable Identity Assignment (WeakMap — never mutates DOM attributes)
     const nodeIds = new WeakMap();
     let nextId = 1;
@@ -677,62 +875,198 @@ class BrowserManager(threading.Thread):
         });
     } catch (e) {}
 
-    // 2. Shadow DOM support (non-mutating)
-    const originalAttachShadow = Element.prototype.attachShadow;
-    Element.prototype.attachShadow = function(init) {
-        const shadowRoot = originalAttachShadow.call(this, init);
-        observeMutations(shadowRoot);
-        return shadowRoot;
-    };
-
-    // 3. Mutation Tracking
-    let pendingMutations = [];
-    function observeMutations(root) {
-        const observer = new MutationObserver((mutations) => {
-            for (let m of mutations) {
-                if (m.type === 'childList') {
-                    for (let n of m.addedNodes) assignId(n);
-                    
-                    pendingMutations.push({
-                        type: 'childList',
-                        target_id: getNodeId(m.target),
-                        added_count: m.addedNodes.length,
-                        removed_count: m.removedNodes.length
-                    });
-                } else if (m.type === 'attributes') {
-                    pendingMutations.push({
-                        type: 'attributes',
-                        target_id: getNodeId(m.target),
-                        attr: m.attributeName,
-                        val: m.target.getAttribute ? m.target.getAttribute(m.attributeName) : null
-                    });
-                } else if (m.type === 'characterData') {
-                    const parent = m.target.parentNode;
-                    // Compute ordinal of this text node among all parent childNodes.
-                    // This disambiguates multiple sibling text nodes sharing the same parent target_id.
-                    let child_index = null;
-                    if (parent) {
-                        child_index = Array.from(parent.childNodes).indexOf(m.target);
-                    }
-                    pendingMutations.push({
-                        type: 'characterData',
-                        target_id: getNodeId(parent),
-                        child_index: child_index,
-                        text: m.target.nodeValue
-                    });
-                }
+    // Shared history.pushState/replaceState hook registry (avoids double-wrapping)
+    function ensureHistoryHooks() {
+        let hooks = window.__recorder_historyHooks;
+        if (!hooks) {
+            hooks = { before: [], after: [], installed: false };
+            try {
+                Object.defineProperty(window, '__recorder_historyHooks', {
+                    value: hooks,
+                    configurable: true,
+                    enumerable: false
+                });
+            } catch (e) {
+                window.__recorder_historyHooks = hooks;
             }
-            if (pendingMutations.length > 50) flushMutations(); // Batch threshold
+        }
+        if (!hooks.installed && window.history) {
+            hooks.installed = true;
+            for (const methodName of ['pushState', 'replaceState']) {
+                const orig = window.history[methodName];
+                if (typeof orig !== 'function') continue;
+                window.history[methodName] = function(...args) {
+                    for (const fn of hooks.before) {
+                        try { fn(methodName); } catch (e) {}
+                    }
+                    const res = orig.apply(this, args);
+                    for (const fn of hooks.after) {
+                        try { fn(methodName); } catch (e) {}
+                    }
+                    return res;
+                };
+            }
+        }
+        return hooks;
+    }
+
+    // 2. Shadow DOM support (non-mutating, coordinates with SHADOW_TRACKER_JS)
+    try {
+        Object.defineProperty(window, '__recorder_observeShadowRoot', {
+            value: observeMutations,
+            configurable: true,
+            enumerable: false
         });
-        observer.observe(root, { childList: true, attributes: true, characterData: true, subtree: true });
+    } catch (e) {
+        window.__recorder_observeShadowRoot = observeMutations;
+    }
+    if (!window.__recorder_shadowTrackerInstalled) {
+        const originalAttachShadow = Element.prototype.attachShadow;
+        if (typeof originalAttachShadow === 'function') {
+            Element.prototype.attachShadow = function(init) {
+                const shadowRoot = originalAttachShadow.call(this, init);
+                observeMutations(shadowRoot);
+                return shadowRoot;
+            };
+        }
+    }
+
+    // 3. Mutation Tracking (bounded previews + oldValue + idle/unload/SPA flush)
+    let pendingMutations = [];
+    let mutationFlushTimer = null;
+    const observedRoots = new WeakSet();
+    const activeObservers = [];
+
+    function scheduleMutationFlush() {
+        if (mutationFlushTimer !== null) {
+            clearTimeout(mutationFlushTimer);
+        }
+        mutationFlushTimer = setTimeout(() => {
+            mutationFlushTimer = null;
+            flushMutations();
+        }, MUTATION_IDLE_MS);
+    }
+
+    function processMutationRecords(mutations) {
+        for (let m of mutations) {
+            if (m.type === 'childList') {
+                for (let n of m.addedNodes) assignId(n);
+                const added = previewNodeList(m.addedNodes, MAX_MUTATION_HTML);
+                const removed = previewNodeList(m.removedNodes, added.remaining);
+                pendingMutations.push({
+                    type: 'childList',
+                    target_id: getNodeId(m.target),
+                    added_count: m.addedNodes.length,
+                    removed_count: m.removedNodes.length,
+                    added_html: added.html,
+                    removed_html: removed.html,
+                    truncated: added.truncated || removed.truncated
+                });
+            } else if (m.type === 'attributes') {
+                const rawNewVal = m.target.getAttribute ? m.target.getAttribute(m.attributeName) : null;
+                const rawOldVal = m.oldValue;
+                const newRes = rawNewVal === null ? { value: null, truncated: false } : truncStr(rawNewVal, MAX_ATTR_OR_TEXT);
+                const oldRes = rawOldVal === null ? { value: null, truncated: false } : truncStr(rawOldVal, MAX_ATTR_OR_TEXT);
+                const entry = {
+                    type: 'attributes',
+                    target_id: getNodeId(m.target),
+                    attr: m.attributeName,
+                    val: newRes.value,
+                    old_val: oldRes.value
+                };
+                if (newRes.truncated || oldRes.truncated) {
+                    entry.truncated = true;
+                }
+                pendingMutations.push(entry);
+            } else if (m.type === 'characterData') {
+                const parent = m.target.parentNode;
+                // Compute ordinal of this text node among all parent childNodes.
+                // This disambiguates multiple sibling text nodes sharing the same parent target_id.
+                let child_index = null;
+                if (parent) {
+                    child_index = Array.from(parent.childNodes).indexOf(m.target);
+                }
+                const rawText = m.target.nodeValue;
+                const rawOldText = m.oldValue;
+                const textRes = rawText === null ? { value: null, truncated: false } : truncStr(rawText, MAX_ATTR_OR_TEXT);
+                const oldRes = rawOldText === null ? { value: null, truncated: false } : truncStr(rawOldText, MAX_ATTR_OR_TEXT);
+                const entry = {
+                    type: 'characterData',
+                    target_id: getNodeId(parent),
+                    child_index: child_index,
+                    text: textRes.value,
+                    old_text: oldRes.value
+                };
+                if (textRes.truncated || oldRes.truncated) {
+                    entry.truncated = true;
+                }
+                pendingMutations.push(entry);
+            }
+        }
+    }
+
+    function observeMutations(root) {
+        if (!root || observedRoots.has(root)) return;
+        observedRoots.add(root);
+        const observer = new MutationObserver((mutations) => {
+            processMutationRecords(mutations);
+            if (pendingMutations.length > 50) {
+                flushMutations(); // Batch threshold
+            } else if (pendingMutations.length > 0) {
+                scheduleMutationFlush();
+            }
+        });
+        observer.observe(root, {
+            childList: true,
+            attributes: true,
+            attributeOldValue: true,
+            characterData: true,
+            characterDataOldValue: true,
+            subtree: true
+        });
+        if (typeof WeakRef === 'function') {
+            activeObservers.push(new WeakRef(observer));
+        } else {
+            activeObservers.push({ deref: () => observer });
+        }
+    }
+
+    function drainObserverRecords() {
+        for (let i = activeObservers.length - 1; i >= 0; i--) {
+            const obs = activeObservers[i].deref();
+            if (!obs) {
+                activeObservers.splice(i, 1);
+                continue;
+            }
+            const recs = obs.takeRecords();
+            if (recs && recs.length > 0) {
+                processMutationRecords(recs);
+            }
+        }
     }
 
     function flushMutations() {
+        if (mutationFlushTimer !== null) {
+            clearTimeout(mutationFlushTimer);
+            mutationFlushTimer = null;
+        }
+        drainObserverRecords();
         if (pendingMutations.length > 0 && window.record_mutation) {
-            window.record_mutation(pendingMutations).catch(() => {});
+            const batch = pendingMutations;
             pendingMutations = [];
+            window.record_mutation(batch).catch(() => {});
         }
     }
+
+    // Flush before SPA route changes, on unload, and when tab becomes hidden
+    ensureHistoryHooks().before.push(flushMutations);
+    window.addEventListener('popstate', flushMutations, { capture: true, passive: true });
+    window.addEventListener('hashchange', flushMutations, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            flushMutations();
+        }
+    }, { capture: true, passive: true });
 
     // Initial setup
     document.addEventListener('DOMContentLoaded', () => {
@@ -747,8 +1081,61 @@ class BrowserManager(threading.Thread):
         observeMutations(document);
     }
 
-    // 4. Interaction Tracking (Fixed)
-    const eventsToCapture = ['click', 'dblclick', 'mousedown', 'mouseup', 'keydown', 'keyup', 'input', 'change', 'submit', 'scroll', 'focus', 'blur', 'copy', 'cut', 'paste'];
+    // 4. Interaction Tracking (expanded events + 100ms leading/trailing throttle)
+    const eventsToCapture = [
+        'click', 'dblclick', 'mousedown', 'mouseup',
+        'pointerdown', 'pointerup', 'pointermove', 'pointercancel',
+        'touchstart', 'touchmove', 'touchend', 'touchcancel',
+        'dragstart', 'dragover', 'dragend', 'drop',
+        'wheel', 'contextmenu',
+        'keydown', 'keyup', 'input', 'change', 'submit',
+        'scroll', 'resize', 'visibilitychange', 'selectionchange',
+        'focus', 'blur', 'mouseenter', 'mouseleave',
+        'copy', 'cut', 'paste'
+    ];
+    const throttledEvents = new Set([
+        'pointermove', 'touchmove', 'wheel', 'dragover',
+        'scroll', 'resize', 'selectionchange'
+    ]);
+    const coordEvents = new Set([
+        'click', 'dblclick', 'mousedown', 'mouseup',
+        'pointerdown', 'pointerup', 'pointermove', 'pointercancel',
+        'dragstart', 'dragover', 'dragend', 'drop',
+        'wheel', 'contextmenu', 'mouseenter', 'mouseleave'
+    ]);
+    const touchEvents = new Set(['touchstart', 'touchmove', 'touchend', 'touchcancel']);
+    const throttleState = {};
+
+    function emitInteraction(payload) {
+        // Flush mutations before interaction
+        flushMutations();
+        if (window.record_interaction) {
+            window.record_interaction(payload).catch(() => {});
+        }
+    }
+
+    function flushThrottledInteractions() {
+        for (const evType of Object.keys(throttleState)) {
+            const st = throttleState[evType];
+            if (st.timer !== null) {
+                clearTimeout(st.timer);
+                st.timer = null;
+            }
+            if (st.pendingPayload) {
+                const p = st.pendingPayload;
+                st.pendingPayload = null;
+                st.lastTime = Date.now();
+                emitInteraction(p);
+            }
+        }
+    }
+
+    function flushAllPending() {
+        flushThrottledInteractions();
+        flushMutations();
+    }
+    window.addEventListener('pagehide', flushAllPending, { capture: true, passive: true });
+    window.addEventListener('beforeunload', flushAllPending, { capture: true, passive: true });
 
     function getCssSelector(el) {
         if (!(el instanceof Element)) return '';
@@ -774,40 +1161,108 @@ class BrowserManager(threading.Thread):
 
     function interactionHandler(event) {
         // Shadow DOM: use composedPath to get the true target inside shadow root
-        const target = (event.composed && event.composedPath().length > 0) ? event.composedPath()[0] : event.target;
-        
-        let targetTag = target ? (target.tagName ? target.tagName.toLowerCase() : 'unknown') : 'unknown';
-        let targetSelector = target ? getCssSelector(target) : '';
-        let targetId = getNodeId(target);
-        let targetText = target ? (target.innerText ? target.innerText.substring(0, 100) : '') : '';
-        
+        const target = (event.composed && typeof event.composedPath === 'function' && event.composedPath().length > 0)
+            ? event.composedPath()[0]
+            : event.target;
+
+        let targetTag = 'unknown';
+        if (target === window) {
+            targetTag = 'window';
+        } else if (target === document) {
+            targetTag = 'document';
+        } else if (target && target.tagName) {
+            targetTag = target.tagName.toLowerCase();
+        }
+        const isElement = Boolean(target && target.nodeType === Node.ELEMENT_NODE);
+        const targetSelector = isElement ? getCssSelector(target) : '';
+        const targetId = getNodeId(target);
+        const targetText = (isElement && target.innerText) ? String(target.innerText).substring(0, 100) : '';
+
         let targetValue = null;
+        let files = null;
         if (targetTag === 'input' || targetTag === 'textarea' || targetTag === 'select') {
-            if (target.type === 'checkbox' || target.type === 'radio') {
+            const inputType = String(target.type || '').toLowerCase();
+            if (inputType === 'checkbox' || inputType === 'radio') {
                 targetValue = target.checked ? 'true' : 'false';
+            } else if (inputType === 'file') {
+                targetValue = target.value;
+                if (target.files) {
+                    files = Array.from(target.files).map(f => ({
+                        name: f.name,
+                        size: f.size,
+                        type: f.type,
+                        last_modified: f.lastModified
+                    }));
+                }
             } else {
                 targetValue = target.value;
             }
+        } else if (isElement && target.isContentEditable) {
+            targetValue = typeof target.innerText === 'string' ? target.innerText : (target.textContent || '');
         }
-        
+
         let coordinates = null;
-        if (['click', 'dblclick', 'mousedown', 'mouseup'].includes(event.type)) {
-            coordinates = {x: event.clientX, y: event.clientY};
+        if (coordEvents.has(event.type)) {
+            if (typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+                coordinates = { x: event.clientX, y: event.clientY };
+            }
+        } else if (touchEvents.has(event.type)) {
+            const t = (event.touches && event.touches.length > 0)
+                ? event.touches[0]
+                : (event.changedTouches && event.changedTouches.length > 0 ? event.changedTouches[0] : null);
+            if (t) {
+                coordinates = { x: t.clientX, y: t.clientY };
+            }
         }
-        
+
         let scrollX = null, scrollY = null;
         if (event.type === 'scroll') {
-            scrollX = target === document ? window.scrollX : target.scrollLeft;
-            scrollY = target === document ? window.scrollY : target.scrollTop;
+            scrollX = (target === document || target === window)
+                ? window.scrollX
+                : (target && typeof target.scrollLeft === 'number' ? target.scrollLeft : 0);
+            scrollY = (target === document || target === window)
+                ? window.scrollY
+                : (target && typeof target.scrollTop === 'number' ? target.scrollTop : 0);
         }
-        
+
         let key = null;
-        if (['keydown', 'keyup'].includes(event.type)) {
+        let keyCode = null;
+        let repeat = null;
+        let modifiers = null;
+        if (event.type === 'keydown' || event.type === 'keyup') {
             key = event.key;
+            keyCode = event.code || null;
+            repeat = Boolean(event.repeat);
+            modifiers = {
+                ctrl: Boolean(event.ctrlKey),
+                shift: Boolean(event.shiftKey),
+                alt: Boolean(event.altKey),
+                meta: Boolean(event.metaKey)
+            };
         }
-        
-        // Flush mutations before interaction
-        flushMutations();
+
+        let clipboardData = null;
+        if (event.type === 'paste') {
+            try {
+                const rawClip = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
+                clipboardData = rawClip ? truncStr(rawClip, MAX_CLIPBOARD_LEN).value : '';
+            } catch (e) {
+                clipboardData = '';
+            }
+        } else if (event.type === 'copy' || event.type === 'cut') {
+            try {
+                let rawClip = '';
+                if (event.clipboardData) {
+                    rawClip = event.clipboardData.getData('text/plain') || '';
+                }
+                if (!rawClip && window.getSelection) {
+                    rawClip = String(window.getSelection() || '');
+                }
+                clipboardData = rawClip ? truncStr(rawClip, MAX_CLIPBOARD_LEN).value : '';
+            } catch (e) {
+                clipboardData = '';
+            }
+        }
 
         const payload = {
             event_type: event.type,
@@ -820,12 +1275,47 @@ class BrowserManager(threading.Thread):
             scroll_x: scrollX,
             scroll_y: scrollY,
             key: key,
+            key_code: keyCode,
+            repeat: repeat,
+            modifiers: modifiers,
+            clipboard_data: clipboardData,
+            files: files,
             is_trusted: event.isTrusted
         };
-        
-        if (window.record_interaction) {
-            window.record_interaction(payload).catch(() => {});
+
+        if (throttledEvents.has(event.type)) {
+            const now = Date.now();
+            let st = throttleState[event.type];
+            if (!st) {
+                st = throttleState[event.type] = { lastTime: 0, timer: null, pendingPayload: null };
+            }
+            const elapsed = now - st.lastTime;
+            if (elapsed >= THROTTLE_MS) {
+                if (st.timer !== null) {
+                    clearTimeout(st.timer);
+                    st.timer = null;
+                    st.pendingPayload = null;
+                }
+                st.lastTime = now;
+                emitInteraction(payload);
+            } else {
+                st.pendingPayload = payload;
+                if (st.timer === null) {
+                    st.timer = setTimeout(() => {
+                        st.timer = null;
+                        const p = st.pendingPayload;
+                        st.pendingPayload = null;
+                        if (p) {
+                            st.lastTime = Date.now();
+                            emitInteraction(p);
+                        }
+                    }, THROTTLE_MS - elapsed);
+                }
+            }
+            return;
         }
+
+        emitInteraction(payload);
     }
 
     eventsToCapture.forEach(ev => {
@@ -1597,6 +2087,29 @@ class BrowserManager(threading.Thread):
             )
         )
 
+    def _on_dom_snapshot_trigger(self, source, payload):
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not self.cfg.enable_dom_snapshots:
+            return
+        page = source.get("page") if isinstance(source, dict) else None
+        if page is None:
+            return
+        page_id = getattr(page, "_page_id", None)
+        if not page_id or page_id not in self.pages_by_id:
+            return
+        reason = "spa_navigation"
+        if isinstance(payload, dict) and payload.get("reason"):
+            reason = str(payload["reason"])
+        self._enqueue_command(
+            {
+                "action": "capture_dom",
+                "reason": reason,
+                "page_id": page_id,
+            },
+            critical=False,
+        )
+
     def _on_mutation(self, source, payload):
         if not self.recorder.can_admit_new():
             return
@@ -1642,7 +2155,13 @@ class BrowserManager(threading.Thread):
             timestamp=datetime.datetime.now().isoformat(),
             mutations=payload
         )
-        est_bytes = 512 + (len(payload) * 128 if isinstance(payload, list) else 0)
+        try:
+            est_bytes = max(
+                256,
+                len(json.dumps(record.to_dict(), ensure_ascii=False, default=str).encode("utf-8")),
+            )
+        except Exception:
+            est_bytes = 512 + (len(payload) * 128 if isinstance(payload, list) else 0)
         self.recorder.submit_storage_task(
             WriteTask(
                 kind="mutation",
@@ -1741,16 +2260,28 @@ class BrowserManager(threading.Thread):
             scroll_x=payload.get("scroll_x"),
             scroll_y=payload.get("scroll_y"),
             key=payload.get("key"),
+            modifiers=payload.get("modifiers"),
+            key_code=payload.get("key_code"),
+            repeat=payload.get("repeat"),
+            clipboard_data=payload.get("clipboard_data"),
+            files=payload.get("files"),
             dom_snapshot_id=self.latest_dom_id.get(canonical_frame_id),
             navigation_id=self.latest_nav_id.get(canonical_frame_id),
             is_trusted=payload.get("is_trusted", False),
             frame_target_chain=frame_target_chain
         )
+        try:
+            est_bytes = max(
+                256,
+                len(json.dumps(record.to_dict(), ensure_ascii=False, default=str).encode("utf-8")),
+            )
+        except Exception:
+            est_bytes = 512
         self.recorder.submit_storage_task(
             WriteTask(
                 kind="interaction",
                 payload=record,
-                estimated_bytes=512,
+                estimated_bytes=est_bytes,
                 required=True,
                 seq=seq,
             )

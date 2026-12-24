@@ -213,6 +213,11 @@ class InteractionRecord:
     scroll_x: Optional[int] = None
     scroll_y: Optional[int] = None
     key: Optional[str] = None
+    modifiers: Optional[Dict[str, bool]] = None
+    key_code: Optional[str] = None
+    repeat: Optional[bool] = None
+    clipboard_data: Optional[str] = None
+    files: Optional[List[Dict[str, Any]]] = None
     dom_snapshot_id: Optional[str] = None
     navigation_id: Optional[str] = None
     is_trusted: bool = False

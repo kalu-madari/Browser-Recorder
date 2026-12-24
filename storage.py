@@ -108,7 +108,7 @@ class StorageManager:
         self.runtime_metrics: Dict[str, Any] = {}
         self.capabilities: Dict[str, str] = {
             "downloads": "supported",
-            "shadow_dom": "open_only",
+            "shadow_dom": "open_and_new_closed",
             "console": "not_implemented",
             "dialogs": "not_implemented",
             "web_storage": "not_implemented",

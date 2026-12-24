@@ -200,14 +200,13 @@ def test_shadow_dom_serialization_no_interactions(tmp_path):
     # 1. DOCTYPE prefix
     assert shadow_html.startswith("<!DOCTYPE html>")
 
-    # 2. Open shadow root serialized declaratively; closed shadow root unavailable
+    # 2. Open and newly created closed shadow roots serialized declaratively
     assert '<template shadowrootmode="open">' in shadow_html
     assert "OPEN_SHADOW_CONTENT &amp; &lt;safe&gt;" in shadow_html
     assert "light-slot" in shadow_html
-    assert '<template shadowrootmode="closed">' not in shadow_html
-    assert '<div id="closed-host"></div>' in shadow_html
+    assert '<template shadowrootmode="closed">' in shadow_html
     no_scripts = re.sub(r"<script\b[^>]*>.*?</script>", "", shadow_html, flags=re.S | re.I)
-    assert "CLOSED_SHADOW_SECRET" not in no_scripts
+    assert "CLOSED_SHADOW_SECRET" in no_scripts
 
     # 3. HTML text & attribute escaping (& escaped first)
     assert "text &amp; &lt;tag&gt; &gt;" in shadow_html
