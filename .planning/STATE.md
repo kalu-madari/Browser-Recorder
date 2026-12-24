@@ -3,10 +3,10 @@ gsd_state_version: "1.0"
 current_phase: 05
 status: completed
 stopped_at: Phase 05 complete — all phases complete
-last_updated: "2026-12-23T13:56:25.602Z"
-last_activity: 2026-12-23
-last_activity_desc: Phase 05 complete
-state_head: 5e32ce133cf510746c88310659fd73ef682973a7
+last_updated: "2026-12-24T12:56:00.000Z"
+last_activity: 2026-12-24
+last_activity_desc: Synced STATE.md to HEAD after post-Phase-05 commits (pure-CDP attach mode, main_chrome helpers, historical docs)
+state_head: 91e0b4dd37a165823e94f605c329491a2b5763b6
 progress:
   total_phases: 5
   completed_phases: 5
@@ -22,14 +22,14 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 03 — Async Persistence, Resource Bounds & Non-Blocking UX
+**Current focus:** All 5 phases complete — ready for next milestone or quick tasks
 
 ## Current Position
 
 Phase: 05
 Plan: Not started
 Status: All phases complete
-Last activity: 2026-12-23 — Phase 05 complete
+Last activity: 2026-12-24 — Synced STATE.md to HEAD (`91e0b4d`) after Phase 05 completion and follow-up commits
 
 Progress: [██████████] 100%
 
@@ -84,17 +84,15 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Phase 02]: Empirical Playwright 1.65.2 discovery — blob: Web Worker ws/wss connections bypassed context.route_web_socket() under default Chromium args; added strict-mode --proxy-server=http://127.0.0.1:1 --proxy-bypass-list=<-loopback> plus page.on("websocket", ...) fallback listener, achieving tcp_connections=0 across all 6 page/iframe/worker WS/WSS channels
 - [Phase 02]: Empirical Playwright 1.65.2 discovery — mocked https:// route.fulfill() succeeds with ignore_https_errors=False, and navigator.serviceWorker.register('/sw.js') under service_workers="block" resolves to undefined (console warning, tcp_connections=0)
 - [Phase 02]: Removed `or self.warnings` from non-strict PARTIAL verdict check so non-degrading legacy v1 schema_warning yields PASS in both strict and non-strict modes; replay_cli.py exits 0 strictly on PASS (1 on PARTIAL/FAIL, 2 on bad dir)
+- [Post-Phase 05]: Committed pure-CDP attach mode without `Runtime.enable` (`1723801`), ignored unrelated `gcode`/`gemini_code` files (`d86d149`), committed `main_chrome` helpers and GUI mode selector docs (`9e839a2`), committed Phase 2 artifacts and `state.json` (`095e0a1`), and committed historical audit/report/handoff docs (`91e0b4d`).
 
 ### Pending Todos
 
-- Snapshot uncommitted 6-file `main_chrome` / `recorded_hosts` WIP diff (`README.md`, `browser_manager.py`, `config.py`, `gui.py`, `network_recorder.py`, `record_cli.py`) before Phase 1 edits.
+*(None)*
 
 ### Blockers/Concerns
 
-- **Phase 2 spike (`P3`, `P4`):** Empirically verify Playwright `1.65.2` `route_web_socket` zero-packet blocking for `ws://`/`wss://`, mocked `https://` fulfillment with `ignore_https_errors=False`, SPA `service_workers="block"` behavior, and final response header normalization policy.
-- **Phase 3 conditional spike (`S2`):** Evaluate CDP streaming only if unlabelled streaming responses bypass preflight size caps in tests.
-- **Phase 4 spike (`R8`):** Empirically verify `download.save_as()` behavior under `launch_persistent_context` vs `main_chrome` remote CDP mode (blocking, cancellation, `WinError 32`).
-- **Phase 5 verification (`D3`, `T1`):** Match Cookie-Editor `1.13.0` upstream commit hash for `PROVENANCE.md` and decide disposition of legacy `test_reliability_*.py` scripts.
+*(None — all 5 phases complete)*
 
 ### Quick Tasks Completed
 
