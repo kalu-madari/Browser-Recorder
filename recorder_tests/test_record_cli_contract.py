@@ -439,7 +439,7 @@ def test_clean_run_exits_0_with_capture_dir_only_on_stdout(
 
     session_data = json.loads((capture_dir / "session.json").read_text(encoding="utf-8"))
     assert session_data["schema_version"] == SCHEMA_VERSION
-    assert session_data["schema_version"] == 2
+    assert session_data["schema_version"] == 3
     assert session_data["session_status"] == "OK"
     assert _count_session_summaries(capture_dir) == 1
 

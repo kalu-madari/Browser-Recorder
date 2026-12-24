@@ -54,13 +54,15 @@ def test_browser_manager_apply_capabilities_pure_cdp(tmp_path: Path) -> None:
         cfg=cfg,
     )
     bm.apply_capabilities(storage)
-    assert storage.capabilities == {
+    expected_pure_cdp = {
         "downloads": "unsupported_pure_cdp",
         "shadow_dom": "disabled_pure_cdp",
         "interactions": "disabled_pure_cdp",
         "mutations": "disabled_pure_cdp",
         "runtime_enable": False,
     }
+    for key, val in expected_pure_cdp.items():
+        assert storage.capabilities[key] == val
 
 
 @pytest.mark.unit

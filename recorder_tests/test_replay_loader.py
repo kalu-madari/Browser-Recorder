@@ -173,8 +173,8 @@ def test_session_info_valid_schema_v2(tmp_path: Path) -> None:
     "bad_session",
     [
         {"session_id": "bad", "schema_version": 0},
-        {"session_id": "bad", "schema_version": 3},
-        {"session_id": "bad", "schema_version": "2"},
+        {"session_id": "bad", "schema_version": 4},
+        {"session_id": "bad", "schema_version": "3"},
         {"session_id": "bad", "schema_version": True},
         ["not", "a", "dict"],
     ],

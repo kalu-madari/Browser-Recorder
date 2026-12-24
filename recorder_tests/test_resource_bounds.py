@@ -949,7 +949,7 @@ def test_live_playwright_burst_40_requests_async_persistence(isolated_capture_di
 
         assert result.ok is True, f"Finalize failed: {result.storage_errors}"
         session = json.loads((Path(storage.capture_dir) / "session.json").read_text(encoding="utf-8"))
-        assert session["schema_version"] == SCHEMA_VERSION == 2
+        assert session["schema_version"] == SCHEMA_VERSION == 3
         assert session["session_status"] == "OK"
 
         rows = _read_jsonl(storage.manifest_path)

@@ -44,6 +44,28 @@ from replay.pages import PageManager
 
 logger = logging.getLogger(__name__)
 
+# v2.0 optional stream classification (D-03 split verdict policy):
+# - Observational streams emit informational ReplayWarning entries and do not fail
+#   strict HTTP replay.
+# - Behavioral / network / state streams emit UnsupportedReplayFeature under the
+#   same strict/non-strict honesty policy as websocket/interactions/mutations/downloads.
+_OBSERVATIONAL_V2_STREAMS = (
+    ("console events", "console.jsonl"),
+    ("timing metrics", "timing.jsonl"),
+    ("screenshots", "screenshots.jsonl"),
+)
+_BEHAVIORAL_V2_STREAMS = (
+    ("SSE events", "sse.jsonl"),
+    ("WebRTC events", "webrtc.jsonl"),
+    ("cross-context messaging", "messaging.jsonl"),
+    ("web storage", "web_storage.jsonl"),
+    ("IndexedDB snapshots", "indexeddb.jsonl"),
+    ("Cache Storage snapshots", "cache_storage.jsonl"),
+    ("live cookie changes", "cookies.jsonl"),
+    ("dialogs", "dialogs.jsonl"),
+    ("worker events", "workers.jsonl"),
+)
+
 
 def _count_optional(iterator) -> int:
     """Stream an optional manifest iterator and return its record count."""
@@ -181,6 +203,36 @@ class ReplaySession:
             ("downloads", self.loader.iter_downloads()),
         ):
             count = _count_optional(iterator)
+            if count > 0:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded {label} ({count}) are not replayed in Strict Mock Mode",
+                        feature=label,
+                        count=count,
+                    )
+                )
+
+        # Observational v2.0 streams: warn honestly without failing strict HTTP replay.
+        for label, filename in _OBSERVATIONAL_V2_STREAMS:
+            count = _count_optional(
+                self.loader.iter_optional_jsonl(filename, label=label)
+            )
+            if count > 0:
+                self._warn(
+                    ReplayWarning(
+                        f"Recorded {label} ({count}) are observational and not replayed in Strict Mock Mode",
+                        feature=label,
+                        count=count,
+                    )
+                )
+
+        # Behavioral / network / state v2.0 streams: flag as UnsupportedReplayFeature.
+        # Note: capabilities["workers"] == "supported" without recorded workers.jsonl rows
+        # does NOT fail replay (avoids false positives when a page created zero workers).
+        for label, filename in _BEHAVIORAL_V2_STREAMS:
+            count = _count_optional(
+                self.loader.iter_optional_jsonl(filename, label=label)
+            )
             if count > 0:
                 self._unsupported(
                     UnsupportedReplayFeature(

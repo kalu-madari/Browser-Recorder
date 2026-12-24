@@ -54,6 +54,8 @@ class WriteTask:
       - "interaction":          InteractionRecord snapshot
       - "ws_state":             WebSocketState snapshot (frames=[])
       - "ws_frame":             (ws_state_snap, frame_snap, raw_bytes_or_none, is_text)
+      - "stream_jsonl":         (stream_name: str, filename: str, record_dict: dict)
+      - "stream_artifact":      (stream_name: str, subdir: str, artifact_name: str, raw_bytes: bytes, manifest_filename: str, record_dict: dict, path_field: str)
       - "flush_barrier":        threading.Event
     """
 
@@ -103,6 +105,7 @@ class PersistenceWorker:
         self.dropped_bodies: int = 0
         self.dropped_ws_frames: int = 0
         self.dropped_tasks: int = 0
+        self.dropped_stream_events: Dict[str, int] = {}
         self.completed_tasks: int = 0
         self.peak_queue_items: int = 0
         self.peak_queue_bytes: int = 0
@@ -145,11 +148,17 @@ class PersistenceWorker:
             self.dropped_bodies += 1
         elif task.kind == "ws_frame":
             self.dropped_ws_frames += 1
+        elif task.kind in ("stream_jsonl", "stream_artifact"):
+            stream_name = str(task.payload[0])
+            self.dropped_stream_events[stream_name] = (
+                self.dropped_stream_events.get(stream_name, 0) + 1
+            )
+            self.dropped_tasks += 1
         else:
             self.dropped_tasks += 1
 
     def _is_large_binary_task(self, task: WriteTask) -> bool:
-        if task.kind in ("stage_resource", "request_body"):
+        if task.kind in ("stage_resource", "request_body", "stream_artifact"):
             return True
         if task.kind == "ws_frame":
             _, _, raw_bytes, _ = task.payload
@@ -339,6 +348,7 @@ class PersistenceWorker:
                 "dropped_bodies": self.dropped_bodies,
                 "dropped_ws_frames": self.dropped_ws_frames,
                 "dropped_tasks": self.dropped_tasks,
+                "dropped_stream_events": dict(self.dropped_stream_events),
                 "completed_tasks": self.completed_tasks,
                 "peak_queue_items": self.peak_queue_items,
                 "peak_queue_bytes": self.peak_queue_bytes,
@@ -533,6 +543,63 @@ class PersistenceWorker:
                     if not res.required:
                         frame_snap.truncated = True
             self.storage.write_websocket_frame(ws_state_snap, frame_snap)
+            return
+
+        if kind == "stream_jsonl":
+            stream_name, filename, record_dict = payload
+            self.storage.append_stream_jsonl(
+                stream_name,
+                filename,
+                record_dict,
+                required=task.required,
+            )
+            return
+
+        if kind == "stream_artifact":
+            (
+                stream_name,
+                subdir,
+                artifact_name,
+                raw_bytes,
+                manifest_filename,
+                record_dict,
+                path_field,
+            ) = payload
+            record = dict(record_dict)
+            if raw_bytes is not None:
+                try:
+                    res = self.storage.save_stream_artifact(
+                        subdir,
+                        artifact_name,
+                        raw_bytes,
+                        required=task.required,
+                    )
+                except Exception as exc:
+                    record[path_field] = None
+                    self.storage.record_write_failure(
+                        f"PersistenceWorker task stream_artifact ({stream_name}) failed: {exc}",
+                        path=f"{subdir}/{artifact_name}",
+                        required=task.required,
+                    )
+                    self.storage.append_stream_jsonl(
+                        stream_name,
+                        manifest_filename,
+                        record,
+                        required=task.required,
+                    )
+                    return
+                if res.ok:
+                    record[path_field] = res.path
+                else:
+                    record[path_field] = None
+            else:
+                record[path_field] = None
+            self.storage.append_stream_jsonl(
+                stream_name,
+                manifest_filename,
+                record,
+                required=task.required,
+            )
             return
 
         if kind == "flush_barrier":

@@ -12,6 +12,18 @@ Layout of a recording session directory (all paths relative to capture_dir):
     downloads.jsonl       — DownloadRecord rows (may be absent)
     websocket.jsonl       — WebSocketState / WebSocketFrame rows (may be absent)
     dom.jsonl             — DOMSnapshotRecord rows
+    console.jsonl         — optional v2.0 console/pageerror records (may be absent)
+    dialogs.jsonl         — optional v2.0 dialog records (may be absent)
+    web_storage.jsonl     — optional v2.0 localStorage/sessionStorage records (may be absent)
+    indexeddb.jsonl       — optional v2.0 IndexedDB snapshot records (may be absent)
+    cache_storage.jsonl   — optional v2.0 Cache Storage records (may be absent)
+    cookies.jsonl         — optional v2.0 live cookie change records (may be absent)
+    sse.jsonl             — optional v2.0 Server-Sent Events records (may be absent)
+    messaging.jsonl       — optional v2.0 postMessage/BroadcastChannel records (may be absent)
+    webrtc.jsonl          — optional v2.0 RTCPeerConnection signaling records (may be absent)
+    screenshots.jsonl     — optional v2.0 screenshot metadata records (may be absent)
+    timing.jsonl          — optional v2.0 Navigation/Resource Timing records (may be absent)
+    workers.jsonl         — optional v2.0 Web/Service/Shared Worker records (may be absent)
     session.json          — session metadata
     resources/            — response body files
     request_bodies/       — request body files
@@ -293,6 +305,20 @@ class RecordingLoader:
     def iter_websocket_events(self) -> Iterator[dict]:
         """Stream WebSocket connection/frame events from websocket.jsonl."""
         yield from self._iter_jsonl("websocket.jsonl")
+
+    def iter_optional_jsonl(self, filename: str, *, label: str) -> Iterator[dict]:
+        """Stream an optional JSONL manifest using path containment and EOF truncation tracking.
+
+        Yields nothing if ``filename`` does not exist (v2.0 manifests are created lazily).
+        """
+        path = self.resolve_path(filename)
+        if not os.path.exists(path):
+            return
+        yield from _stream_jsonl(
+            path,
+            label=label,
+            on_truncation=self._record_truncation,
+        )
 
     # ------------------------------------------------------------------ #
     # Binary body resolution (lazy, with integrity check)

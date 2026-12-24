@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Dict, Any, Optional, List, Tuple
 
 
-SCHEMA_VERSION: int = 2
+SCHEMA_VERSION: int = 3
 
 
 class CaptureState(str, Enum):

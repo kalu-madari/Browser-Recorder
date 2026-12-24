@@ -109,6 +109,20 @@ class StorageManager:
         self.capabilities: Dict[str, str] = {
             "downloads": "supported",
             "shadow_dom": "open_only",
+            "console": "not_implemented",
+            "dialogs": "not_implemented",
+            "web_storage": "not_implemented",
+            "indexeddb": "not_implemented",
+            "cache_storage": "not_implemented",
+            "cookies_live": "not_implemented",
+            "sse": "not_implemented",
+            "workers": "not_implemented",
+            "messaging": "not_implemented",
+            "webrtc": "not_implemented",
+            "screenshots": "not_implemented",
+            "timing": "not_implemented",
+            "env_metadata": "not_implemented",
+            "tls_security": "not_implemented",
         }
         
         # Completed transactions are written immediately to disk as they arrive.
@@ -649,6 +663,160 @@ class StorageManager:
                         path="downloads.jsonl",
                         error=f"Failed to save download: {e}",
                         required=True,
+                    )
+                )
+
+    def append_stream_jsonl(
+        self,
+        stream_name: str,
+        filename: str,
+        record_dict: dict,
+        *,
+        required: bool = True,
+    ) -> StorageWriteResult:
+        """Lazily create and append one JSONL record for a v2.0 capture stream.
+
+        Rejects path separators, traversal segments, empty names, and non-``.jsonl``
+        filenames to preserve Windows and capture-root safety.
+        """
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or "\x00" in filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not filename.endswith(".jsonl")
+        ):
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=str(filename),
+                        error=f"Invalid stream JSONL filename for {stream_name}: {filename!r}",
+                        required=required,
+                    )
+                )
+        stem = filename[:-6]
+        safe_stem = sanitize_filename_component(stem)
+        if not safe_stem or safe_stem != stem:
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=filename,
+                        error=f"Unsafe stream JSONL filename for {stream_name}: {filename!r}",
+                        required=required,
+                    )
+                )
+        safe_name = f"{safe_stem}.jsonl"
+        target_path = os.path.join(self.capture_dir, safe_name)
+        with self.lock:
+            try:
+                encoded = json.dumps(record_dict, ensure_ascii=False) + "\n"
+                encoded_bytes = encoded.encode("utf-8")
+                f = self._get_append_handle(target_path)
+                f.write(encoded)
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=True,
+                        path=safe_name,
+                        required=required,
+                        bytes_written=len(encoded_bytes),
+                        sha256=hashlib.sha256(encoded_bytes).hexdigest(),
+                    )
+                )
+            except Exception as e:
+                self._discard_handle(target_path)
+                logger.error(f"Stream JSONL write error ({stream_name}/{safe_name}): {e}")
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=safe_name,
+                        error=f"Stream JSONL write error ({stream_name}/{safe_name}): {e}",
+                        required=required,
+                    )
+                )
+
+    def save_stream_artifact(
+        self,
+        subdir: str,
+        artifact_name: str,
+        raw_bytes: bytes,
+        *,
+        required: bool = True,
+    ) -> StorageWriteResult:
+        """Lazily create ``<subdir>`` and write a v2.0 binary artifact atomically."""
+        if (
+            not isinstance(subdir, str)
+            or not subdir
+            or "\x00" in subdir
+            or "/" in subdir
+            or "\\" in subdir
+            or ".." in subdir
+        ):
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=str(subdir),
+                        error=f"Invalid stream artifact subdir: {subdir!r}",
+                        required=required,
+                    )
+                )
+        if (
+            not isinstance(artifact_name, str)
+            or not artifact_name
+            or "\x00" in artifact_name
+            or "/" in artifact_name
+            or "\\" in artifact_name
+            or ".." in artifact_name
+        ):
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=str(artifact_name),
+                        error=f"Invalid stream artifact filename: {artifact_name!r}",
+                        required=required,
+                    )
+                )
+        safe_subdir = sanitize_filename_component(subdir)
+        safe_name = sanitize_filename_component(artifact_name)
+        if not safe_subdir or not safe_name:
+            with self.lock:
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=f"{subdir}/{artifact_name}",
+                        error=f"Unsafe stream artifact path: {subdir!r}/{artifact_name!r}",
+                        required=required,
+                    )
+                )
+        rel_path = f"{safe_subdir}/{safe_name}"
+        dir_path = os.path.join(self.capture_dir, safe_subdir)
+        filepath = os.path.join(dir_path, safe_name)
+        with self.lock:
+            try:
+                os.makedirs(dir_path, exist_ok=True)
+                total_bytes, digest = _write_bytes_atomic_chunked(filepath, raw_bytes)
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=True,
+                        path=rel_path,
+                        required=required,
+                        bytes_written=total_bytes,
+                        sha256=digest,
+                    )
+                )
+            except Exception as e:
+                logger.error(f"Stream artifact write error ({rel_path}): {e}")
+                return self._record_write_result(
+                    StorageWriteResult(
+                        ok=False,
+                        path=rel_path,
+                        error=f"Stream artifact write error ({rel_path}): {e}",
+                        required=required,
                     )
                 )
 

@@ -297,7 +297,7 @@ class TestFailureGroupsAndPostDataSha256:
         rows = _read_manifest(storage, recorder)
         assert len(rows) == 1
         row = rows[0]
-        assert row["schema_version"] == 2
+        assert row["schema_version"] == SCHEMA_VERSION
         assert row["post_data_sha256"] == hashlib.sha256(raw_payload).hexdigest()
         assert row["post_data_file"] is not None
 

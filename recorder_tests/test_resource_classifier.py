@@ -172,11 +172,11 @@ class TestValidateSchemaVersion:
         assert ver == 1
         assert warning is not None
 
-    @pytest.mark.parametrize("valid", [1, 2])
+    @pytest.mark.parametrize("valid", [1, 2, 3])
     def test_supported_versions(self, valid: int) -> None:
         assert models.validate_schema_version({"schema_version": valid}) == (valid, None)
 
-    @pytest.mark.parametrize("invalid", [True, False, "2", "1", 0, -1, 3, 99, 2.0, 2.5, [], {}])
+    @pytest.mark.parametrize("invalid", [True, False, "2", "1", "3", 0, -1, 4, 99, 2.0, 2.5, [], {}])
     def test_rejects_invalid_versions(self, invalid) -> None:
         with pytest.raises(ValueError):
             models.validate_schema_version({"schema_version": invalid})

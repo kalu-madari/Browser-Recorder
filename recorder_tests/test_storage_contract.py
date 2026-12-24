@@ -95,7 +95,7 @@ class TestSchemaV2AndManifest:
     def test_session_json_and_manifest_emit_schema_version_2(self, isolated_capture_dir: str) -> None:
         mgr = StorageManager(isolated_capture_dir)
         session_data = json.loads(Path(mgr.session_path).read_text(encoding="utf-8"))
-        assert session_data["schema_version"] == SCHEMA_VERSION == 2
+        assert session_data["schema_version"] == SCHEMA_VERSION == 3
         assert session_data["session_status"] == "OK"
         assert session_data["storage_errors"] == []
         assert session_data["has_required_write_failure"] is False
@@ -112,7 +112,7 @@ class TestSchemaV2AndManifest:
         lines = Path(mgr.manifest_path).read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1
         rec = json.loads(lines[0])
-        assert rec["schema_version"] == 2
+        assert rec["schema_version"] == SCHEMA_VERSION == 3
         assert rec["sequence"] == 1
         assert rec["body_status"] == "PENDING"
         assert "failure_group_id" in rec
