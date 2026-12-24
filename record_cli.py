@@ -50,7 +50,94 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--no-cdp", action="store_true", help="Disable CDP network capture")
     p.add_argument("--no-dom", action="store_true", help="Disable DOM snapshot capture")
     p.add_argument("--no-interactions", action="store_true", help="Disable interaction capture")
+    p.add_argument("--no-console", action="store_true", help="Disable console/pageerror/crash capture")
+    p.add_argument("--no-dialogs", action="store_true", help="Disable dialog capture")
+    p.add_argument("--no-web-storage", action="store_true", help="Disable localStorage/sessionStorage capture")
+    p.add_argument("--no-indexeddb", action="store_true", help="Disable IndexedDB snapshot capture")
+    p.add_argument("--no-cache-storage", action="store_true", help="Disable Cache Storage metadata capture")
+    p.add_argument("--no-live-cookies", action="store_true", help="Disable live cookie jar diff polling")
+    p.add_argument("--no-sse", action="store_true", help="Disable Server-Sent Events capture")
+    p.add_argument("--no-workers", action="store_true", help="Disable Web/Service/Shared Worker tracking")
+    p.add_argument("--no-messaging", action="store_true", help="Disable postMessage/BroadcastChannel capture")
+    p.add_argument("--no-webrtc", action="store_true", help="Disable WebRTC signaling capture")
+    p.add_argument("--no-timing", action="store_true", help="Disable Navigation/Resource Timing capture")
+    p.add_argument("--no-env-metadata", action="store_true", help="Disable session environment metadata capture")
+    p.add_argument(
+        "--screenshot-mode",
+        choices=("off", "navigation", "interaction", "interval"),
+        default="off",
+        help="Screenshot capture mode (default: off)",
+    )
+    p.add_argument(
+        "--screenshot-format",
+        choices=("jpeg", "png"),
+        default="jpeg",
+        help="Screenshot image format (default: jpeg)",
+    )
+    p.add_argument("--screenshot-interval-ms", type=int, default=2000, help="Interval in ms when --screenshot-mode=interval (min 100)")
+    p.add_argument("--max-screenshots", type=int, default=100, help="Maximum screenshots per session")
+    p.add_argument("--max-screenshot-bytes", type=int, default=50 * 1024 * 1024, help="Maximum total screenshot bytes per session")
+    p.add_argument(
+        "--dialog-policy",
+        choices=("auto", "observe_cdp", "auto_safe", "accept", "dismiss"),
+        default="auto",
+        help="Dialog handling policy (default: auto)",
+    )
+    p.add_argument("--max-indexeddb-size", type=int, default=25 * 1024 * 1024, help="Maximum cumulative IndexedDB snapshot bytes per session")
+    p.add_argument("--export-har", default=None, help="Export finalized capture to a HAR 1.2 file path (logs summary to stderr)")
     return p.parse_args(argv)
+
+
+def _validate_args(args: argparse.Namespace) -> str | None:
+    if not math.isfinite(args.duration) or args.duration < 0:
+        return f"--duration must be a finite non-negative number (got {args.duration!r})"
+    if args.screenshot_interval_ms < 100:
+        return f"--screenshot-interval-ms must be >= 100 (got {args.screenshot_interval_ms!r})"
+    if args.max_screenshots < 0:
+        return f"--max-screenshots must be >= 0 (got {args.max_screenshots!r})"
+    if args.max_screenshot_bytes < 0:
+        return f"--max-screenshot-bytes must be >= 0 (got {args.max_screenshot_bytes!r})"
+    if args.max_indexeddb_size < 0:
+        return f"--max-indexeddb-size must be >= 0 (got {args.max_indexeddb_size!r})"
+    return None
+
+
+def _build_config(args: argparse.Namespace) -> config.AppConfig:
+    selected_mode = (
+        "main_chrome_cdp"
+        if args.pure_cdp
+        else ("main_chrome" if args.main_chrome else "isolated")
+    )
+    is_pure = bool(args.pure_cdp)
+    return config.AppConfig(
+        output_dir=args.output_dir,
+        headless=False if (args.main_chrome or args.pure_cdp) else (not args.headed),
+        browser_mode=selected_mode,
+        enable_cdp=not args.no_cdp,
+        enable_dom_snapshots=False if is_pure else (not args.no_dom),
+        enable_interactions=False if is_pure else (not args.no_interactions),
+        enable_console_capture=False if is_pure else (not args.no_console),
+        enable_dialog_capture=False if is_pure else (not args.no_dialogs),
+        dialog_policy=args.dialog_policy,
+        enable_web_storage_capture=False if is_pure else (not args.no_web_storage),
+        enable_indexeddb_capture=False if is_pure else (not args.no_indexeddb),
+        enable_cache_storage_capture=False if is_pure else (not args.no_cache_storage),
+        enable_live_cookies=False if is_pure else (not args.no_live_cookies),
+        max_indexeddb_size=args.max_indexeddb_size,
+        enable_sse_capture=False if is_pure else (not args.no_sse),
+        enable_worker_capture=False if is_pure else (not args.no_workers),
+        enable_messaging_capture=False if is_pure else (not args.no_messaging),
+        enable_webrtc_capture=False if is_pure else (not args.no_webrtc),
+        screenshot_mode="off" if is_pure else args.screenshot_mode,
+        screenshot_format=args.screenshot_format,
+        screenshot_interval_ms=args.screenshot_interval_ms,
+        max_screenshots=args.max_screenshots,
+        max_screenshot_bytes=args.max_screenshot_bytes,
+        enable_timing_capture=False if is_pure else (not args.no_timing),
+        enable_env_metadata=False if is_pure else (not args.no_env_metadata),
+        extension_path="",  # not needed for headless CLI
+        user_data_dir=os.path.join(args.output_dir, "_user_data"),
+    )
 
 
 def _drain_state_errors(state_queue: queue.Queue) -> bool:
@@ -73,29 +160,13 @@ def _drain_state_errors(state_queue: queue.Queue) -> bool:
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
-    if not math.isfinite(args.duration) or args.duration < 0:
-        print(
-            f"ERROR: --duration must be a finite non-negative number (got {args.duration!r})",
-            file=sys.stderr,
-        )
+    err = _validate_args(args)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
     # --- Build explicit AppConfig and inject directly (never mutate global) --
-    selected_mode = (
-        "main_chrome_cdp"
-        if args.pure_cdp
-        else ("main_chrome" if args.main_chrome else "isolated")
-    )
-    cfg = config.AppConfig(
-        output_dir=args.output_dir,
-        headless=False if (args.main_chrome or args.pure_cdp) else (not args.headed),
-        browser_mode=selected_mode,
-        enable_cdp=not args.no_cdp,
-        enable_dom_snapshots=False if args.pure_cdp else (not args.no_dom),
-        enable_interactions=False if args.pure_cdp else (not args.no_interactions),
-        extension_path="",  # not needed for headless CLI
-        user_data_dir=os.path.join(args.output_dir, "_user_data"),
-    )
+    cfg = _build_config(args)
 
     # --- Imports -------------------------------------------------------------
     from storage import StorageManager
@@ -187,8 +258,14 @@ def main(argv=None) -> int:
         if not ready:
             browser_failed = True
     finally:
-        # Preserve teardown ordering: begin_drain -> wait_for_inflight -> stop/join
-        # -> drain trailing STATE=ERROR -> seal_and_flush -> storage.finalize
+        # Preserve teardown ordering: final Stop snapshot -> begin_drain -> wait_for_inflight
+        # -> stop/join -> drain trailing STATE=ERROR -> seal_and_flush -> storage.finalize
+        if (
+            not browser_failed
+            and getattr(bm, "is_alive", lambda: False)()
+            and callable(getattr(bm, "snapshot_final_state", None))
+        ):
+            bm.snapshot_final_state(timeout=3.0)
         recorder.begin_drain()
         if not browser_failed:
             recorder.wait_for_inflight()
@@ -233,6 +310,20 @@ def main(argv=None) -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 3
+
+    if args.export_har:
+        try:
+            from har_exporter import export_capture_to_har
+            har_summary = export_capture_to_har(storage.capture_dir, args.export_har)
+            print(
+                f"Exported HAR 1.2 to {har_summary['output_path']} "
+                f"(pages={har_summary['pages']}, entries={har_summary['entries']}, "
+                f"ws={har_summary['websocket_events']})",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(f"ERROR: HAR export failed: {exc}", file=sys.stderr)
+            return 3
 
     print(storage.capture_dir)   # stdout — agents capture this path
     return 0

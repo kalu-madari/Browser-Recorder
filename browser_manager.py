@@ -735,6 +735,53 @@ class BrowserManager(threading.Thread):
                 storage.final_cookies = cookies
             self._poll_live_cookies(pre_fetched=cookies)
 
+    def _collect_final_state_now(self) -> None:
+        """Capture final storage, timing, and cookie diffs on the Playwright thread while RECORDING."""
+        if not self.context or not self.recorder.can_admit_new():
+            return
+        for page in list(self.context.pages):
+            try:
+                if page is None or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                    continue
+                page_id = getattr(page, "_page_id", "unknown")
+                self._collect_page_storage_now(page, page_id, "stop")
+                self._capture_timing_snapshot(page, page_id, "stop")
+            except Exception as exc:
+                logger.debug("final state snapshot failed for page: %s", exc)
+        self._collect_cookies_now()
+
+    def snapshot_final_state(self, timeout: float = 3.0) -> bool:
+        """Request bounded final Stop-time snapshots on the Playwright thread before begin_drain()."""
+        if self._pure_cdp is not None or self.browser_mode == "main_chrome_cdp":
+            return False
+        if not self.is_alive() or not self.recorder.can_admit_new():
+            return False
+        if threading.current_thread() is self:
+            try:
+                self._collect_final_state_now()
+                return True
+            except Exception as exc:
+                logger.warning("snapshot_final_state failed on Playwright thread: %s", exc)
+                return False
+        done = threading.Event()
+        result: dict = {}
+        try:
+            self._priority_commands.put(
+                {"action": "snapshot_final_state", "event": done, "result": result},
+                timeout=timeout,
+            )
+        except queue.Full:
+            logger.warning("Could not enqueue snapshot_final_state: priority queue full")
+            return False
+        finished = done.wait(timeout=timeout)
+        if not finished:
+            logger.warning("Timed out waiting for snapshot_final_state on Playwright thread")
+            return False
+        if result.get("error"):
+            logger.warning("snapshot_final_state failed: %s", result["error"])
+            return False
+        return True
+
     def snapshot_cookies(self, timeout: float = 3.0) -> bool:
         """Request a cookie snapshot (via PureCDP Storage.getCookies or Playwright thread)."""
         pure_cdp = self._pure_cdp
@@ -1830,6 +1877,21 @@ class BrowserManager(threading.Thread):
                             result["error"] = "Browser thread exiting"
                     else:
                         self._collect_cookies_now()
+                except Exception as exc:
+                    if isinstance(result, dict):
+                        result["error"] = str(exc)
+                finally:
+                    if done is not None:
+                        done.set()
+            elif action == "snapshot_final_state":
+                done = cmd.get("event")
+                result = cmd.get("result")
+                try:
+                    if exiting:
+                        if isinstance(result, dict):
+                            result["error"] = "Browser thread exiting"
+                    else:
+                        self._collect_final_state_now()
                 except Exception as exc:
                     if isinstance(result, dict):
                         result["error"] = str(exc)

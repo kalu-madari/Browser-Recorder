@@ -2631,16 +2631,31 @@ def finalize_capture_session(
     drain_timeout: Optional[float] = None,
     join_timeout: float = 10.0,
     cookie_timeout: float = 3.0,
+    snapshot_timeout: float = 3.0,
     startup_failed: bool = False,
     session_status_override: Optional[str] = None,
 ) -> SessionFinalizeResult:
-    """Execute the single idempotent 5-step capture teardown sequence.
+    """Execute the single idempotent capture teardown sequence.
 
-    Stops/joins BrowserManager (or snapshots cookies on the Playwright thread
-    when stop_browser=False) BEFORE calling seal_and_flush() so main_chrome
-    cookie scoping still observes recorder.recorded_hosts.
+    Captures bounded final Stop-time storage/timing/cookie snapshots while still
+    RECORDING, then drains in-flight work, stops/joins BrowserManager (or
+    snapshots cookies on the Playwright thread when stop_browser=False) BEFORE
+    calling seal_and_flush() so main_chrome cookie scoping still observes
+    recorder.recorded_hosts.
     """
     target_storage = storage if storage is not None else recorder.storage
+    # 0. Capture final Stop-time snapshots strictly before entering DRAINING
+    if (
+        not startup_failed
+        and recorder.can_admit_new()
+        and browser_manager is not None
+        and getattr(browser_manager, "is_alive", lambda: False)()
+        and callable(getattr(browser_manager, "snapshot_final_state", None))
+    ):
+        try:
+            browser_manager.snapshot_final_state(timeout=snapshot_timeout)
+        except Exception as exc:
+            logger.debug("Pre-drain snapshot_final_state skipped/failed: %s", exc)
     # 1. Stop admitting new requests/WS events
     recorder.begin_drain()
     # 2. Drain already-tracked in-flight transactions (skip on startup failure)
