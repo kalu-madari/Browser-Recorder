@@ -8,6 +8,17 @@ Browser Recorder is a Python 3.10+ / Playwright desktop (Tkinter GUI) and headle
 
 Recording and replay must be **truthful and strictly bounded**: records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
 
+## Current Milestone: v2.0 Full-Fidelity Browser Capture
+
+**Goal:** Close every identified capture gap in the default Playwright + CDP modes (`isolated` and `main_chrome`) so Browser Recorder captures client-side state, runtime events, workers/SSE/messaging, complete DOM/interactions, and visual/HAR/timing metadata — truthfully, boundedly, and unredacted.
+
+**Target features:**
+- Client-side storage & state (`localStorage`, `sessionStorage`, `IndexedDB`, `Cache Storage` metadata, and live cookie change timeline)
+- Console, errors, dialogs & browser events (`console.*`, `pageerror`, `dialog`, `crash`, `filechooser`, popup `opener` relationships)
+- SSE, workers & cross-context messaging (`Network.eventSourceMessageReceived`, Web/Service/Shared Workers via `Target.setAutoAttach`, `postMessage`, `BroadcastChannel`, `RTCPeerConnection` signaling metadata)
+- DOM & interaction completeness (idle/unload mutation flush, rich `childList` & old attribute/text values, missing pointer/touch/drag/wheel/contextmenu/resize/visibility/selection/hover events, keyboard modifiers, clipboard content, `contenteditable`/file input metadata, closed Shadow DOM snapshot via `WeakMap`, SPA/unload DOM snapshots)
+- Visual, HAR & session metadata (configurable screenshots, HAR 1.2 exporter, Navigation/Resource Timing waterfall, viewport/`devicePixelRatio`/`userAgent`/`locale`/`timezone`, CDP TLS `securityDetails`)
+
 ## Requirements
 
 ### Validated
@@ -18,68 +29,60 @@ Recording and replay must be **truthful and strictly bounded**: records exist on
 - ✓ Thread-safe JSONL/binary session storage with SHA-256 resource digests (`storage.py`, `models.py`, `resource_classifier.py`) — existing
 - ✓ Offline replay foundation (`replay/`, `replay_cli.py`) with `ReplaySession`, `RecordingLoader`, `RequestMatcher`, `NetworkInterceptor`, `PageManager`, and `SequenceCoordinator` — existing
 - ✓ Full unredacted capture of every tab, password, token, cookie, and input value — intentional existing behavior (explicitly retained)
+- ✓ **REC-01..14**: Capture lifecycle (`IDLE -> RECORDING -> DRAINING -> SEALED`), collision-safe correlation, shared body finalization, `body_status`, `failure_group_id`, bounded async `PersistenceWorker`, Shadow DOM serializer, real download persistence (`isolated` mode), `FrameRegistry` / nav leak cleanup, bounded CDP-only reconciliation, session resets, honest `AppConfig`, and `SCHEMA_VERSION = 2` — v1.0 (Phases 1, 3, 4)
+- ✓ **SAF-01..11**: Collision-proof session dirs, body/request/WS size caps, separated bounded queues & O(1) Treeview eviction, structured storage error propagation & CLI exit codes, `resolve_path` traversal containment, idempotent finalize owner, non-blocking Tkinter Stop/New Session, safe extensions, pinned lockfile (`requirements.lock`), and Windows CI (`.github/workflows/ci.yml`) — v1.0 (Phases 1, 2, 3, 5)
+- ✓ **RPL-01..07**: Strict `PASS`/`PARTIAL`/`FAIL` verdict policy, `SequenceCoordinator.notify()` wiring, offline isolation (`service_workers="block"`, `route_web_socket`, proxy lock, `ignore_https_errors=False`), exact binary/header matching, two-phase `peek -> dispatch -> commit`, EOF corruption handling, and single-pass streaming replay loader — v1.0 (Phase 2)
+- ✓ **TST-01 & DOC-01..04**: Isolated `pytest -c pytest-recorder.ini` suite (`recorder_tests/`), retired `run_all.bat`, `README.md`/`SKILL.md` alignment, Cookie-Editor GPL-3.0 notices/provenance, and script-run-only packaging docs — v1.0 (Phase 5)
+- ✓ Optional pure-CDP attach mode (`main_chrome_cdp` / `pure_cdp_client.py`) without `Runtime.enable`, `main_chrome` helpers, and Windows CI Tk-GC teardown fix (`1a5262a`) — post-v1.0
 
 ### Active
 
-#### 1. Recording & Data Integrity (R1–R14)
-- [ ] **R1 (High)**: Enforce Start/Stop as a true capture boundary using `IDLE -> RECORDING -> DRAINING -> SEALED` across all browser/DOM/interaction/navigation/mutation/download/network entry points (`browser_manager.py`, `network_recorder.py`)
-- [ ] **R2 (High)**: Refuse to correlate on fingerprint collisions (`AMBIGUOUS_COLLISION` state) instead of blind `pop(0)` without URL/method/independent identity (`network_recorder.py`)
-- [ ] **R3 (High)**: Shared response-body finalization routine for every completed transaction with a response and no saved resource so Path-2 correlation preserves bodies (`network_recorder.py`)
-- [ ] **R4 (Medium)**: Track body-read success separately from body length so valid empty `200`/HEAD responses are not flagged as `Body unavailable` (`network_recorder.py`)
-- [ ] **R5 (Medium)**: Link duplicate CDP + Playwright failures with `failure_group_id`/ambiguity link and consume one physical failure during replay (`network_recorder.py`, `replay/`)
-- [ ] **R6 (Medium)**: Move blocking body reads and disk I/O outside event paths and the recorder lock via a bounded persistence worker (`network_recorder.py`)
-- [ ] **R7 (Medium)**: Invoke `__recorder_serializeDOM` with correct escaping so DOM snapshots capture shadow trees, or explicitly document shadow DOM limitation (`browser_manager.py`)
-- [ ] **R8 (Medium)**: Save downloads to disk via `download.path()` with real path, SHA-256 hash, and completion/failure status instead of fake `success=True` (`browser_manager.py`, `storage.py`)
-- [ ] **R9 (Medium)**: Fix `FrameRegistry.remove_frame` leak by discarding GUIDs from `_page_frames` and deleting empty sets (`network_recorder.py`)
-- [ ] **R10 (Medium)**: Remove/bound write-only `recent_navs` and purge page/frame bookkeeping maps on detach/page close (`browser_manager.py`)
-- [ ] **R11 (Medium)**: Add delayed reconciliation/finalization with grace period for successful CDP-only pending records (`network_recorder.py`)
-- [ ] **R12 (Medium)**: Reset `loader_to_seq` and `recorded_hosts` at session start/end (`network_recorder.py`)
-- [ ] **R13 (Low)**: Wire dead/misleading config flags where practical, remove/document fixed ones, and explicitly state capture is full/unredacted (`config.py`, docs)
-- [ ] **R14 (Low)**: Add `schema_version` to session metadata and manifests with validation/migration handling (`storage.py`, `replay/loader.py`)
+#### 1. Client-Side Storage & State (`STO`)
+- [ ] Capture `localStorage` and `sessionStorage` snapshots (per-origin, per-page, on nav/stop) and live mutation events
+- [ ] Capture `IndexedDB` database/store/record snapshots with configurable size bounds
+- [ ] Capture `Cache Storage` metadata (cache names, request URLs, headers/sizes) with configurable size bounds
+- [ ] Capture live cookie jar changes over time (not just end-of-session `_collect_cookies_now()`)
 
-#### 2. Capture Safety, Storage, CLI & GUI (S1–S11)
-- [ ] **S1 (High)**: Prevent session directory collisions/truncation using microseconds + UUID, `exist_ok=False`, and refusing to reinitialize existing captures (`storage.py`)
-- [ ] **S2 (High)**: Enforce response and request body size limits before unbounded RAM accumulation (streaming/temp file cutoff or preflight policy + request-body cap) (`network_recorder.py`, `storage.py`)
-- [ ] **S3 (High)**: Persist WebSocket frames incrementally to disk instead of retaining all frames in RAM (`network_recorder.py`, `models.py`, `storage.py`)
-- [ ] **S4 (High)**: Separate browser-control and UI-event queues; bound/drop/drain UI events in headless CLI mode (`record_cli.py`, `network_recorder.py`, `browser_manager.py`)
-- [ ] **S5 (High)**: Propagate storage write failures via structured results/session error state; fail finalize and CLI exit nonzero on required write failure (`storage.py`, `record_cli.py`, `network_recorder.py`)
-- [ ] **S6 (High)**: Canonicalize and enforce capture-root containment in `replay/loader.py` `resolve_path` to prevent path traversal / arbitrary file read (`replay/loader.py`)
-- [ ] **S7 (Medium)**: Fix CLI startup failure cleanup, validate duration (reject negative/NaN), wrap in `try/finally`, and establish single finalize owner (`record_cli.py`, `network_recorder.py`)
-- [ ] **S8 (Medium)**: Stop blocking the Tkinter thread during Stop/flush (`gui.py`, `network_recorder.py`)
-- [ ] **S9 (Medium)**: Whitelist safe extension characters (`[a-z0-9]{1,9}`) with MIME/`.bin` fallback to eliminate Windows filename hazards (`resource_classifier.py`)
-- [ ] **S10 (Low)**: Pin tested Playwright version(s) with lockfile/constraints file (`requirements.txt` / lockfile)
-- [ ] **S11 (Low)**: Add CI workflow running the real recorder test suite and lock dependencies
+#### 2. Console, Errors, Dialogs & Browser Events (`EVT`)
+- [ ] Capture `console.*` messages (`log`, `warn`, `error`, `info`, `debug`, args/location/timestamp)
+- [ ] Capture `pageerror` (uncaught JS exceptions and unhandled promise rejections with stack traces)
+- [ ] Capture `dialog` (`alert`, `confirm`, `prompt`, `beforeunload`) without blocking/breaking user interaction
+- [ ] Capture renderer `crash`, `filechooser` (metadata/selected files), and popup `opener` relationships (`page_id` <-> `opener_page_id`)
 
-#### 3. Replay Engine Truthfulness & Isolation (P1–P7)
-- [ ] **P1 (High)**: Make strict `PASS` require zero fatals, zero pending required transactions, and zero required unsupported features (popup/secondary pages, navigation errors, no-nav, WS/interactions/mutations/downloads), with explicit non-strict partial policy (`replay/session.py`)
-- [ ] **P2 (High)**: Wire `SequenceCoordinator.notify()` on fulfill/abort and validate expected ordering (`replay/session.py`, `replay/coordinator.py`, `replay/network.py`)
-- [ ] **P3 (High)**: Enforce offline strict-replay isolation: block/emulate WebSockets, disable/intercept service workers, address `ignore_https_errors`, and verify with real socket/WS outbound tests (`replay/session.py`, `replay/network.py`)
-- [ ] **P4 (High)**: Strict request matching: hash actual recorded binary request bytes, require exact body equality, and include full response identity (status, headers, body hash, error) in interchangeability checks (`replay/matcher.py`)
-- [ ] **P5 (High)**: Never swallow `route.fulfill` / `route.abort` failures or coerce missing/zero status to `200`; consume pending only after confirmed dispatch (`replay/network.py`)
-- [ ] **P6 (Medium)**: Surface malformed final JSONL lines as corruption warning/fatal per policy rather than silently skipping (`replay/loader.py`, `replay/session.py`)
-- [ ] **P7 (Medium)**: Eliminate redundant full-memory passes in replay loading/matching (single-pass or bounded/spilled index) and document memory limits (`replay/loader.py`, `replay/matcher.py`, `replay/session.py`)
+#### 3. SSE, Workers & Cross-Context Messaging (`STR`)
+- [ ] Capture Server-Sent Events (`Network.eventSourceMessageReceived`) and streaming chunk progress
+- [ ] Attach CDP to Web Workers, Service Workers, and Shared Workers (`Target.setAutoAttach` + `page.on("worker")`)
+- [ ] Capture cross-frame `window.postMessage` and `BroadcastChannel` messages
+- [ ] Capture `RTCPeerConnection` signaling metadata (SDP offer/answer, ICE candidates, DataChannel lifecycle/messages)
 
-#### 4. Tests & Quality Gate (T1)
-- [ ] **T1 (High)**: Replace broken `run_all.bat` harness with a real `pytest`/`unittest` suite featuring real assertions, timeouts, ephemeral ports, fail-fast nonzero exits, declared dev dependencies (including `websockets`), and covering existing tracked unit/replay tests (`test_replay_foundation.py`, `test_recorder_unit.py`) plus new regression tests for all fixed findings
+#### 4. DOM & Interaction Completeness (`DOM`)
+- [ ] Flush pending mutations on idle timer, `pagehide`/`beforeunload`, and SPA navigation (never drop the last <= 50 JS mutations)
+- [ ] Enrich `childList`, `attributes`, and `characterData` mutations with bounded serialized HTML / `oldValue` / `oldText`
+- [ ] Expand interaction capture (`pointer*`, `touch*`, `drag*`/`drop`, `wheel`, `contextmenu`, `resize`, `visibilitychange`, `selectionchange`, hover), keyboard modifiers (`ctrlKey`, `shiftKey`, `altKey`, `metaKey`, `code`, `repeat`), clipboard content, `contenteditable`, and file input metadata
+- [ ] Track closed Shadow DOM roots created after init script in a `WeakMap` inside the `attachShadow` hook so DOM snapshots can serialize them when available
+- [ ] Trigger DOM snapshots on SPA route changes (`pushState`/`replaceState`/`popstate`/`hashchange`) and before unload
 
-#### 5. Docs, Packaging & Licensing (D1–D4)
-- [ ] **D1 (Low)**: Fix replay flag in `README.md` (`--no-strict` -> `--non-strict`)
-- [ ] **D2 (Low)**: Align documented capture filenames in `README.md` and `SKILL.md` (`manifest.jsonl`, `resources/`, `interaction.jsonl`)
-- [ ] **D3 (Low)**: Bundle GPL-3.0 license text, notices, and vendor provenance for `extensions/cookie-editor/`
-- [ ] **D4 (Low)**: Document Browser Recorder as script-run-only (clearly separated from `pyproject.toml`, which belongs to unrelated `gcode`)
+#### 5. Visual, HAR & Session Metadata (`VIS`)
+- [ ] Add configurable screenshot capture (off by default or explicit mode: on-navigation / on-interaction / interval) with bounded size/count
+- [ ] Add HAR 1.2 exporter converting recorded session captures cleanly to standard `.har` JSON
+- [ ] Capture Navigation & Resource Timing waterfall metrics (DNS, connect, TLS, TTFB, load)
+- [ ] Capture session environment metadata (`viewport`, `devicePixelRatio`, `userAgent`, `locale`, `timezone`) and CDP TLS `securityDetails`
+- [ ] Bump `SCHEMA_VERSION` to `3` with full `v1`/`v2` backward compatibility in `replay/loader.py` and honest strict/non-strict replay reporting
 
 ### Out of Scope
 
-- **Redacting or filtering captured sensitive data** — Capturing every tab, password, token, cookie, and input value is intentional product behavior. Only misleading flags/docs implying filtering are addressed (R13).
-- **Modifying `gcode` / `gemini_code/` / `GCODE.md` / `gcode.py` / `tests/` / `pyproject.toml` packaging** — Those untracked files belong to an unrelated tool and must remain untouched.
-- **Full interactive replay of user actions / WebSocket message emulation / mutation replay beyond strict blocking & truthfulness** — This milestone focuses on truthfulness, isolation, and defect remediation (P1–P7); rich interactive replay features are deferred unless explicitly requested later.
+- **Redacting or filtering captured sensitive data** — Capturing every tab, password, token, cookie, and input value is intentional product behavior.
+- **Modifying `gcode` / `gemini_code/` / `GCODE.md` / `gcode.py` / `tests/` / `pyproject.toml` packaging** — Those files belong to an unrelated tool and must remain untouched.
+- **Expanding `main_chrome_cdp` (pure-CDP) mode** — That opt-in mode intentionally forbids `Runtime.enable` and browser script injection; v2.0 targets default Playwright + CDP modes (`isolated` and `main_chrome`).
+- **Full interactive replay of new v2.0 streams** — Strict offline replay continues to validate network/schema truthfulness and report un-replayed captured features honestly rather than inventing speculative emulation for screenshots/IndexedDB/WebRTC/dialogs.
+- **Non-browser OS/raw packet capture** — Browser Recorder remains a browser-level recorder, not a Wireshark/mitmproxy replacement.
 
 ## Context
 
-- **Codebase state:** Working tree contains uncommitted modifications across `README.md`, `browser_manager.py`, `config.py`, `gui.py`, `network_recorder.py`, and `record_cli.py`, plus untracked test scripts and audit reports. Codebase map is complete in `.planning/codebase/` (commit `2358e5e`).
-- **Environment:** Windows (`win32`) primary observed OS, Python `3.12.10` (`requires-python >= 3.10`), Playwright `1.65.2` installed, Tkinter stdlib GUI.
-- **Audit origin:** Comprehensive static audit of current working tree identified 37 findings across Recording & data integrity (R1–R14), Capture safety/storage/CLI/GUI (S1–S11), Replay engine (P1–P7), Tests/quality gate (T1), and Docs/packaging/licensing (D1–D4).
-- **Recommended remediation order from audit:** `R1/R2/R3 + S1/S5` → `P1–P5` (replay truthfulness/isolation) → `S2–S4/S6` (resource & path safety) → `T1` test gate → remaining Medium/Low fixes + docs/licensing.
+- **Codebase state:** `main` is clean and green on CI (`4af3732`). All 5 v1.0 phases (16/16 plans, 37 audited findings) shipped and are verified by `pytest -c pytest-recorder.ini` (424+ tests on Windows Python `3.10` and `3.12`).
+- **Environment:** Windows (`win32`) primary observed OS, Python `3.12.10` local (`requires-python >= 3.10`), Playwright `1.65.2` locked, Tkinter stdlib GUI, GitHub Actions Windows CI (`.github/workflows/ci.yml`), `gh` CLI `2.108.0` installed.
+- **Architecture baseline:** Bounded single-consumer `PersistenceWorker`, `CaptureState` lifecycle (`IDLE -> RECORDING -> DRAINING -> SEALED`), `schema_version: 2`, separated `control_queue` / `ui_event_queue` / `command_queue`, and strict offline `ReplaySession`.
+- **v2.0 origin:** Direct codebase audit of `browser_manager.py`, `storage.py`, `models.py`, and `config.py` identified 5 categories of missing capture capabilities in default Playwright + CDP modes.
 
 ## Constraints
 
@@ -87,17 +90,20 @@ Recording and replay must be **truthful and strictly bounded**: records exist on
 - **Data Policy**: Preserve full unredacted capture of every tab, password, token, cookie, and input value.
 - **Repo Boundary**: Do not edit or delete unrelated `gcode` / `gemini_code/` files (`GCODE.md`, `gcode.py`, `gcode.cmd`, `gemini_code/`, `tests/`, `pyproject.toml`, `requirements-gcode.txt`).
 - **Dependencies**: Keep runtime dependencies minimal and pinned (Playwright + explicit dev/test group for `websockets` / test runner).
+- **Resource Bounds**: Every new capture stream MUST route disk I/O through `PersistenceWorker`, enforce configurable byte/item caps, and never block Tkinter or `NetworkRecorder.lock`.
 - **Safety**: Do not run browser/runtime tests against real user profiles or overwrite existing `captures/` / `user_data/`.
 
 ## Key Decisions
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| Full scope: all 37 audit findings (R1–R14, S1–S11, P1–P7, T1, D1–D4) | User wants complete remediation of High, Medium, and Low findings in this milestone | — Pending |
-| R8: Save downloads to disk via `download.path()` with real path/hash | Ensures captured download artifacts actually exist on disk and status is truthful | — Pending |
-| R13: Wire flags where practical, remove/document misleading ones | Avoid breaking useful settings while eliminating false expectations about filtering/unimplemented flags | — Pending |
-| D4: Leave `gcode`/`gemini_code/` untouched & Out of Scope; document Browser Recorder as script-run-only | Keeps unrelated tool isolated and avoids unauthorized changes to `pyproject.toml` | — Pending |
-| Follow audit remediation order (`R1/R2/R3 + S1/S5` → `P1–P5` → `S2–S4/S6` → `T1` → docs/licensing) | Establishes truthful capture & replay foundations before hardening, tests, and docs | — Pending |
+| Full scope: all 37 audit findings (R1–R14, S1–S11, P1–P7, T1, D1–D4) | Complete remediation of High, Medium, and Low findings in v1.0 | ✓ Good |
+| R8: Save downloads to disk via `download.save_as()` with real path/hash | Verified download artifacts in `isolated` mode with honest `main_chrome` capability reporting | ✓ Good |
+| D4: Leave `gcode`/`gemini_code/` untouched & Out of Scope | Keeps unrelated tool isolated and avoids unauthorized changes to `pyproject.toml` | ✓ Good |
+| v2.0: Target default Playwright + CDP modes (`isolated`, `main_chrome`) | Pure-CDP mode (`main_chrome_cdp`) is rare opt-in and structurally forbids injected JS / `Runtime.enable` | — Pending |
+| v2.0: Bump `SCHEMA_VERSION = 3` keeping `v1`/`v2` replay compatibility | Cleanly signals new capture manifests (`storage`, `console`, `dialogs`, `sse`, `workers`, `messaging`, `screenshots`, `timing`, etc.) without breaking old captures | — Pending |
+| v2.0: Keep strict replay truthful on new streams | Replay stays offline-isolated and flags unsupported captured streams honestly instead of pretending to emulate WebRTC/IndexedDB/etc. | — Pending |
+| v2.0: Skip research pass | All v2.0 gaps were audited directly from the codebase; proceed directly to requirements and roadmap | — Pending |
 
 ## Evolution
 
@@ -117,4 +123,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-22 after initialization*
+*Last updated: 2026-12-24 after starting v2.0 milestone*

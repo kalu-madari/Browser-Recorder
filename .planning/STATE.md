@@ -1,18 +1,16 @@
 ---
 gsd_state_version: "1.0"
-current_phase: 05
-status: completed
-stopped_at: Phase 05 complete — all phases complete
-last_updated: "2026-12-24T12:56:00.000Z"
+status: planning
+last_updated: "2026-12-24T13:34:03.492Z"
 last_activity: 2026-12-24
-last_activity_desc: Synced STATE.md to HEAD after post-Phase-05 commits (pure-CDP attach mode, main_chrome helpers, historical docs)
-state_head: 91e0b4dd37a165823e94f605c329491a2b5763b6
 progress:
-  total_phases: 5
-  completed_phases: 5
-  total_plans: 16
-  completed_plans: 16
-  percent: 100
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
+milestone: v2.0
+milestone_name: Full-Fidelity Browser Capture
 ---
 
 # Project State
@@ -26,12 +24,10 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
 
 ## Current Position
 
-Phase: 05
-Plan: Not started
-Status: All phases complete
-Last activity: 2026-12-24 — Synced STATE.md to HEAD (`91e0b4d`) after Phase 05 completion and follow-up commits
-
-Progress: [██████████] 100%
+Phase: Not started (defining requirements)
+Plan: —
+Status: Defining requirements
+Last activity: 2026-12-24 — Milestone v2.0 started
 
 ## Performance Metrics
 
