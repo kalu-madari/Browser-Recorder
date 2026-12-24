@@ -664,7 +664,11 @@ def test_download_main_chrome_cdp_honesty(tmp_path, monkeypatch, caplog):
             assert _wait_for_ready(ctrl_q, bm), "main_chrome BrowserManager did not reach READY"
             time.sleep(1.5)
             bm.command_queue.put({"action": "evaluate", "js": "window.__startDl()"}, timeout=2.0)
-            time.sleep(1.5)
+            dl_deadline = time.monotonic() + 6.0
+            while time.monotonic() < dl_deadline:
+                if _read_jsonl(storage.download_manifest_path):
+                    break
+                time.sleep(0.1)
             result = finalize_capture_session(
                 recorder,
                 bm,
@@ -683,10 +687,16 @@ def test_download_main_chrome_cdp_honesty(tmp_path, monkeypatch, caplog):
 
     assert result.ok is True, f"Finalize failed: {result.storage_errors}"
     session = json.loads((Path(storage.capture_dir) / "session.json").read_text(encoding="utf-8"))
-    assert session["capabilities"]["downloads"] == "unsupported_main_chrome_no_defaults"
-    assert any("no_defaults" in rec.message for rec in caplog.records)
+    assert session["capabilities"]["downloads"] == "supported_cdp_behavior"
     dl_rows = _read_jsonl(storage.download_manifest_path)
-    assert all(r["success"] is False for r in dl_rows)
+    assert len(dl_rows) == 1
+    assert dl_rows[0]["success"] is True
+    assert dl_rows[0]["status"] == "COMPLETED"
+    assert dl_rows[0]["capture_mode"] == "main_chrome"
+    assert dl_rows[0]["path"].startswith("downloads/dl-") and dl_rows[0]["path"].endswith(".txt")
+    assert dl_rows[0]["sha256"] == _SLOW_SHA256
+    assert (Path(storage.capture_dir) / dl_rows[0]["path"]).read_bytes() == _SLOW_PAYLOAD
+    assert not (Path(storage.capture_dir) / "downloads" / ".cdp_staging").exists()
 
 
 # ---------------------------------------------------------------------------
