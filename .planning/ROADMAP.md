@@ -88,7 +88,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. Web Workers, Service Workers, and Shared Workers are tracked via `page.on("worker")` and CDP `Target.setAutoAttach` with graceful fallback when a target rejects attachment.
   3. `messaging.jsonl` records cross-frame `window.postMessage` and `BroadcastChannel` payloads, origins, directions, and timestamps.
   4. `webrtc.jsonl` records `RTCPeerConnection` SDP offers/answers, ICE candidates, connection state transitions, and DataChannel lifecycle/messages.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 10-01-PLAN.md — Config flags, SSE `eventSourceMessageReceived`, Web/Service/Shared Worker tracking (`STR-01`, `STR-02`)
+- [ ] 10-02-PLAN.md — `stream_probes.py` (`postMessage`, `BroadcastChannel`, `RTCPeerConnection` & `RTCDataChannel`) (`STR-03`, `STR-04`)
 
 ### Phase 11: Visual Capture, HAR Export & Timing Metadata
 **Goal**: Deliver configurable visual capture, standard HAR 1.2 interoperability, detailed performance waterfalls, and complete session/TLS environment metadata.
