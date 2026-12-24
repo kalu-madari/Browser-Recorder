@@ -1,10 +1,12 @@
 ---
 gsd_state_version: "1.0"
+current_phase: 06
 status: planning
-last_updated: "2026-12-24T13:34:03.492Z"
+last_updated: "2026-12-24T13:38:00.000Z"
 last_activity: 2026-12-24
+last_activity_desc: Created milestone v2.0 roadmap (Phases 6-11, 26 requirements)
 progress:
-  total_phases: 0
+  total_phases: 6
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -17,17 +19,17 @@ milestone_name: Full-Fidelity Browser Capture
 
 ## Project Reference
 
-See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-22)
+See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** All 5 phases complete — ready for next milestone or quick tasks
+**Current focus:** Phase 06 — Schema v3 Foundation & Replay Compatibility
 
 ## Current Position
 
-Phase: Not started (defining requirements)
-Plan: —
-Status: Defining requirements
-Last activity: 2026-12-24 — Milestone v2.0 started
+Phase: 06 (of 6 in v2.0: Phases 6–11)
+Plan: Not started
+Status: Roadmap approved — ready to discuss/plan Phase 6
+Last activity: 2026-12-24 — Milestone v2.0 roadmap created (6 phases, 26 requirements)
 
 ## Performance Metrics
 
@@ -81,6 +83,7 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 - [Phase 02]: Empirical Playwright 1.65.2 discovery — mocked https:// route.fulfill() succeeds with ignore_https_errors=False, and navigator.serviceWorker.register('/sw.js') under service_workers="block" resolves to undefined (console warning, tcp_connections=0)
 - [Phase 02]: Removed `or self.warnings` from non-strict PARTIAL verdict check so non-degrading legacy v1 schema_warning yields PASS in both strict and non-strict modes; replay_cli.py exits 0 strictly on PASS (1 on PARTIAL/FAIL, 2 on bad dir)
 - [Post-Phase 05]: Committed pure-CDP attach mode without `Runtime.enable` (`1723801`), ignored unrelated `gcode`/`gemini_code` files (`d86d149`), committed `main_chrome` helpers and GUI mode selector docs (`9e839a2`), committed Phase 2 artifacts and `state.json` (`095e0a1`), and committed historical audit/report/handoff docs (`91e0b4d`).
+- [v2.0 Roadmap]: Approved 6-phase roadmap (Phases 6–11, 26 requirements across `SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS`), bumping `SCHEMA_VERSION = 3` with `v1`/`v2` replay compat and routing all new disk writes through `PersistenceWorker`. Targeting default Playwright + CDP modes (`isolated` and `main_chrome`); `main_chrome_cdp` stays opt-in minimal-privilege.
 
 ### Pending Todos
 
@@ -96,6 +99,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-23T09:07:12.000Z
-Stopped at: Phase 05 complete — all phases complete
+Last session: 2026-12-24T13:38:00.000Z
+Stopped at: Milestone v2.0 initialized — ready for Phase 6
 Resume file: None
