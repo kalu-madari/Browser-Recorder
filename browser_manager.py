@@ -463,6 +463,7 @@ class BrowserManager(threading.Thread):
         self._console_counter = 0
         self._dialog_counter = 0
         self._storage_event_counter = 0
+        self._cache_storage_counter = 0
         self._idb_counter = 0
         self._idb_bytes_written = 0
         self._idb_storage_ref = None
@@ -487,6 +488,23 @@ class BrowserManager(threading.Thread):
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
+
+    def get_stream_counters(self) -> Dict[str, int]:
+        """Return a lock-free snapshot of live v2.0 stream counters for UI display."""
+        return {
+            "console": int(self._console_counter),
+            "dialogs": int(self._dialog_counter),
+            "web_storage": int(self._storage_event_counter),
+            "indexeddb": int(self._idb_counter),
+            "cache_storage": int(self._cache_storage_counter),
+            "cookies": int(self._cookie_event_counter),
+            "sse": int(self._sse_counter),
+            "workers": int(self._worker_counter),
+            "messaging": int(self._messaging_counter),
+            "webrtc": int(self._webrtc_counter),
+            "screenshots": int(self._ss_counter),
+            "timing": int(self._timing_counter),
+        }
 
     def take_command_metrics(self) -> Dict[str, int]:
         """Atomically snapshot and reset dropped command counters for session metrics."""
@@ -2391,8 +2409,8 @@ class BrowserManager(threading.Thread):
             return
         import datetime
         with self.recorder.lock:
-            self._storage_event_counter += 1
-            eid = f"cs-{self._storage_event_counter:06d}"
+            self._cache_storage_counter += 1
+            eid = f"cs-{self._cache_storage_counter:06d}"
         record = {
             "snapshot_id": eid,
             "page_id": page_id,

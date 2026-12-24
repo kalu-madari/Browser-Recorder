@@ -6,15 +6,34 @@ import os
 import threading
 import time
 from dataclasses import replace
-from typing import Optional
+from typing import Dict, Optional
 from browser_manager import BrowserManager
 from network_recorder import NetworkRecorder, finalize_capture_session
 from storage import StorageManager
 from config import AppConfig, config
+from har_exporter import export_capture_to_har
 import logging
 from models import CaptureState, GUIEvent
 
 logger = logging.getLogger(__name__)
+
+_SCREENSHOT_MODES = ("off", "navigation", "interaction", "interval")
+_SCREENSHOT_FORMATS = ("jpeg", "png")
+_DIALOG_POLICIES = ("auto", "observe_cdp", "auto_safe", "accept", "dismiss")
+_V2_TOGGLE_SPECS = (
+    ("enable_console_capture", "Console & errors"),
+    ("enable_dialog_capture", "Dialogs"),
+    ("enable_web_storage_capture", "Web storage"),
+    ("enable_indexeddb_capture", "IndexedDB"),
+    ("enable_cache_storage_capture", "Cache Storage"),
+    ("enable_live_cookies", "Live cookies"),
+    ("enable_sse_capture", "SSE streams"),
+    ("enable_worker_capture", "Workers"),
+    ("enable_messaging_capture", "Messaging"),
+    ("enable_webrtc_capture", "WebRTC"),
+    ("enable_timing_capture", "Timing & TLS"),
+    ("enable_env_metadata", "Environment metadata"),
+)
 
 _TERMINAL_CONTROL_STATES = (
     "ERROR",
@@ -22,7 +41,26 @@ _TERMINAL_CONTROL_STATES = (
     "RECORDING_STOPPED",
     "NEW_SESSION_READY",
     "READY_TO_DESTROY",
+    "HAR_EXPORT_DONE",
+    "HAR_EXPORT_ERROR",
 )
+
+
+def _format_stream_counters(counters: Dict[str, int]) -> str:
+    return (
+        f"Console: {counters.get('console', 0)}  "
+        f"Dialogs: {counters.get('dialogs', 0)}  "
+        f"WebStor: {counters.get('web_storage', 0)}  "
+        f"IDB: {counters.get('indexeddb', 0)}  "
+        f"Cache: {counters.get('cache_storage', 0)}  "
+        f"Cookies: {counters.get('cookies', 0)}  |  "
+        f"SSE: {counters.get('sse', 0)}  "
+        f"Workers: {counters.get('workers', 0)}  "
+        f"Msg: {counters.get('messaging', 0)}  "
+        f"WebRTC: {counters.get('webrtc', 0)}  "
+        f"Shots: {counters.get('screenshots', 0)}  "
+        f"Timing: {counters.get('timing', 0)}"
+    )
 
 
 _CONTROL_LOCKS: dict = {}
@@ -155,6 +193,10 @@ class AppGUI:
         self._destroyed: bool = False
         self._poll_after_id: Optional[str] = None
         self._close_deadline: Optional[float] = None
+        self._last_capture_dir: Optional[str] = None
+        self._har_exporting: bool = False
+        self._options_window: Optional[tk.Toplevel] = None
+        self._last_stream_snapshot: Optional[tuple] = None
         self._max_tree_rows: int = 2000
         self._mode_label_to_key = {
             "Main Chrome (Pure CDP — No Runtime.enable)": "main_chrome_cdp",
@@ -178,6 +220,8 @@ class AppGUI:
         self.btn_stop.pack(side=tk.LEFT, padx=5)
         self.btn_new_session = ttk.Button(top_frame, text="New Session", command=self.new_session, width=15)
         self.btn_new_session.pack(side=tk.LEFT, padx=5)
+        self.btn_export_har = ttk.Button(top_frame, text="Export HAR…", command=self.export_har, width=14)
+        self.btn_export_har.pack(side=tk.LEFT, padx=5)
         
         # Status indicator
         self.lbl_browser_status = tk.Label(top_frame, text="Browser: Stopped", fg="#666666", bg=self.bg_color, font=("Segoe UI", 10, "bold"))
@@ -201,6 +245,61 @@ class AppGUI:
             width=41,
         )
         self.cmb_mode.pack(side=tk.LEFT, padx=8)
+
+        # Compact v2.0 capture settings row
+        v2_frame = ttk.Frame(self.root)
+        v2_frame.pack(fill=tk.X, padx=15, pady=(0, 5))
+
+        ttk.Label(v2_frame, text="Screenshots:").pack(side=tk.LEFT)
+        self.screenshot_mode_var = tk.StringVar(
+            value=self.cfg.screenshot_mode if self.cfg.screenshot_mode in _SCREENSHOT_MODES else "off"
+        )
+        self.cmb_screenshot_mode = ttk.Combobox(
+            v2_frame,
+            textvariable=self.screenshot_mode_var,
+            values=list(_SCREENSHOT_MODES),
+            state="readonly",
+            width=12,
+        )
+        self.cmb_screenshot_mode.pack(side=tk.LEFT, padx=(6, 14))
+
+        ttk.Label(v2_frame, text="Format:").pack(side=tk.LEFT)
+        self.screenshot_format_var = tk.StringVar(
+            value=self.cfg.screenshot_format if self.cfg.screenshot_format in _SCREENSHOT_FORMATS else "jpeg"
+        )
+        self.cmb_screenshot_format = ttk.Combobox(
+            v2_frame,
+            textvariable=self.screenshot_format_var,
+            values=list(_SCREENSHOT_FORMATS),
+            state="readonly",
+            width=6,
+        )
+        self.cmb_screenshot_format.pack(side=tk.LEFT, padx=(6, 14))
+
+        ttk.Label(v2_frame, text="Dialogs:").pack(side=tk.LEFT)
+        self.dialog_policy_var = tk.StringVar(
+            value=self.cfg.dialog_policy if self.cfg.dialog_policy in _DIALOG_POLICIES else "auto"
+        )
+        self.cmb_dialog_policy = ttk.Combobox(
+            v2_frame,
+            textvariable=self.dialog_policy_var,
+            values=list(_DIALOG_POLICIES),
+            state="readonly",
+            width=12,
+        )
+        self.cmb_dialog_policy.pack(side=tk.LEFT, padx=(6, 14))
+
+        self._toggle_vars: Dict[str, tk.BooleanVar] = {
+            field_name: tk.BooleanVar(value=bool(getattr(self.cfg, field_name, True)))
+            for field_name, _label in _V2_TOGGLE_SPECS
+        }
+        self.max_screenshots_var = tk.StringVar(value=str(int(getattr(self.cfg, "max_screenshots", 100))))
+        self.max_indexeddb_mb_var = tk.StringVar(
+            value=str(max(1, int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024)) // (1024 * 1024)))
+        )
+
+        self.btn_options = ttk.Button(v2_frame, text="Options…", command=self.open_options_dialog, width=11)
+        self.btn_options.pack(side=tk.LEFT)
 
         # Collapsible Chrome remote-debugging onboarding banner (packed only while waiting)
         self.debug_banner = tk.Frame(self.root, bg="#fff8e1", highlightbackground="#ffb300", highlightthickness=1, padx=10, pady=8)
@@ -228,6 +327,15 @@ class AppGUI:
         
         self.lbl_stats = tk.Label(self.stats_frame, text="Ready. Click 'Launch Browser' to begin.", justify=tk.LEFT, font=("Consolas", 10), bg=self.bg_color)
         self.lbl_stats.pack(anchor=tk.W)
+        self.lbl_stream_stats = tk.Label(
+            self.stats_frame,
+            text="",
+            justify=tk.LEFT,
+            font=("Consolas", 9),
+            fg="#444444",
+            bg=self.bg_color,
+        )
+        self.lbl_stream_stats.pack(anchor=tk.W, pady=(4, 0))
         
         # Data View (Treeview)
         tree_frame = ttk.Frame(self.root)
@@ -318,14 +426,216 @@ class AppGUI:
             pending.extend(bm.drain_pending_terminal_states())
         return pending
 
+    def _set_settings_enabled(self, enabled: bool):
+        cmb_state = "readonly" if enabled else tk.DISABLED
+        btn_state = tk.NORMAL if enabled else tk.DISABLED
+        for widget in (
+            self.cmb_screenshot_mode,
+            self.cmb_screenshot_format,
+            self.cmb_dialog_policy,
+        ):
+            widget.config(state=cmb_state)
+        self.btn_options.config(state=btn_state)
+        if not enabled and self._options_window is not None:
+            try:
+                if self._options_window.winfo_exists():
+                    self._options_window.destroy()
+            except tk.TclError:
+                pass
+            self._options_window = None
+
+    def _sync_cfg_from_controls(self) -> AppConfig:
+        ss_mode = self.screenshot_mode_var.get().strip().lower()
+        if ss_mode not in _SCREENSHOT_MODES:
+            ss_mode = self.cfg.screenshot_mode
+        ss_fmt = self.screenshot_format_var.get().strip().lower()
+        if ss_fmt not in _SCREENSHOT_FORMATS:
+            ss_fmt = self.cfg.screenshot_format
+        dlg_policy = self.dialog_policy_var.get().strip().lower()
+        if dlg_policy not in _DIALOG_POLICIES:
+            dlg_policy = self.cfg.dialog_policy
+
+        try:
+            max_ss = int(self.max_screenshots_var.get().strip())
+            if max_ss < 0:
+                raise ValueError("negative")
+        except (TypeError, ValueError):
+            max_ss = self.cfg.max_screenshots
+
+        try:
+            max_idb_mb = int(self.max_indexeddb_mb_var.get().strip())
+            if max_idb_mb <= 0:
+                raise ValueError("non-positive")
+            max_idb_bytes = max_idb_mb * 1024 * 1024
+        except (TypeError, ValueError):
+            max_idb_bytes = self.cfg.max_indexeddb_size
+
+        updates = {
+            "screenshot_mode": ss_mode,
+            "screenshot_format": ss_fmt,
+            "dialog_policy": dlg_policy,
+            "max_screenshots": max_ss,
+            "max_indexeddb_size": max_idb_bytes,
+            "headless": False,
+        }
+        for field_name, _label in _V2_TOGGLE_SPECS:
+            updates[field_name] = bool(self._toggle_vars[field_name].get())
+        self.cfg = replace(self.cfg, **updates)
+        return self.cfg
+
+    def open_options_dialog(self):
+        if self._closing or self._stopping or self._resetting_session:
+            return
+        if self._options_window is not None:
+            try:
+                if self._options_window.winfo_exists():
+                    self._options_window.lift()
+                    self._options_window.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._options_window = None
+
+        win = tk.Toplevel(self.root)
+        win.title("Capture Options")
+        win.configure(background=self.bg_color)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+        self._options_window = win
+
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        toggles_frame = ttk.LabelFrame(body, text="Capture Streams", padding=10)
+        toggles_frame.pack(fill=tk.X)
+
+        draft_toggles = {
+            field_name: tk.BooleanVar(value=bool(self._toggle_vars[field_name].get()))
+            for field_name, _label in _V2_TOGGLE_SPECS
+        }
+        for idx, (field_name, label) in enumerate(_V2_TOGGLE_SPECS):
+            row, col = divmod(idx, 2)
+            ttk.Checkbutton(
+                toggles_frame,
+                text=label,
+                variable=draft_toggles[field_name],
+            ).grid(row=row, column=col, sticky=tk.W, padx=(0, 20), pady=3)
+
+        limits_frame = ttk.LabelFrame(body, text="Limits", padding=10)
+        limits_frame.pack(fill=tk.X, pady=(10, 0))
+
+        draft_max_ss = tk.StringVar(value=self.max_screenshots_var.get())
+        draft_max_idb_mb = tk.StringVar(value=self.max_indexeddb_mb_var.get())
+
+        ttk.Label(limits_frame, text="Max screenshots:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(limits_frame, textvariable=draft_max_ss, width=10).grid(row=0, column=1, sticky=tk.W, padx=(8, 20), pady=3)
+
+        ttk.Label(limits_frame, text="Max IndexedDB (MB):").grid(row=0, column=2, sticky=tk.W, pady=3)
+        ttk.Entry(limits_frame, textvariable=draft_max_idb_mb, width=10).grid(row=0, column=3, sticky=tk.W, padx=(8, 0), pady=3)
+
+        btn_frame = ttk.Frame(body)
+        btn_frame.pack(fill=tk.X, pady=(12, 0))
+
+        def _close_modal():
+            self._options_window = None
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        def _apply_modal():
+            try:
+                max_ss = int(draft_max_ss.get().strip())
+                if max_ss < 0:
+                    raise ValueError("Max screenshots must be 0 or greater.")
+            except ValueError:
+                messagebox.showerror("Invalid Value", "Max screenshots must be a non-negative integer.", parent=win)
+                return
+            try:
+                max_idb_mb = int(draft_max_idb_mb.get().strip())
+                if max_idb_mb <= 0:
+                    raise ValueError("Max IndexedDB size must be greater than 0 MB.")
+            except ValueError:
+                messagebox.showerror("Invalid Value", "Max IndexedDB (MB) must be a positive integer.", parent=win)
+                return
+
+            for field_name, _label in _V2_TOGGLE_SPECS:
+                self._toggle_vars[field_name].set(bool(draft_toggles[field_name].get()))
+            self.max_screenshots_var.set(str(max_ss))
+            self.max_indexeddb_mb_var.set(str(max_idb_mb))
+            self._sync_cfg_from_controls()
+            _close_modal()
+
+        win.protocol("WM_DELETE_WINDOW", _close_modal)
+        ttk.Button(btn_frame, text="Cancel", command=_close_modal, width=10).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_frame, text="Apply", command=_apply_modal, width=10).pack(side=tk.RIGHT)
+
+    def export_har(self):
+        if self._har_exporting or self._closing:
+            return
+        src_dir = self._last_capture_dir if (self._last_capture_dir and os.path.isdir(self._last_capture_dir)) else ""
+        if not src_dir:
+            src_dir = filedialog.askdirectory(title="Select capture directory to export")
+            if not src_dir:
+                return
+        default_name = os.path.basename(os.path.normpath(src_dir)) + ".har"
+        out_path = filedialog.asksaveasfilename(
+            title="Export HAR",
+            defaultextension=".har",
+            initialfile=default_name,
+            filetypes=[("HAR files", "*.har"), ("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not out_path:
+            return
+        self._start_har_export(src_dir, out_path)
+
+    def _start_har_export(self, src_dir: str, out_path: str) -> threading.Thread:
+        self._har_exporting = True
+        self.btn_export_har.config(state=tk.DISABLED)
+        control_q = self.gui_msg_queue
+
+        def _har_export_worker():
+            try:
+                summary = export_capture_to_har(src_dir, out_path)
+            except Exception as exc:
+                logger.exception("HAR export failed: %s", exc)
+                self._emit_control(
+                    control_q,
+                    {
+                        "type": "STATE",
+                        "state": "HAR_EXPORT_ERROR",
+                        "error": str(exc),
+                        "src_dir": src_dir,
+                        "output_path": out_path,
+                    },
+                )
+                return
+            self._emit_control(
+                control_q,
+                {
+                    "type": "STATE",
+                    "state": "HAR_EXPORT_DONE",
+                    "summary": summary,
+                    "src_dir": src_dir,
+                    "output_path": out_path,
+                },
+            )
+
+        t = threading.Thread(target=_har_export_worker, daemon=True)
+        t.start()
+        return t
+
     def launch_browser(self):
         if self._stopping or self._resetting_session or self._closing:
             return
         if self.browser_manager and self.browser_manager.is_alive():
             messagebox.showinfo("Info", "Browser is already running.")
             return
-            
+
+        self._sync_cfg_from_controls()
         self._last_error = None
+        self._last_stream_snapshot = None
         self._session_gen += 1
         self._hide_debug_banner()
         with self._terminal_control_lock:
@@ -338,6 +648,7 @@ class AppGUI:
                     break
         self.btn_launch.config(state=tk.DISABLED)
         self.cmb_mode.config(state=tk.DISABLED)
+        self._set_settings_enabled(False)
         self.lbl_browser_status.config(text="Browser: Starting...", fg="#ff9800")
         
         base_dir = self.dir_var.get()
@@ -350,6 +661,7 @@ class AppGUI:
             self.lbl_stats.config(text=f"Error: {self._last_error}")
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
+            self._set_settings_enabled(True)
             return
         self.recorder = NetworkRecorder(self.storage, self.gui_queue, cfg=self.cfg)
         self.browser_manager = BrowserManager(
@@ -361,6 +673,7 @@ class AppGUI:
         if self._stopping or self._resetting_session or self._closing:
             return
         if self.recorder:
+            self._sync_cfg_from_controls()
             if self.recorder.state == CaptureState.SEALED:
                 prev_worker = getattr(self.recorder, "persistence_worker", None)
                 if prev_worker is not None and prev_worker.is_alive():
@@ -375,14 +688,27 @@ class AppGUI:
                     return
                 self._session_gen += 1
                 self.storage = new_storage
+                self.recorder.cfg = self.cfg
                 self.recorder.prepare_next_session(new_storage)
-                if self.browser_manager is not None and hasattr(self.browser_manager, "apply_capabilities"):
-                    self.browser_manager.apply_capabilities(new_storage)
+                if self.browser_manager is not None:
+                    self.browser_manager.cfg = self.cfg
+                    if hasattr(self.browser_manager, "apply_capabilities"):
+                        self.browser_manager.apply_capabilities(new_storage)
                 self._clear_tree()
+            else:
+                self.recorder.cfg = self.cfg
+                if self.storage is not None:
+                    self.storage.cfg = self.cfg
+                if self.browser_manager is not None:
+                    self.browser_manager.cfg = self.cfg
+                    if self.storage is not None and hasattr(self.browser_manager, "apply_capabilities"):
+                        self.browser_manager.apply_capabilities(self.storage)
             self._last_error = None
+            self._last_stream_snapshot = None
             self.recorder.start_recording()
             self.btn_start.config(state=tk.DISABLED)
             self.btn_stop.config(state=tk.NORMAL)
+            self._set_settings_enabled(False)
 
     def _begin_async_stop(self, from_browser_exit: bool = False):
         if self._stopping or self._resetting_session:
@@ -404,6 +730,7 @@ class AppGUI:
         self.btn_new_session.config(state=tk.DISABLED)
         self.btn_launch.config(state=tk.DISABLED)
         self.cmb_mode.config(state=tk.DISABLED)
+        self._set_settings_enabled(False)
         self.lbl_browser_status.config(text="Browser: Stopping & Flushing...", fg="#ff9800")
 
         recorder = self.recorder
@@ -452,6 +779,15 @@ class AppGUI:
         from_browser_exit = bool(msg.get("from_browser_exit", False))
         worker_error = msg.get("error")
         is_alive = bool(self.browser_manager and self.browser_manager.is_alive()) and not from_browser_exit
+        final_dir = ""
+        if res is not None and getattr(res, "capture_dir", ""):
+            final_dir = str(res.capture_dir)
+        elif msg.get("storage") is not None:
+            final_dir = str(getattr(msg.get("storage"), "capture_dir", "") or "")
+        elif self.storage is not None:
+            final_dir = str(getattr(self.storage, "capture_dir", "") or "")
+        if final_dir:
+            self._last_capture_dir = final_dir
 
         if res is not None and not res.ok:
             err_msg = "; ".join(res.storage_errors) or "Storage finalization failed"
@@ -481,9 +817,11 @@ class AppGUI:
         self.btn_start.config(state=tk.NORMAL if is_alive else tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
         self.btn_new_session.config(state=tk.NORMAL)
+        self._set_settings_enabled(True)
         if not is_alive:
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
+        self._update_stream_stats(force=True)
 
     def _get_dropped_ui_events(self) -> int:
         if self.recorder is None:
@@ -537,6 +875,7 @@ class AppGUI:
         self.btn_stop.config(state=tk.DISABLED)
         self.btn_new_session.config(state=tk.DISABLED)
         self.cmb_mode.config(state=tk.DISABLED)
+        self._set_settings_enabled(False)
         self.lbl_browser_status.config(text="Browser: Closing & Draining...", fg="#ff9800")
 
         stop_thread = self._stop_thread
@@ -604,6 +943,7 @@ class AppGUI:
             self.lbl_stats.config(text=f"Storage error: {self._last_error}")
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
+            self._set_settings_enabled(True)
             return
         if (
             (prev_browser_manager is not None and prev_browser_manager.is_alive())
@@ -615,12 +955,14 @@ class AppGUI:
             self.lbl_stats.config(text=f"Error: {self._last_error}")
             self.btn_launch.config(state=tk.NORMAL)
             self.cmb_mode.config(state="readonly")
+            self._set_settings_enabled(True)
             return
         self._stopping = False
         self._stop_thread = None
         self._clear_tree()
         self.btn_launch.config(state=tk.NORMAL)
         self.cmb_mode.config(state="readonly")
+        self._set_settings_enabled(True)
         self.launch_browser()
         
     def poll_queues(self):
@@ -640,6 +982,25 @@ class AppGUI:
                 if state == "READY_TO_DESTROY":
                     self._finish_destroy()
                     return
+                elif state == "HAR_EXPORT_DONE":
+                    self._har_exporting = False
+                    if not self._closing and not self._destroyed:
+                        self.btn_export_har.config(state=tk.NORMAL)
+                        summary = msg.get("summary") or {}
+                        out_path = msg.get("output_path") or summary.get("output_path", "")
+                        messagebox.showinfo(
+                            "HAR Export Complete",
+                            f"Exported {summary.get('entries', 0)} entries "
+                            f"({summary.get('pages', 0)} pages, "
+                            f"{summary.get('websocket_events', 0)} WS events) to:\n{out_path}",
+                            parent=self.root,
+                        )
+                elif state == "HAR_EXPORT_ERROR":
+                    self._har_exporting = False
+                    if not self._closing and not self._destroyed:
+                        self.btn_export_har.config(state=tk.NORMAL)
+                        err = msg.get("error") or "Unknown HAR export error"
+                        messagebox.showerror("HAR Export Failed", err, parent=self.root)
                 elif state == "RECORDING_STOPPED":
                     msg_gen = msg.get("session_gen")
                     msg_storage = msg.get("storage")
@@ -690,6 +1051,8 @@ class AppGUI:
                     self.lbl_browser_status.config(text="Browser: Running", fg="#4caf50")
                     if not self._stopping:
                         self.btn_start.config(state=tk.NORMAL)
+                        if not self.recorder or not self.recorder.recording:
+                            self._set_settings_enabled(True)
                     if not self.recorder or not self.recorder.recording:
                         self.lbl_stats.config(text="Browser attached and ready. Click 'Start Recording' to capture traffic.")
                 elif state == "ERROR":
@@ -710,6 +1073,7 @@ class AppGUI:
                     elif not self._stopping:
                         self.btn_launch.config(state=tk.NORMAL)
                         self.cmb_mode.config(state="readonly")
+                        self._set_settings_enabled(True)
                         self.btn_start.config(state=tk.DISABLED)
                         self.btn_stop.config(state=tk.DISABLED)
                 elif state == "CLOSED":
@@ -727,6 +1091,7 @@ class AppGUI:
                     elif not self._stopping:
                         self.btn_launch.config(state=tk.NORMAL)
                         self.cmb_mode.config(state="readonly")
+                        self._set_settings_enabled(True)
                         self.btn_start.config(state=tk.DISABLED)
                         self.btn_stop.config(state=tk.DISABLED)
 
@@ -752,6 +1117,8 @@ class AppGUI:
                 return
             if txn_updates > 0 and self.storage and not self._last_error and not self._closing and not self._stopping:
                 self.update_stats()
+            elif not self._closing and not self._stopping and self.browser_manager is not None:
+                self._update_stream_stats()
             if not self._destroyed:
                 try:
                     self._poll_after_id = self.root.after(50, self.poll_queues)
@@ -806,6 +1173,21 @@ class AppGUI:
                     status_str, size_str, txn.url
                 ), tags=tags)
             
+    def _update_stream_stats(self, force: bool = False):
+        bm = self.browser_manager
+        if bm is None or not callable(getattr(bm, "get_stream_counters", None)):
+            if force:
+                self.lbl_stream_stats.config(text="")
+            return
+        counters = bm.get_stream_counters()
+        if not isinstance(counters, dict):
+            return
+        snap = tuple(sorted(counters.items()))
+        if not force and snap == self._last_stream_snapshot:
+            return
+        self._last_stream_snapshot = snap
+        self.lbl_stream_stats.config(text=_format_stream_counters(counters))
+
     def update_stats(self):
         if self.storage:
             with self.storage.lock:
@@ -818,6 +1200,7 @@ class AppGUI:
             if dropped > 0:
                 txt += f"\nUI Dropped: {dropped}"
             self.lbl_stats.config(text=txt)
+        self._update_stream_stats(force=True)
 
     def _finish_destroy(self):
         if self._destroyed:
@@ -843,7 +1226,9 @@ class AppGUI:
         self.btn_start.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.DISABLED)
         self.btn_new_session.config(state=tk.DISABLED)
+        self.btn_export_har.config(state=tk.DISABLED)
         self.cmb_mode.config(state=tk.DISABLED)
+        self._set_settings_enabled(False)
         self.lbl_browser_status.config(text="Browser: Finalizing before exit...", fg="#ff9800")
 
         stop_thread = self._stop_thread
