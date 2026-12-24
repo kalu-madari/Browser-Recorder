@@ -4,16 +4,16 @@ milestone: v3.0
 milestone_name: Operator UX, Deduplication, Replay & Media
 current_phase: 12
 current_phase_name: Stop-Time Snapshots, CLI & Docs
-status: ready_to_discuss
-stopped_at: Phase 12 context gathered
-last_updated: "2026-12-24T17:02:12.319Z"
+status: ready_to_execute
+stopped_at: Phase 12 planned (12-01, 12-02)
+last_updated: "2026-12-24T17:04:00.000Z"
 last_activity: 2026-12-24
-last_activity_desc: "Milestone v3.0 roadmap created (6 phases: Phases 12–17)"
+last_activity_desc: "Phase 12 planned (2 waves: 12-01, 12-02)"
 state_head: 6c985f58b6777cf705c5d860f9c265d34844cb2a
 progress:
   total_phases: 6
   completed_phases: 0
-  total_plans: 0
+  total_plans: 2
   completed_plans: 0
 ---
 
@@ -29,9 +29,9 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
 ## Current Position
 
 Phase: 12 (1 of 6 in v3.0: Phases 12–17)
-Plan: Ready to discuss/plan Phase 12
-Status: Milestone v3.0 initialized (486/486 tests green at v2.0 tag)
-Last activity: 2026-12-24 — Milestone v3.0 created (Phases 12–17, 19 requirements)
+Plan: 2 plans (12-01, 12-02)
+Status: Ready to execute Phase 12
+Last activity: 2026-12-24 — Phase 12 planned (2 waves: 12-01, 12-02)
 
 ## Accumulated Context
 
