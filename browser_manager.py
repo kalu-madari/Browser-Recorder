@@ -14,7 +14,7 @@ from collections import deque
 import queue
 from typing import Dict, List, Optional
 from network_recorder import NetworkRecorder
-from persistence_worker import WriteTask
+from persistence_worker import SubmitResult, WriteTask
 from resource_classifier import sanitize_filename_component
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 from storage_probes import (
@@ -446,6 +446,14 @@ class BrowserManager(threading.Thread):
         self.start_url = start_url
         self.browser_mode = browser_mode or getattr(self.cfg, "browser_mode", "isolated")
         self._cdp_attached = False
+        self._browser_cdp_session = None
+        self._cdp_download_capture_active: bool = False
+        self._cdp_download_staging_dir: Optional[str] = None
+        self._cdp_download_storage_ref = None
+        self._cdp_download_worker_ref = None
+        self._cdp_downloads_inflight: Dict[str, dict] = {}
+        self._cdp_downloads_lock = threading.Lock()
+        self._cdp_download_listeners_attached: bool = False
         self._pure_cdp = None
         self._opened_own_page = None
         self.command_queue: queue.Queue = queue.Queue(maxsize=8192)
@@ -786,6 +794,7 @@ class BrowserManager(threading.Thread):
             except Exception as exc:
                 logger.debug("final state snapshot failed for page: %s", exc)
         self._collect_cookies_now()
+        self._disable_cdp_downloads()
 
     def snapshot_final_state(self, timeout: float = 3.0) -> bool:
         """Request bounded final Stop-time snapshots on the Playwright thread before begin_drain()."""
@@ -958,13 +967,25 @@ class BrowserManager(threading.Thread):
             raise RuntimeError("Connected to Chrome over CDP, but no browser context was exposed.")
         self._cdp_attached = True
         self.context = self.browser.contexts[0]
-        logger.warning(
-            "Connected in main_chrome mode (connect_over_cdp no_defaults=True): "
-            "download file capture is unsupported in this mode."
-        )
         storage = getattr(self.recorder, "storage", None)
-        if storage is not None:
-            self.apply_capabilities(storage)
+        if storage is not None and self.recorder.can_admit_new():
+            enabled = self._enable_cdp_downloads(storage=storage)
+            if enabled:
+                logger.info(
+                    "Connected in main_chrome mode: CDP download capture enabled "
+                    "(Browser.setDownloadBehavior allowAndName)."
+                )
+            else:
+                logger.warning(
+                    "Connected in main_chrome mode (connect_over_cdp no_defaults=True): "
+                    "download file capture is unsupported in this mode."
+                )
+        else:
+            logger.info(
+                "Connected in main_chrome mode: CDP download capture deferred until recording starts."
+            )
+            if storage is not None:
+                self.apply_capabilities(storage)
         return True
 
     def _resolve_dialog_policy(self) -> str:
@@ -1018,10 +1039,25 @@ class BrowserManager(threading.Thread):
             "tls_security": "supported" if getattr(self.cfg, "enable_cdp", True) else "disabled",
         }
         if self._cdp_attached:
-            caps["downloads"] = "unsupported_main_chrome_no_defaults"
+            caps["downloads"] = (
+                "supported_cdp_behavior"
+                if self._cdp_download_capture_active
+                else "unsupported_main_chrome_no_defaults"
+            )
         else:
             caps["downloads"] = "supported"
         storage.set_capabilities(caps)
+        if (
+            self._cdp_attached
+            and self.browser is not None
+            and self.is_alive()
+            and threading.current_thread() is not self
+            and storage is not self._cdp_download_storage_ref
+        ):
+            self._enqueue_command(
+                {"action": "enable_cdp_downloads", "storage": storage},
+                critical=True,
+            )
         
     def run(self):
         logger.debug("BROWSER MANAGER RUN THREAD STARTED")
@@ -1879,6 +1915,7 @@ class BrowserManager(threading.Thread):
                             self._flush_pending_dialog(pending_pid, action="unknown_open_at_close")
 
                         self._stop_all_screencasts()
+                        self._disable_cdp_downloads()
 
                         if self._cdp_attached:
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
@@ -2048,6 +2085,8 @@ class BrowserManager(threading.Thread):
                 self._handle_mutation(cmd.get("source"), cmd.get("payload"))
             elif action == "record_download":
                 self._handle_download(cmd.get("page_id"), cmd.get("download"))
+            elif action == "enable_cdp_downloads":
+                self._enable_cdp_downloads(storage=cmd.get("storage"))
             elif action == "capture_storage":
                 target_pid = cmd.get("page_id")
                 target_pg = self.pages_by_id.get(target_pid)
@@ -3359,6 +3398,548 @@ class BrowserManager(threading.Thread):
         if pure_cdp is not None:
             pure_cdp.stop()
 
+    def _resolve_cdp_staging_path(
+        self,
+        guid: object,
+        staging_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        if not isinstance(guid, str) or not guid:
+            return None
+        if (
+            guid == "."
+            or ".." in guid
+            or "\x00" in guid
+            or "/" in guid
+            or "\\" in guid
+            or ":" in guid
+        ):
+            return None
+        base_dir = staging_dir if staging_dir is not None else self._cdp_download_staging_dir
+        if not isinstance(base_dir, str) or not base_dir:
+            return None
+        try:
+            base_real = os.path.realpath(base_dir)
+            candidate_abs = os.path.join(base_real, guid)
+            if os.path.islink(candidate_abs):
+                return None
+            candidate_real = os.path.realpath(candidate_abs)
+            if (
+                os.path.commonpath([base_real, candidate_real]) != base_real
+                or candidate_real == base_real
+                or os.path.dirname(candidate_real) != base_real
+            ):
+                return None
+            return candidate_real
+        except (ValueError, OSError):
+            return None
+
+    def _submit_cdp_download_task(self, origin_storage, origin_worker, task: WriteTask):
+        with self.recorder.lock:
+            same_worker = self.recorder.persistence_worker is origin_worker
+        if same_worker and origin_worker is not None:
+            return self.recorder.submit_storage_task(task)
+        if origin_worker is not None:
+            return origin_worker.submit(task)
+        if origin_storage is not None and task.required:
+            origin_storage.record_write_failure(
+                f"PersistenceWorker unavailable for task {task.kind}",
+                path=task.kind,
+                required=True,
+            )
+        return SubmitResult(accepted=False, reason="CLOSED")
+
+    def _cancel_cdp_download(self, guid: str, session=None) -> None:
+        target_session = session if session is not None else self._browser_cdp_session
+        if target_session is None:
+            return
+        try:
+            target_session.send("Browser.cancelDownload", {"guid": guid})
+        except Exception as exc:
+            logger.debug("Browser.cancelDownload(%s) failed: %s", guid, exc)
+
+    def _remove_staging_file_safe(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            if os.path.exists(path) and not os.path.islink(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_cdp_byte_count(value: object) -> int:
+        if isinstance(value, bool):
+            return 0
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return 0
+        return parsed if parsed > 0 else 0
+
+    def _enable_cdp_downloads(self, storage=None) -> bool:
+        if (
+            not self._cdp_attached
+            or self.browser_mode == "main_chrome_cdp"
+            or self.browser is None
+            or not getattr(self.cfg, "enable_cdp", True)
+        ):
+            return False
+
+        with self.recorder.lock:
+            if (
+                storage is not None
+                and self.recorder.storage is not None
+                and storage is not self.recorder.storage
+            ):
+                return False
+            target_storage = storage if storage is not None else self.recorder.storage
+            target_worker = self.recorder.persistence_worker
+
+        if target_storage is None:
+            return False
+
+        new_session_fn = getattr(self.browser, "new_browser_cdp_session", None)
+        if not callable(new_session_fn):
+            with self._cdp_downloads_lock:
+                self._cdp_download_capture_active = False
+                self._cdp_download_staging_dir = None
+                self._cdp_download_storage_ref = None
+                self._cdp_download_worker_ref = None
+            logger.warning(
+                "CDP download capture unavailable in main_chrome mode "
+                "(connect_over_cdp no_defaults=True): new_browser_cdp_session missing"
+            )
+            self.apply_capabilities(target_storage)
+            return False
+
+        staging_dir = os.path.join(target_storage.downloads_dir, ".cdp_staging")
+        try:
+            os.makedirs(staging_dir, exist_ok=True)
+            dl_real = os.path.realpath(target_storage.downloads_dir)
+            st_real = os.path.realpath(staging_dir)
+            if (
+                os.path.islink(staging_dir)
+                or os.path.commonpath([dl_real, st_real]) != dl_real
+                or st_real == dl_real
+            ):
+                raise OSError("Unsafe CDP staging directory")
+        except (ValueError, OSError) as exc:
+            with self._cdp_downloads_lock:
+                self._cdp_download_capture_active = False
+                self._cdp_download_staging_dir = None
+                self._cdp_download_storage_ref = None
+                self._cdp_download_worker_ref = None
+            logger.warning(
+                "CDP download capture unavailable in main_chrome mode "
+                "(connect_over_cdp no_defaults=True): staging setup failed: %s",
+                exc,
+            )
+            self.apply_capabilities(target_storage)
+            return False
+
+        try:
+            session = self._browser_cdp_session
+            if session is None:
+                session = new_session_fn()
+                self._browser_cdp_session = session
+            if not self._cdp_download_listeners_attached:
+                session.on("Browser.downloadWillBegin", self._on_cdp_download_will_begin)
+                session.on("Browser.downloadProgress", self._on_cdp_download_progress)
+                self._cdp_download_listeners_attached = True
+            session.send(
+                "Browser.setDownloadBehavior",
+                {
+                    "behavior": "allowAndName",
+                    "downloadPath": staging_dir,
+                    "eventsEnabled": True,
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "Browser.setDownloadBehavior rejected in main_chrome mode "
+                "(connect_over_cdp no_defaults=True): %s",
+                exc,
+            )
+            with self._cdp_downloads_lock:
+                self._cdp_download_capture_active = False
+                self._cdp_download_staging_dir = None
+                self._cdp_download_storage_ref = None
+                self._cdp_download_worker_ref = None
+            try:
+                os.rmdir(staging_dir)
+            except OSError:
+                pass
+            self.apply_capabilities(target_storage)
+            return False
+
+        with self._cdp_downloads_lock:
+            self._cdp_download_capture_active = True
+            self._cdp_download_staging_dir = staging_dir
+            self._cdp_download_storage_ref = target_storage
+            self._cdp_download_worker_ref = target_worker
+        self.apply_capabilities(target_storage)
+        return True
+
+    def _on_cdp_download_will_begin(self, event: dict) -> None:
+        if not isinstance(event, dict) or not self.recorder.can_admit_new():
+            return
+        with self._cdp_downloads_lock:
+            if not self._cdp_download_capture_active:
+                return
+            staging_dir = self._cdp_download_staging_dir
+            bound_storage = self._cdp_download_storage_ref
+            bound_worker = self._cdp_download_worker_ref
+        if bound_storage is None:
+            return
+
+        guid = event.get("guid")
+        staging_path = self._resolve_cdp_staging_path(guid, staging_dir)
+        if staging_path is None:
+            logger.warning("Ignoring CDP downloadWillBegin with unsafe guid: %r", guid)
+            return
+
+        with self.recorder.lock:
+            if self.recorder.storage is not bound_storage:
+                return
+            self.recorder.seq_counter += 1
+            seq = self.recorder.seq_counter
+            self.interaction_counter += 1
+            dl_id = f"dl-{self.interaction_counter:06d}"
+
+        frame_id = str(event.get("frameId") or "unknown")
+        page_id = "unknown"
+        for pid, fids in list(self._page_frame_ids.items()):
+            if frame_id in fids:
+                page_id = pid
+                break
+        if page_id == "unknown":
+            page_id = getattr(self.primary_page, "_page_id", None) or "unknown"
+
+        from models import DownloadRecord
+
+        record = DownloadRecord(
+            download_id=dl_id,
+            sequence=seq,
+            page_id=page_id,
+            frame_id=frame_id,
+            timestamp=datetime.datetime.now().isoformat(),
+            url=str(event.get("url") or ""),
+            suggested_filename=str(event.get("suggestedFilename") or ""),
+            capture_mode="main_chrome",
+        )
+
+        with self._cdp_downloads_lock:
+            self._cdp_downloads_inflight[guid] = {
+                "record": record,
+                "origin_storage": bound_storage,
+                "origin_worker": bound_worker,
+                "seq": seq,
+                "page_id": page_id,
+                "staging_dir": staging_dir,
+                "staging_path": staging_path,
+                "cancelled_reason": None,
+                "finalized": False,
+            }
+
+    def _on_cdp_download_progress(self, event: dict) -> None:
+        if not isinstance(event, dict):
+            return
+        guid = event.get("guid")
+        state = str(event.get("state") or "")
+
+        with self._cdp_downloads_lock:
+            entry = self._cdp_downloads_inflight.get(guid)
+            if entry is None or entry["finalized"]:
+                return
+
+        staging_path = self._resolve_cdp_staging_path(guid, entry["staging_dir"])
+        if staging_path is None:
+            with self._cdp_downloads_lock:
+                entry["finalized"] = True
+                self._cdp_downloads_inflight.pop(guid, None)
+            logger.warning("Ignoring CDP downloadProgress with unsafe guid: %r", guid)
+            return
+
+        total_bytes = self._parse_cdp_byte_count(event.get("totalBytes"))
+        received_bytes = self._parse_cdp_byte_count(event.get("receivedBytes"))
+        record = entry["record"]
+        origin_storage = entry["origin_storage"]
+        origin_worker = entry["origin_worker"]
+
+        max_size = self.cfg.max_resource_size
+        if total_bytes > max_size or received_bytes > max_size:
+            with self._cdp_downloads_lock:
+                if entry["finalized"]:
+                    return
+                entry["cancelled_reason"] = "SKIPPED_TOO_LARGE"
+                entry["finalized"] = True
+                self._cdp_downloads_inflight.pop(guid, None)
+            self._cancel_cdp_download(guid)
+            self._remove_staging_file_safe(staging_path)
+            observed_size = max(total_bytes, received_bytes)
+            record.success = False
+            record.path = None
+            record.size = observed_size
+            record.sha256 = None
+            record.status = "SKIPPED_TOO_LARGE"
+            record.truncated = True
+            record.error = f"exceeded max_resource_size ({observed_size} > {max_size})"
+            self._submit_cdp_download_task(
+                origin_storage,
+                origin_worker,
+                WriteTask(
+                    kind="download",
+                    payload=record,
+                    estimated_bytes=512,
+                    required=True,
+                    seq=entry["seq"],
+                ),
+            )
+            return
+
+        if state == "completed":
+            with self._cdp_downloads_lock:
+                if entry["finalized"]:
+                    return
+                entry["finalized"] = True
+                self._cdp_downloads_inflight.pop(guid, None)
+
+            if not os.path.isfile(staging_path) or os.path.islink(staging_path):
+                record.success = False
+                record.path = None
+                record.size = 0
+                record.sha256 = None
+                record.status = "FAILED"
+                record.error = "CDP download file missing in staging directory"
+                self._submit_cdp_download_task(
+                    origin_storage,
+                    origin_worker,
+                    WriteTask(
+                        kind="download",
+                        payload=record,
+                        estimated_bytes=512,
+                        required=True,
+                        seq=entry["seq"],
+                    ),
+                )
+                return
+
+            try:
+                actual_size = os.path.getsize(staging_path)
+            except OSError as exc:
+                self._remove_staging_file_safe(staging_path)
+                record.success = False
+                record.path = None
+                record.size = 0
+                record.sha256 = None
+                record.status = "FAILED"
+                record.error = f"Failed to stat CDP staging download: {exc}"
+                self._submit_cdp_download_task(
+                    origin_storage,
+                    origin_worker,
+                    WriteTask(
+                        kind="download",
+                        payload=record,
+                        estimated_bytes=512,
+                        required=True,
+                        seq=entry["seq"],
+                    ),
+                )
+                return
+
+            if actual_size > max_size:
+                self._remove_staging_file_safe(staging_path)
+                record.success = False
+                record.path = None
+                record.size = actual_size
+                record.sha256 = None
+                record.status = "SKIPPED_TOO_LARGE"
+                record.truncated = True
+                record.error = f"exceeded max_resource_size ({actual_size} > {max_size})"
+                self._submit_cdp_download_task(
+                    origin_storage,
+                    origin_worker,
+                    WriteTask(
+                        kind="download",
+                        payload=record,
+                        estimated_bytes=512,
+                        required=True,
+                        seq=entry["seq"],
+                    ),
+                )
+                return
+
+            rel_path = origin_storage.predict_download_path(
+                record.download_id,
+                record.suggested_filename,
+                record.url,
+            )
+            final_abs = os.path.join(origin_storage.capture_dir, *rel_path.split("/"))
+            temp_abs = final_abs + ".tmp"
+            try:
+                os.replace(staging_path, temp_abs)
+            except OSError as exc:
+                self._remove_staging_file_safe(staging_path)
+                self._remove_staging_file_safe(temp_abs)
+                record.success = False
+                record.path = None
+                record.size = 0
+                record.sha256 = None
+                record.status = "FAILED"
+                record.error = f"Failed to move CDP staging download: {exc}"
+                self._submit_cdp_download_task(
+                    origin_storage,
+                    origin_worker,
+                    WriteTask(
+                        kind="download",
+                        payload=record,
+                        estimated_bytes=512,
+                        required=True,
+                        seq=entry["seq"],
+                    ),
+                )
+                return
+
+            res = self._submit_cdp_download_task(
+                origin_storage,
+                origin_worker,
+                WriteTask(
+                    kind="download_finalize",
+                    payload=(record, temp_abs, rel_path),
+                    estimated_bytes=512,
+                    required=True,
+                    seq=entry["seq"],
+                ),
+            )
+            if not res.accepted:
+                self._remove_staging_file_safe(temp_abs)
+                logger.warning(
+                    "CDP download_finalize rejected for %s (reason=%s); removed temp file",
+                    record.download_id,
+                    res.reason,
+                )
+                if res.reason not in ("CLOSED", "WORKER_CRASHED"):
+                    record.success = False
+                    record.path = None
+                    record.size = 0
+                    record.sha256 = None
+                    record.status = "FAILED"
+                    record.error = f"download_finalize rejected: {res.reason}"
+                    self._submit_cdp_download_task(
+                        origin_storage,
+                        origin_worker,
+                        WriteTask(
+                            kind="download",
+                            payload=record,
+                            estimated_bytes=512,
+                            required=True,
+                            seq=entry["seq"],
+                        ),
+                    )
+            return
+
+        if state == "canceled":
+            with self._cdp_downloads_lock:
+                if entry["finalized"]:
+                    return
+                entry["finalized"] = True
+                self._cdp_downloads_inflight.pop(guid, None)
+            self._remove_staging_file_safe(staging_path)
+            record.success = False
+            record.path = None
+            record.size = received_bytes
+            record.sha256 = None
+            record.status = "CANCELLED"
+            record.error = "Download cancelled"
+            self._submit_cdp_download_task(
+                origin_storage,
+                origin_worker,
+                WriteTask(
+                    kind="download",
+                    payload=record,
+                    estimated_bytes=512,
+                    required=True,
+                    seq=entry["seq"],
+                ),
+            )
+
+    def _disable_cdp_downloads(self) -> None:
+        with self._cdp_downloads_lock:
+            inflight = list(self._cdp_downloads_inflight.items())
+            self._cdp_downloads_inflight.clear()
+            session = self._browser_cdp_session
+            staging_dir = self._cdp_download_staging_dir
+            was_active = self._cdp_download_capture_active
+            self._cdp_download_capture_active = False
+            self._cdp_download_staging_dir = None
+            self._cdp_download_storage_ref = None
+            self._cdp_download_worker_ref = None
+            self._browser_cdp_session = None
+            self._cdp_download_listeners_attached = False
+
+        for guid, entry in inflight:
+            if entry["finalized"]:
+                continue
+            entry["finalized"] = True
+            self._cancel_cdp_download(guid, session=session)
+            self._remove_staging_file_safe(entry["staging_path"])
+            record = entry["record"]
+            record.success = False
+            record.path = None
+            record.size = 0
+            record.sha256 = None
+            record.status = "CANCELLED"
+            record.error = "Download cancelled on recording stop"
+            self._submit_cdp_download_task(
+                entry["origin_storage"],
+                entry["origin_worker"],
+                WriteTask(
+                    kind="download",
+                    payload=record,
+                    estimated_bytes=512,
+                    required=True,
+                    seq=entry["seq"],
+                ),
+            )
+
+        if session is not None:
+            if was_active:
+                try:
+                    session.send("Browser.setDownloadBehavior", {"behavior": "default"})
+                except Exception as exc:
+                    logger.debug("Browser.setDownloadBehavior(default) failed: %s", exc)
+            for ev_name, handler in (
+                ("Browser.downloadWillBegin", self._on_cdp_download_will_begin),
+                ("Browser.downloadProgress", self._on_cdp_download_progress),
+            ):
+                for method_name in ("remove_listener", "off"):
+                    fn = getattr(session, method_name, None)
+                    if callable(fn):
+                        try:
+                            fn(ev_name, handler)
+                        except Exception:
+                            pass
+                        break
+            detach_fn = getattr(session, "detach", None)
+            if callable(detach_fn):
+                try:
+                    detach_fn()
+                except Exception as exc:
+                    logger.debug("Browser CDP session detach failed: %s", exc)
+
+        if staging_dir and os.path.isdir(staging_dir) and not os.path.islink(staging_dir):
+            try:
+                for name in os.listdir(staging_dir):
+                    entry_path = self._resolve_cdp_staging_path(name, staging_dir)
+                    if entry_path is not None and os.path.isfile(entry_path) and not os.path.islink(entry_path):
+                        try:
+                            os.remove(entry_path)
+                        except OSError:
+                            pass
+                os.rmdir(staging_dir)
+            except OSError:
+                pass
+
     def _on_download(self, page_id, download):
         if not self.recorder.can_admit_new():
             return
@@ -3428,6 +4009,8 @@ class BrowserManager(threading.Thread):
         )
 
         if self._cdp_attached:
+            if self._cdp_download_capture_active:
+                return
             record.success = False
             record.path = None
             record.size = 0
