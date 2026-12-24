@@ -18,6 +18,7 @@ from typing import Any, Deque, Dict, Optional, Tuple
 
 from config import AppConfig, config
 from models import BodyStatus, ResourceRecord
+from resource_classifier import _sanitize_extension
 from storage import StorageManager
 
 logger = logging.getLogger(__name__)
@@ -426,13 +427,14 @@ class PersistenceWorker:
                 self._staged_resources[seq] = (None, BodyStatus.FAILED_WRITE.value)
                 raise
             if res.ok:
-                saved_ext = os.path.splitext(res.path)[1] or ".bin"
+                fallback_ext = os.path.splitext(res.path)[1] or ".bin"
+                record_ext = _sanitize_extension(ext) or fallback_ext
                 rec = ResourceRecord(
                     file_path=res.path,
                     size=res.bytes_written,
                     sha256=res.sha256 or "",
                     mime_type=mime_type or "application/octet-stream",
-                    extension=saved_ext,
+                    extension=record_ext,
                 )
                 self._staged_resources[seq] = (rec, BodyStatus.SAVED.value)
             elif not res.required:

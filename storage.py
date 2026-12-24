@@ -881,6 +881,45 @@ class StorageManager:
         rel_path = f"{safe_subdir}/{safe_name}"
         dir_path = os.path.join(self.capture_dir, safe_subdir)
         filepath = os.path.join(dir_path, safe_name)
+        dedup_enabled = bool(self.cfg.enable_dedup) and (safe_subdir in _DEDUP_STREAM_SUBDIRS)
+        if dedup_enabled:
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            with self.lock:
+                dedup_map = self._dedup_stream_artifacts.setdefault(safe_subdir, {})
+                hit_rel = self._resolve_dedup_hit(dedup_map, digest, len(raw_bytes))
+                if hit_rel is not None:
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=hit_rel,
+                            required=required,
+                            bytes_written=len(raw_bytes),
+                            sha256=digest,
+                        )
+                    )
+                try:
+                    os.makedirs(dir_path, exist_ok=True)
+                    total_bytes, written_digest = _write_bytes_atomic_chunked(filepath, raw_bytes)
+                    dedup_map[digest] = rel_path
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=rel_path,
+                            required=required,
+                            bytes_written=total_bytes,
+                            sha256=written_digest,
+                        )
+                    )
+                except Exception as e:
+                    logger.error(f"Stream artifact write error ({rel_path}): {e}")
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=False,
+                            path=rel_path,
+                            error=f"Stream artifact write error ({rel_path}): {e}",
+                            required=required,
+                        )
+                    )
         with self.lock:
             try:
                 os.makedirs(dir_path, exist_ok=True)
