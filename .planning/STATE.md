@@ -2,36 +2,36 @@
 gsd_state_version: "1.0"
 milestone: v3.0
 milestone_name: Operator UX, Deduplication, Replay & Media
-current_phase: 17
 status: completed
 stopped_at: Phase 17 complete — all phases complete
-last_updated: "2026-12-24T18:56:16.797Z"
+last_updated: "2026-12-24T19:00:20.637Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 17 complete
-state_head: c064bfe859bc86c943dbe326961919e1c6ee1b47
+last_activity_desc: Milestone v3.0 completed and archived
+state_head: eb3b0667e4220825fde989a68418aa41083b7fd5
 progress:
   total_phases: 6
   completed_phases: 6
   total_plans: 9
   completed_plans: 9
   percent: 100
+current_phase: 17
 ---
 
 # Project State
 
 ## Project Reference
 
-See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
+See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 17 — \main_chrome\ Download Capture via CDP
+**Current focus:** Planning next milestone (run `/gsd-new-milestone`)
 
 ## Current Position
 
-Phase: 17
-Plan: Not started
-Status: All phases complete
-Last activity: 2026-12-25 — Phase 17 complete
+Phase: Milestone v3.0 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-25 — Milestone v3.0 completed and archived
 
 ## Accumulated Context
 
@@ -48,3 +48,7 @@ Last activity: 2026-12-25 — Phase 17 complete
 Last session: 2026-12-24T18:34:25.906Z
 Stopped at: Phase 17 complete — all phases complete
 Resume file: .planning/phases/17-main-chrome-download-capture-via-cdp/17-CONTEXT.md
+
+## Operator Next Steps
+
+- Start the next milestone with /gsd-new-milestone

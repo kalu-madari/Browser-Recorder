@@ -1,5 +1,22 @@
 # Milestones
 
+## v3.0 Operator UX, Deduplication, Replay & Media (Shipped: 2026-12-25)
+
+**Phases completed:** 6 phases (Phases 12–17), 9 plans, 19/19 requirements verified
+**Test suite:** 558 passed (`pytest -c pytest-recorder.ini -q`, exit 0; +72 tests over v2.0 baseline)
+**Git range:** `v2.0..eb3b066` (47 commits, 64 files changed, +11,149 / -174)
+**Closeout note:** Override closeout — Phases 12, 13, 17 show `passed` in `init.manager`; Phases 14, 15, 16 individually passed when shipped (`14-VERIFICATION.md`, `15-VERIFICATION.md`, `16-VERIFICATION.md`) and became fingerprint-`stale` solely because later phases updated shared covered files (`test_config_honesty.py`, `replay/session.py`, `browser_manager.py`). Full suite green at 558/558.
+
+**Key accomplishments:**
+- **Phase 12 (`CLI-01..03`, `DOC-05`)**: Added pre-drain `snapshot_final_state()` (`web_storage`, `indexeddb`, `cache_storage`, `timing`, final `cookies` diff) strictly before `begin_drain()`, exposed all v2.0 flags + `--no-*` toggles + stdout-pure `--export-har` in `record_cli.py`, and synced `README.md` / `SKILL.md` to `schema_version: 3`.
+- **Phase 13 (`GUI-01..03`)**: Added compact v2.0 capture controls + `Options…` modal (non-mutating `dataclasses.replace(self.cfg, ...)`), lock-free `BrowserManager.get_stream_counters()` with distinct `cache_storage` tracking, live Tk counter line, and background daemon-thread **Export HAR…** in `gui.py`.
+- **Phase 14 (`DED-01..03`)**: Added config-only `AppConfig.enable_dedup: bool = True`, SHA-256 content-addressed deduplication for `resources/` (incl. 0-byte bodies) and isolated per-subdir `screenshots/` + `screencast/` (with `os.path.islink`/canonical containment + missing-file recovery), `ResourceRecord.extension` preservation in `persistence_worker.py`, and flat `dedup_hits` / `dedup_bytes_saved` in `session.json["runtime_metrics"]`.
+- **Phase 15 (`RPL-08..11`)**: Added opt-in Strict Mock Mode replay flags `--seed-storage`, `--replay-sse`, and `--replay-dialogs` (`replay/state.py`, `replay/network.py`, `replay/session.py`, `replay_cli.py`) with real `localStorage`/`sessionStorage` schema seeding, CRLF-safe W3C SSE synthesis, deterministic `(type, message)` dialog matching, strict `UnsupportedReplayFeature` honesty, and real-Chromium `tcp_connections == 0` tests.
+- **Phase 16 (`SCR-01..03`)**: Added 6 screencast `AppConfig` fields + `record_cli.py` flags, CDP `Page.startScreencast`/`Page.stopScreencast` with immediate `Page.screencastFrameAck`, logical byte/frame caps with single `truncated=True` marker, Phase 14 dedup reuse, observational `ReplayWarning` classification, and optional `ffmpeg`-on-PATH exporter (`screencast_exporter.py` + `export_screencast_cli.py`).
+- **Phase 17 (`DWN-01..02`)**: Added browser-level CDP download capture in `main_chrome` mode (`Browser.setDownloadBehavior(behavior="allowAndName", downloadPath=.cdp_staging, eventsEnabled=True)`), `IDLE` pre-Start deferral, GUID canonical containment, in-flight `max_resource_size` cancellation (`SKIPPED_TOO_LARGE`), Stop cancellation (`CANCELLED`) + `behavior="default"` restore, dynamic `capabilities["downloads"]` (`"supported_cdp_behavior"` vs `"unsupported_main_chrome_no_defaults"`), and isolated temp Chromium `connect_over_cdp()` test.
+
+---
+
 ## v2.0 Full-Fidelity Browser Capture (Shipped: 2026-12-24)
 
 **Phases completed:** 6 phases (Phases 6–11), 12 plans, 26/26 requirements verified

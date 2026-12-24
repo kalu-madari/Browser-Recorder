@@ -1,5 +1,29 @@
 # Retrospective: Browser Recorder
 
+## Milestone: v3.0 — Operator UX, Deduplication, Replay & Media
+
+**Shipped:** 2026-12-25
+**Phases:** 6 (Phases 12–17) | **Plans:** 9 | **Requirements:** 19/19
+**Test Suite:** 558 passed (`pytest -c pytest-recorder.ini -q`, exit 0)
+
+### What Was Built
+- Phase 12: Pre-drain `snapshot_final_state()`, full v2.0 `record_cli.py` flags + stdout-pure `--export-har`, and `README.md` / `SKILL.md` synced to `schema_version: 3`.
+- Phase 13: Compact GUI v2.0 capture controls + `Options…` modal, lock-free live v2.0 stream counters (`get_stream_counters()`), and background **Export HAR…** in `gui.py`.
+- Phase 14: `AppConfig.enable_dedup`, SHA-256 content-addressed deduplication for `resources/`, `screenshots/`, and `screencast/` with missing-file/symlink safety, `ResourceRecord.extension` preservation, and `dedup_hits` / `dedup_bytes_saved` in `session.json["runtime_metrics"]`.
+- Phase 15: Opt-in Strict Mock Mode replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs` via `replay/state.py`), honest `UnsupportedReplayFeature` reporting, and real-Chromium `tcp_connections == 0` tests.
+- Phase 16: Bounded CDP `Page.startScreencast` recording (immediate ACK, logical caps, single `truncated=True` marker, Phase 14 dedup reuse, observational `ReplayWarning`) and optional `ffmpeg`-on-PATH video exporter (`screencast_exporter.py` + `export_screencast_cli.py`).
+- Phase 17: Browser-level CDP `Browser.setDownloadBehavior` download capture in `main_chrome` mode (`.cdp_staging`, `IDLE` pre-Start deferral, GUID containment, in-flight size cap cancel, Stop cleanup + `behavior="default"` restore, dynamic capability truth) verified against isolated temp Chromium.
+
+### What Worked
+- Plan-checker caught real high-impact bugs **before** execution: Phase 15's `localStorage`/`sessionStorage` producer schema mismatch + duplicate `page.on("dialog")` registration, Phase 16's duplicate `T-16-SC` threat ID, and Phase 17's pre-Start `IDLE` download hijack!
+- Probing isolated Chromium during Phase 17 planning surfaced the real `test_download_main_chrome_cdp_honesty` contract change cleanly before writing code.
+- Rule 1 executor fixes (`DialogReplayer` `dialog_message=` kwarg collision in Phase 15; early `_handle_download()` return before ID allocation in Phase 17) kept code minimal and tests truthful.
+
+### Key Lessons
+- Always verify producer JSON schemas against live probe files (e.g., `storage_probes.py`), never memory or CONTEXT prose.
+- Cross-phase edits to shared files (`test_config_honesty.py`, `replay/session.py`, `browser_manager.py`) naturally mark earlier phase verification fingerprints `stale` — run a full suite pass (558/558) at milestone close to validate the integrated tree.
+- In `main_chrome` mode, browser-level CDP `setDownloadBehavior` must be deferred until recording starts (`can_admit_new()`) so pre-Start user downloads are never redirected or deleted.
+
 ## Milestone: v2.0 — Full-Fidelity Browser Capture
 
 **Shipped:** 2026-12-24
@@ -31,3 +55,4 @@
 |-----------|--------|-------|-------|-----------|
 | v1.0 Audit Remediation | 5 | 16 | 424 | Passed |
 | v2.0 Full-Fidelity Browser Capture | 6 | 12 | 486 | Passed (`51628422719`) |
+| v3.0 Operator UX, Deduplication, Replay & Media | 6 | 9 | 558 | Local green (558/558; not yet pushed) |

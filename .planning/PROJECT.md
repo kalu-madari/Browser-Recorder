@@ -8,17 +8,17 @@ Browser Recorder is a Python 3.10+ / Playwright desktop (Tkinter GUI) and headle
 
 Recording and replay must be **truthful and strictly bounded**: records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
 
-## Current Milestone: v3.0 Operator UX, Deduplication, Replay & Media
+## Current State
 
-**Goal:** Expose every v2.0 capture capability through `record_cli.py`, `gui.py`, and updated docs (`README.md`, `SKILL.md`), fix Stop-time final snapshot ordering, add SHA-256 content-addressed deduplication, expand offline replay (storage/cookie seeding, SSE, dialogs), add bounded CDP screencast recording, and support CDP-based downloads in `main_chrome` mode with honest fallback.
+**Shipped:** **v3.0 Operator UX, Deduplication, Replay & Media** (2026-12-25) — 6 phases (12–17), 9/9 plans, 19/19 requirements, **558/558 tests passing** (`pytest -c pytest-recorder.ini -q`).
 
-**Target features:**
-- Stop-time snapshot hook before `begin_drain()`, full v2.0 CLI flags + `--export-har`, and updated v3 docs (`README.md`, `SKILL.md`)
-- GUI v2.0 capture settings, non-blocking live stream counters, and one-click **Export HAR…**
-- Content-addressed SHA-256 deduplication for `resources/`, `screenshots/`, and `screencast/`
-- Opt-in replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs`) keeping strict offline isolation
-- Bounded CDP `Page.startScreencast` frame recording + optional `ffmpeg` muxing
-- CDP `Browser.setDownloadBehavior` downloads in `main_chrome` mode with honest fallback
+Previous milestones:
+- **v2.0 Full-Fidelity Browser Capture** (2026-12-24) — Phases 6–11, 12/12 plans, 26/26 requirements, 486/486 tests green (CI `51628422719`).
+- **v1.0 Audit Remediation** — Phases 1–5, 16/16 plans, 37 audited findings, 424/424 tests green.
+
+## Next Milestone Goals
+
+Run `/gsd-new-milestone` to define the next milestone (candidate backlog: GUI toggles for `enable_dedup` & screencast, `request_bodies/` & `websocket/` & `indexeddb/` dedup, `README.md`/`SKILL.md` sync for v3.0 flags, chronological `cookies.jsonl`/`web_storage.jsonl` diff replay, `config.py` docstring refresh).
 
 ## Requirements
 
@@ -41,15 +41,16 @@ Recording and replay must be **truthful and strictly bounded**: records exist on
 - ✓ **STO-01..05**: `localStorage`/`sessionStorage` hooks & snapshots, bounded `IndexedDB` `"stream_artifact"` snapshots (`25 MB` cap, safe binary summaries), `Cache Storage` metadata snapshots, and `1.5 s` live cookie jar diff polling (`recorded_hosts` filtered in `main_chrome`) — v2.0 (Phase 9)
 - ✓ **STR-01..04**: SSE capture (`Network.eventSourceMessageReceived` with HTTP sequence correlation), Web/Service/Shared Worker tracking (`page.on("worker")` + `Target.setAutoAttach`), `window.postMessage` & `BroadcastChannel` hooks, and `RTCPeerConnection` / `RTCDataChannel` signaling metadata — v2.0 (Phase 10)
 - ✓ **VIS-01..04**: Configurable bounded viewport screenshots (`screenshot_mode`), standalone HAR 1.2 exporter CLI (`har_exporter.py` + `export_har_cli.py`), Navigation/Resource Timing waterfalls (`timing.jsonl`), session `environment` metadata, and CDP TLS `securityDetails` — v2.0 (Phase 11)
+- ✓ **CLI-01..03 & DOC-05**: Pre-drain `snapshot_final_state()` before `begin_drain()`, full v2.0 `record_cli.py` flags + `--export-har`, and `README.md` / `SKILL.md` synced to `schema_version: 3` — v3.0 (Phase 12)
+- ✓ **GUI-01..03**: Compact v2.0 capture controls + `Options…` modal (non-mutating `self.cfg`), lock-free `get_stream_counters()` live counter line, and background **Export HAR…** in `gui.py` — v3.0 (Phase 13)
+- ✓ **DED-01..03**: Config-only `AppConfig.enable_dedup`, SHA-256 dedup for `resources/` (incl. 0-byte bodies) and isolated per-subdir `screenshots/` + `screencast/` (missing-file recovery + symlink safety), `ResourceRecord.extension` preservation, and `dedup_hits` / `dedup_bytes_saved` in `session.json["runtime_metrics"]` — v3.0 (Phase 14)
+- ✓ **RPL-08..11**: Opt-in Strict Mock Mode replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs` in `replay/state.py`, `replay/network.py`, `replay/session.py`, `replay_cli.py`) with strict `UnsupportedReplayFeature` honesty and `tcp_connections == 0` verified in real Chromium — v3.0 (Phase 15)
+- ✓ **SCR-01..03**: Bounded CDP `Page.startScreencast` recording (6 `AppConfig` fields, `record_cli.py` flags, immediate `Page.screencastFrameAck`, logical caps + single `truncated=True` marker, Phase 14 dedup reuse, `ReplayWarning`) + optional `ffmpeg`-on-PATH exporter (`screencast_exporter.py` + `export_screencast_cli.py`) — v3.0 (Phase 16)
+- ✓ **DWN-01..02**: Browser-level CDP `Browser.setDownloadBehavior` download capture in `main_chrome` mode (`.cdp_staging`, `IDLE` pre-Start deferral, GUID canonical containment, in-flight `max_resource_size` cancel, Stop cleanup + `behavior="default"` restore, dynamic `capabilities["downloads"]`) verified against isolated temp Chromium — v3.0 (Phase 17)
 
 ### Active
 
-- [ ] Stop-time final snapshots (`web_storage`, `indexeddb`, `cache_storage`, `timing`, `cookies` diff) before `begin_drain()`, full v2.0 `record_cli.py` flags + `--export-har`, and updated `README.md` / `SKILL.md` (`schema_version: 3`)
-- [ ] `gui.py` v2.0 capture settings, non-blocking live stream counters, and background **Export HAR…**
-- [ ] Content-addressed SHA-256 deduplication (`enable_dedup`) for `resources/`, `screenshots/`, and `screencast/`
-- [ ] Opt-in replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs`) in `ReplaySession` / `replay_cli.py`
-- [ ] Bounded CDP `Page.startScreencast` recording (`screencast/` + `screencast.jsonl`) + optional `ffmpeg` muxing
-- [ ] CDP `Browser.setDownloadBehavior` downloads in `main_chrome` mode with honest fallback capability flag
+*(No active milestone — run `/gsd-new-milestone` to define next requirements.)*
 
 ### Out of Scope
 
@@ -61,7 +62,7 @@ Recording and replay must be **truthful and strictly bounded**: records exist on
 
 ## Context
 
-- **Codebase state:** `main` is clean and green on CI (`ef5da90`, run `51628422719`). Both v1.0 (Phases 1–5, 37 findings) and v2.0 (Phases 6–11, 26 requirements) are shipped and verified by `pytest -c pytest-recorder.ini` (**486 tests** passing on Windows Python `3.10` and `3.12`).
+- **Codebase state:** `main` has shipped **v1.0**, **v2.0**, and **v3.0** (17 phases, 37 plans, **558 tests passing** locally on Windows Python `3.12.10`). Note: commits since `ef5da90` (v2.0 archive + v3.0 Phases 12–17 + tags `v2.0` / `v3.0`) are local and awaiting push if desired.
 - **Environment:** Windows (`win32`) primary observed OS, Python `3.12.10` local (`requires-python >= 3.10`), Playwright `1.65.2` locked, Tkinter stdlib GUI, GitHub Actions Windows CI (`.github/workflows/ci.yml`), `gh` CLI `2.108.0` installed.
 - **Architecture baseline:** Bounded single-consumer `PersistenceWorker`, `CaptureState` lifecycle (`IDLE -> RECORDING -> DRAINING -> SEALED`), `schema_version: 2`, separated `control_queue` / `ui_event_queue` / `command_queue`, and strict offline `ReplaySession`.
 - **v2.0 origin:** Direct codebase audit of `browser_manager.py`, `storage.py`, `models.py`, and `config.py` identified 5 categories of missing capture capabilities in default Playwright + CDP modes.
@@ -105,4 +106,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-24 after starting v3.0 milestone*
+*Last updated: 2026-12-25 after completing v3.0 milestone*
