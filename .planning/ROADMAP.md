@@ -101,7 +101,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `export_har_cli.py` converts any v1/v2/v3 capture directory into valid HAR 1.2 JSON (verified structurally against HAR 1.2 required fields) without mutating the source capture.
   3. `timing.jsonl` captures Navigation Timing and Resource Timing waterfall metrics (DNS, connect, TLS, TTFB, download, DOMContentLoaded, load).
   4. `session.json` records `viewport`, `devicePixelRatio`, `userAgent`, `locale`, and `timezone`, and HTTPS response records include CDP TLS `securityDetails`.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 11-01-PLAN.md — Bounded screenshots, Navigation/Resource Timing waterfalls, env metadata & TLS `securityDetails` (`VIS-01`, `VIS-03`, `VIS-04`)
+- [ ] 11-02-PLAN.md — Standalone HAR 1.2 exporter module & CLI (`VIS-02`)
 
 ## Progress
 
