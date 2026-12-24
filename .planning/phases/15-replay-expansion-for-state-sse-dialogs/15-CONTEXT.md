@@ -79,7 +79,7 @@ Add three opt-in Strict Mock Mode replay flags on `replay_cli.py` and `ReplaySes
 ### Established Patterns
 - All `replay/` code is single-threaded and uses structured exceptions from `replay/errors.py`.
 - `ReplaySession._load_recording()` checks `_BEHAVIORAL_V2_STREAMS` and emits `UnsupportedReplayFeature` when count > 0; with opt-in flags, deferral of those entries until post-navigation/shutdown lets us report exact unconsumed/uncorrelated counts honestly (`D-14`..`D-16`).
-- `browser_manager.py` emits `web_storage.jsonl` snapshots with `kind == "snapshot"`, `origin`, `storages: {"local": {...}, "session": {...}}`, `truncated`.
+- `browser_manager.py` / `storage_probes.py` emits `web_storage.jsonl` snapshots with `kind == "snapshot"`, `origin`, `storages: {"localStorage": {...}, "sessionStorage": {...}}`, `truncated` (either storage key may be omitted when empty).
 - `browser_manager.py` emits `dialogs.jsonl` rows with `type`, `message`, `default_prompt`, `action` (`"accepted"` / `"dismissed"` / `"error"` / `"unknown_open_at_close"`), `user_input`.
 - `browser_manager.py` emits `sse.jsonl` rows with `transaction_sequence` (nullable int), `event_name`, `sse_event_id`, `data`, `truncated`.
 
