@@ -53,7 +53,8 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   1. Operators can configure `screenshot_mode`, `screenshot_format`, `dialog_policy`, and v2.0 capture toggles before Start.
   2. Live v2.0 event counters update smoothly on the Tk main thread without lock contention or queue growth.
   3. **Export HAR…** runs in a background thread and reports success/error cleanly.
-**Plans**: TBD
+**Plans**: 1 plan
+- [ ] 13-01-PLAN.md — `get_stream_counters()`, compact GUI controls + `Options…` modal, live counter line, and background **Export HAR…** (`GUI-01`..`GUI-03`)
 
 ### Phase 14: Content-Addressed Deduplication
 **Goal**: Shrink capture directories transparently by deduplicating identical response bodies, screenshots, and screencast frames by SHA-256.
