@@ -62,7 +62,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. `console.jsonl` records uncaught `pageerror` exceptions and unhandled promise rejections with message and stack trace.
   3. `dialogs.jsonl` records `alert`, `confirm`, `prompt`, and `beforeunload` events (type, message, default value, action) without deadlocking Playwright or breaking user interaction.
   4. Renderer `crash` events, `filechooser` metadata (file names/sizes), and popup/new-tab `opener_page_id` links are captured and verified against local test pages.
-**Plans**: TBD
+**Plans**: 2 plans
+- [ ] 08-01-PLAN.md — Console, `pageerror`, renderer `crash`, bounded arg serialization & auto dialog handling (`EVT-01`..`EVT-03`)
+- [ ] 08-02-PLAN.md — Popup `opener_page_id` links & non-blocking `filechooser` tracking (`EVT-04`)
 
 ### Phase 9: Client-Side Storage & Live State
 **Goal**: Capture full browser-side persistence state — not just end-of-session cookies — with bounded snapshots and live mutation timelines.
