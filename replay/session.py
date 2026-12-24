@@ -44,6 +44,7 @@ from replay.pages import PageManager
 from replay.state import (
     build_storage_init_script,
     normalize_cookie_for_playwright,
+    partition_sse_events,
     select_earliest_storage_snapshots,
 )
 
@@ -249,6 +250,18 @@ class ReplaySession:
         # Note: capabilities["workers"] == "supported" without recorded workers.jsonl rows
         # does NOT fail replay (avoids false positives when a page created zero workers).
         for label, filename in _BEHAVIORAL_V2_STREAMS:
+            if filename == "sse.jsonl" and self.replay_sse:
+                self._sse_by_seq, self._uncorrelated_sse_count = partition_sse_events(
+                    self.loader.iter_optional_jsonl(filename, label=label)
+                )
+                logger.info(
+                    "Loaded %d correlated SSE sequence(s), %d uncorrelated row(s) from %s",
+                    len(self._sse_by_seq),
+                    self._uncorrelated_sse_count,
+                    filename,
+                )
+                continue
+
             if filename == "web_storage.jsonl" and self.seed_storage:
                 snapshots, truncated_origins, total_rows = (
                     select_earliest_storage_snapshots(
@@ -332,6 +345,8 @@ class ReplaySession:
             on_mismatch=self._on_mismatch,
             strict=self.strict,
             coordinator=self.coordinator,
+            sse_events=self._sse_by_seq if self.replay_sse else None,
+            on_warning=self._warn,
         )
 
         self._context.on(

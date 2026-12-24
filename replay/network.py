@@ -37,11 +37,13 @@ from replay.errors import (
     MissingResponseBody,
     ReplayFatal,
     ReplaySequenceMismatch,
+    ReplayWarning,
     ResponseMismatch,
     UnexpectedRequest,
 )
 from replay.loader import RecordingLoader
 from replay.matcher import RequestMatcher
+from replay.state import synthesize_sse_body
 
 if TYPE_CHECKING:
     from replay.coordinator import SequenceCoordinator
@@ -114,6 +116,10 @@ class NetworkInterceptor:
                   WARNING: non-strict mode should only be used for debugging.
     coordinator:  Optional SequenceCoordinator notified strictly after confirmed
                   route.fulfill() / route.abort() dispatch.
+    sse_events:   Optional mapping of integer transaction_sequence -> list of
+                  recorded sse.jsonl event dicts for opt-in SSE synthesis.
+    on_warning:   Optional callable invoked with a ReplayWarning (e.g. when a
+                  fulfilled SSE event stream contains truncated=True rows).
     """
 
     def __init__(
@@ -124,6 +130,8 @@ class NetworkInterceptor:
         on_mismatch: Callable[[ReplayFatal], None],
         strict: bool = True,
         coordinator: Optional["SequenceCoordinator"] = None,
+        sse_events: Optional[dict[int, list[dict]]] = None,
+        on_warning: Optional[Callable[[ReplayWarning], None]] = None,
     ):
         self.loader = loader
         self.matcher = matcher
@@ -131,6 +139,11 @@ class NetworkInterceptor:
         self.on_mismatch = on_mismatch
         self.strict = strict
         self.coordinator = coordinator
+        self._sse_events: dict[int, list[dict]] = (
+            dict(sse_events) if sse_events else {}
+        )
+        self._on_warning = on_warning
+        self._consumed_sse_seqs: set[int] = set()
         self._fulfilled: List[int] = []   # matched sequence numbers (audit trail)
         self._aborted: List[int] = []     # aborted sequence numbers
 
@@ -235,6 +248,75 @@ class NetworkInterceptor:
         """Fulfill a route with the recorded response, then commit & notify."""
         seq = txn.get("sequence", -1)
         status = txn.get("status")
+
+        # Evaluate correlated SSE synthesis strictly by transaction_sequence
+        # BEFORE _validate_status(status) so valid-2xx-else-200 fallback works
+        # even when a recorded SSE transaction has status=None or non-100..599.
+        sse_rows = (
+            self._sse_events.get(seq)
+            if isinstance(seq, int) and not isinstance(seq, bool)
+            else None
+        )
+        if sse_rows:
+            body, any_truncated = synthesize_sse_body(sse_rows)
+            sse_status = (
+                status
+                if (
+                    isinstance(status, int)
+                    and not isinstance(status, bool)
+                    and 200 <= status <= 299
+                    and status != 204
+                )
+                else 200
+            )
+            sse_headers = {
+                k: v
+                for k, v in (txn.get("response_headers") or {}).items()
+                if k.lower() not in _STRIP_RESPONSE_HEADERS
+                and k.lower() not in ("content-type", "cache-control")
+            }
+            sse_headers["Content-Type"] = "text/event-stream; charset=utf-8"
+            sse_headers["Cache-Control"] = "no-cache"
+
+            try:
+                route.fulfill(status=sse_status, headers=sse_headers, body=body)
+            except Exception as exc:
+                self.on_mismatch(
+                    ReplayFatal(
+                        f"route.fulfill failed for SSE seq={seq} {method} {url}: {exc}",
+                        url=url,
+                        method=method,
+                        sequence=seq,
+                        detail=str(exc),
+                    )
+                )
+                return
+
+            # Phase 3: commit, notify, and mark SSE consumed strictly AFTER
+            # confirmed route.fulfill().
+            self.matcher.commit(url, method, txn, page_id=page_id)
+            self._fulfilled.append(seq)
+            self._notify_coordinator(seq)
+            self._consumed_sse_seqs.add(seq)
+            if any_truncated and self._on_warning is not None:
+                self._on_warning(
+                    ReplayWarning(
+                        f"Fulfilled truncated SSE event stream for {method} {url} (sequence={seq})",
+                        feature="SSE events",
+                        url=url,
+                        method=method,
+                        sequence=seq,
+                    )
+                )
+            logger.debug(
+                "Fulfilled SSE seq=%d  %s %s  status=%d  events=%d",
+                seq,
+                method,
+                url,
+                sse_status,
+                len(sse_rows),
+            )
+            return
 
         if not _validate_status(status):
             self.on_mismatch(
@@ -394,3 +476,7 @@ class NetworkInterceptor:
     @property
     def aborted_count(self) -> int:
         return len(self._aborted)
+
+    @property
+    def consumed_sse_sequences(self) -> set[int]:
+        return set(self._consumed_sse_seqs)
