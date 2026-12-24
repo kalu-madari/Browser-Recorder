@@ -8,12 +8,17 @@ Browser Recorder is a Python 3.10+ / Playwright desktop (Tkinter GUI) and headle
 
 Recording and replay must be **truthful and strictly bounded**: records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
 
-## Current State
+## Current Milestone: v3.0 Operator UX, Deduplication, Replay & Media
 
-**Shipped:** **v2.0 — Full-Fidelity Browser Capture** (2026-12-24, `ef5da90`, CI run `51628422719` green on Python 3.10 & 3.12).
-- 6/6 phases (Phases 6–11), 12/12 plans, 26/26 requirements (`SCH-01..03`, `DOM-01..06`, `EVT-01..04`, `STO-01..05`, `STR-01..04`, `VIS-01..04`) shipped and verified.
-- Full test suite: **486 passed** via `pytest -c pytest-recorder.ini -q` (+62 new tests over v1.0 baseline).
-- Next milestone: Ready for `/gsd-new-milestone` (e.g., GUI controls for v2.0 options, continuous screencast `FUT-02`, interactive replay extensions `FUT-01`, or `main_chrome` downloads `FUT-03`).
+**Goal:** Expose every v2.0 capture capability through `record_cli.py`, `gui.py`, and updated docs (`README.md`, `SKILL.md`), fix Stop-time final snapshot ordering, add SHA-256 content-addressed deduplication, expand offline replay (storage/cookie seeding, SSE, dialogs), add bounded CDP screencast recording, and support CDP-based downloads in `main_chrome` mode with honest fallback.
+
+**Target features:**
+- Stop-time snapshot hook before `begin_drain()`, full v2.0 CLI flags + `--export-har`, and updated v3 docs (`README.md`, `SKILL.md`)
+- GUI v2.0 capture settings, non-blocking live stream counters, and one-click **Export HAR…**
+- Content-addressed SHA-256 deduplication for `resources/`, `screenshots/`, and `screencast/`
+- Opt-in replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs`) keeping strict offline isolation
+- Bounded CDP `Page.startScreencast` frame recording + optional `ffmpeg` muxing
+- CDP `Browser.setDownloadBehavior` downloads in `main_chrome` mode with honest fallback
 
 ## Requirements
 
@@ -39,7 +44,12 @@ Recording and replay must be **truthful and strictly bounded**: records exist on
 
 ### Active
 
-*(None — start next milestone via `/gsd-new-milestone`)*
+- [ ] Stop-time final snapshots (`web_storage`, `indexeddb`, `cache_storage`, `timing`, `cookies` diff) before `begin_drain()`, full v2.0 `record_cli.py` flags + `--export-har`, and updated `README.md` / `SKILL.md` (`schema_version: 3`)
+- [ ] `gui.py` v2.0 capture settings, non-blocking live stream counters, and background **Export HAR…**
+- [ ] Content-addressed SHA-256 deduplication (`enable_dedup`) for `resources/`, `screenshots/`, and `screencast/`
+- [ ] Opt-in replay expansion (`--seed-storage`, `--replay-sse`, `--replay-dialogs`) in `ReplaySession` / `replay_cli.py`
+- [ ] Bounded CDP `Page.startScreencast` recording (`screencast/` + `screencast.jsonl`) + optional `ffmpeg` muxing
+- [ ] CDP `Browser.setDownloadBehavior` downloads in `main_chrome` mode with honest fallback capability flag
 
 ### Out of Scope
 
@@ -95,4 +105,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-24 after completing v2.0 milestone*
+*Last updated: 2026-12-24 after starting v3.0 milestone*
