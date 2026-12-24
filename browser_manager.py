@@ -3,6 +3,9 @@ import re
 import sys
 import json
 import time
+import base64
+import binascii
+import datetime
 import socket
 import subprocess
 import threading
@@ -12,6 +15,7 @@ import queue
 from typing import Dict, List, Optional
 from network_recorder import NetworkRecorder
 from persistence_worker import WriteTask
+from resource_classifier import sanitize_filename_component
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 from storage_probes import (
     CACHE_STORAGE_SNAPSHOT_JS,
@@ -481,6 +485,13 @@ class BrowserManager(threading.Thread):
         self._ss_truncated_logged = False
         self._ss_storage_ref = None
         self._last_interaction_ss_mono = 0.0
+        self._screencast_counter = 0
+        self._screencast_bytes_written = 0
+        self._screencast_truncated_logged = False
+        self._screencast_capped = False
+        self._screencast_storage_ref = None
+        self._screencast_active_pages: set = set()
+        self._screencast_lock = threading.Lock()
         self._seen_timing_keys: Dict[str, set] = {}
         self._timing_counter = 0
         self._env_captured = False
@@ -634,6 +645,14 @@ class BrowserManager(threading.Thread):
             self._ss_counter = 0
             self._ss_bytes_written = 0
             self._ss_truncated_logged = False
+        if storage is not self._screencast_storage_ref:
+            with self._screencast_lock:
+                self._screencast_storage_ref = storage
+                self._screencast_counter = 0
+                self._screencast_bytes_written = 0
+                self._screencast_truncated_logged = False
+                self._screencast_capped = False
+                self._screencast_active_pages.clear()
         if storage is not self._env_storage_ref:
             self._env_storage_ref = storage
             self._env_captured = False
@@ -989,6 +1008,11 @@ class BrowserManager(threading.Thread):
             "messaging": "supported" if getattr(self.cfg, "enable_messaging_capture", True) else "disabled",
             "webrtc": "supported" if getattr(self.cfg, "enable_webrtc_capture", True) else "disabled",
             "screenshots": "supported" if str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower() != "off" else "disabled",
+            "screencast": (
+                ("supported" if getattr(self.cfg, "enable_cdp", True) else "unsupported_no_cdp")
+                if getattr(self.cfg, "enable_screencast", False)
+                else "disabled"
+            ),
             "timing": "supported" if getattr(self.cfg, "enable_timing_capture", True) else "disabled",
             "env_metadata": "supported" if getattr(self.cfg, "enable_env_metadata", True) else "disabled",
             "tls_security": "supported" if getattr(self.cfg, "enable_cdp", True) else "disabled",
@@ -1854,6 +1878,8 @@ class BrowserManager(threading.Thread):
                         for pending_pid in list(self._pending_dialogs.keys()):
                             self._flush_pending_dialog(pending_pid, action="unknown_open_at_close")
 
+                        self._stop_all_screencasts()
+
                         if self._cdp_attached:
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
                                 try:
@@ -2095,6 +2121,7 @@ class BrowserManager(threading.Thread):
                     )
             cdp.send("Network.enable")
             cdp.send("Page.enable")
+            self._start_screencast_on_page(page_id, cdp)
         except Exception as e:
             logger.warning(f"Could not attach CDP session to {page_id}: {e}")
 
@@ -2532,6 +2559,183 @@ class BrowserManager(threading.Thread):
             )
         )
 
+    def _start_screencast_on_page(self, page_id: str, cdp) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_screencast", False) or not getattr(self.cfg, "enable_cdp", True):
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            self._sync_storage_session_refs(storage)
+        with self._screencast_lock:
+            if self._screencast_capped or page_id in self._screencast_active_pages:
+                return
+        fmt = str(getattr(self.cfg, "screencast_format", "jpeg") or "jpeg").lower()
+        if fmt not in ("jpeg", "png"):
+            fmt = "jpeg"
+        every_nth = max(1, int(getattr(self.cfg, "screencast_every_nth_frame", 2)))
+        params = {"format": fmt, "everyNthFrame": every_nth}
+        if fmt == "jpeg":
+            params["quality"] = max(0, min(100, int(getattr(self.cfg, "screencast_quality", 70))))
+        try:
+            cdp.on(
+                "Page.screencastFrame",
+                lambda event, _pid=page_id, _cdp=cdp: self._on_cdp_screencast_frame(_pid, _cdp, event),
+            )
+            cdp.send("Page.startScreencast", params)
+            with self._screencast_lock:
+                self._screencast_active_pages.add(page_id)
+        except Exception as exc:
+            logger.debug("Page.startScreencast failed for %s: %s", page_id, exc)
+
+    def _stop_screencast_on_page(self, page_id: str) -> None:
+        with self._screencast_lock:
+            if page_id not in self._screencast_active_pages:
+                return
+            self._screencast_active_pages.discard(page_id)
+        cdp = self.cdp_sessions.get(page_id)
+        if cdp is None:
+            return
+        try:
+            cdp.send("Page.stopScreencast")
+        except Exception as exc:
+            logger.debug("Page.stopScreencast failed for %s: %s", page_id, exc)
+
+    def _stop_all_screencasts(self) -> None:
+        with self._screencast_lock:
+            page_ids = list(self._screencast_active_pages)
+        for pid in page_ids:
+            self._stop_screencast_on_page(pid)
+
+    def _handle_screencast_cap(self, page_id: str, reason: str, metadata: dict, session_id) -> None:
+        with self._screencast_lock:
+            self._screencast_capped = True
+            if self._screencast_truncated_logged:
+                should_log = False
+            else:
+                self._screencast_truncated_logged = True
+                should_log = True
+            cap_seq = self._screencast_counter
+        self._stop_all_screencasts()
+        if not should_log:
+            return
+        fmt = str(getattr(self.cfg, "screencast_format", "jpeg") or "jpeg").lower()
+        if fmt not in ("jpeg", "png"):
+            fmt = "jpeg"
+        marker_record = {
+            "frame_id": f"sc-cap-{cap_seq:06d}",
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "cdp_timestamp": metadata.get("timestamp"),
+            "session_id": session_id,
+            "width": metadata.get("deviceWidth"),
+            "height": metadata.get("deviceHeight"),
+            "format": fmt,
+            "size": 0,
+            "file_path": None,
+            "truncated": True,
+            "truncation_reason": reason,
+        }
+        self._submit_stream_event("screencast", "screencast.jsonl", marker_record, required=False)
+
+    def _on_cdp_screencast_frame(self, page_id: str, cdp, event: dict) -> None:
+        # Always acknowledge immediately before any running/cap/decode/enqueue work
+        # so Chromium's compositor never stalls.
+        session_id = event.get("sessionId") if isinstance(event, dict) else None
+        if session_id is not None:
+            try:
+                cdp.send("Page.screencastFrameAck", {"sessionId": session_id})
+            except Exception as exc:
+                logger.debug("Page.screencastFrameAck failed for %s: %s", page_id, exc)
+        if not isinstance(event, dict) or not self.running or not self.recorder.can_admit_new():
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None:
+            return
+        self._sync_storage_session_refs(storage)
+        if self._screencast_capped:
+            return
+
+        metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+        max_frames = int(getattr(self.cfg, "max_screencast_frames", 500))
+        max_bytes = int(getattr(self.cfg, "max_screencast_bytes", 100 * 1024 * 1024))
+
+        cap_reason = None
+        with self._screencast_lock:
+            if self._screencast_capped:
+                return
+            if self._screencast_counter >= max_frames:
+                cap_reason = "max_screencast_frames"
+            elif self._screencast_bytes_written >= max_bytes:
+                cap_reason = "max_screencast_bytes"
+        if cap_reason is not None:
+            self._handle_screencast_cap(page_id, cap_reason, metadata, session_id)
+            return
+
+        b64_data = event.get("data")
+        if not isinstance(b64_data, str) or not b64_data:
+            logger.debug("Empty/non-string screencast frame data for %s", page_id)
+            return
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            logger.debug("Invalid base64 screencast frame for %s: %s", page_id, exc)
+            return
+        if not raw_bytes:
+            return
+
+        cap_reason = None
+        with self._screencast_lock:
+            if self._screencast_capped:
+                return
+            if self._screencast_counter >= max_frames:
+                cap_reason = "max_screencast_frames"
+            elif (self._screencast_bytes_written + len(raw_bytes)) > max_bytes:
+                cap_reason = "max_screencast_bytes"
+            else:
+                self._screencast_counter += 1
+                self._screencast_bytes_written += len(raw_bytes)
+                seq = self._screencast_counter
+        if cap_reason is not None:
+            self._handle_screencast_cap(page_id, cap_reason, metadata, session_id)
+            return
+
+        fmt = str(getattr(self.cfg, "screencast_format", "jpeg") or "jpeg").lower()
+        if fmt not in ("jpeg", "png"):
+            fmt = "jpeg"
+        ext = "jpg" if fmt == "jpeg" else "png"
+        safe_pid = sanitize_filename_component(str(page_id)) or "page"
+        artifact_name = f"{safe_pid}_{seq:06d}.{ext}"
+        record = {
+            "frame_id": f"sc-{seq:06d}",
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "cdp_timestamp": metadata.get("timestamp"),
+            "session_id": session_id,
+            "width": metadata.get("deviceWidth"),
+            "height": metadata.get("deviceHeight"),
+            "format": fmt,
+            "size": len(raw_bytes),
+            "file_path": None,
+            "truncated": False,
+        }
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="stream_artifact",
+                payload=(
+                    "screencast",
+                    "screencast",
+                    artifact_name,
+                    raw_bytes,
+                    "screencast.jsonl",
+                    record,
+                    "file_path",
+                ),
+                estimated_bytes=len(raw_bytes) + 256,
+                required=False,
+            )
+        )
+
     def _capture_timing_snapshot(self, page, page_id: str, reason: str) -> None:
         if not getattr(self.cfg, "enable_timing_capture", True):
             return
@@ -2848,6 +3052,7 @@ class BrowserManager(threading.Thread):
             self._purge_frame_state(fid)
         if page_id in self.cdp_sessions:
             try:
+                self._stop_screencast_on_page(page_id)
                 # Playwright automatically detaches CDP on page close, 
                 # we just need to clean up our reference.
                 del self.cdp_sessions[page_id]
