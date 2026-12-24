@@ -1,17 +1,19 @@
 ---
 gsd_state_version: "1.0"
+milestone: v2.0
 current_phase: 06
+current_phase_name: "of 6 in v2.0: Phases 6–11"
 status: planning
-last_updated: "2026-12-24T13:38:00.000Z"
+stopped_at: Phase 6 context gathered
+last_updated: "2026-12-24T13:41:41.657Z"
 last_activity: 2026-12-24
 last_activity_desc: Created milestone v2.0 roadmap (Phases 6-11, 26 requirements)
+state_head: c02eda5bd991bf14f3191ce9d164695c06a3afc0
 progress:
   total_phases: 6
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
-  percent: 0
-milestone: v2.0
 milestone_name: Full-Fidelity Browser Capture
 ---
 
@@ -99,6 +101,6 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 
 ## Session Continuity
 
-Last session: 2026-12-24T13:38:00.000Z
-Stopped at: Milestone v2.0 initialized — ready for Phase 6
-Resume file: None
+Last session: 2026-12-24T13:41:41.577Z
+Stopped at: Phase 6 context gathered
+Resume file: .planning/phases/06-schema-v3-foundation-replay-compatibility/06-CONTEXT.md
