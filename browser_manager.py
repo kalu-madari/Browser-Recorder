@@ -13,6 +13,12 @@ from typing import Dict, List, Optional
 from network_recorder import NetworkRecorder
 from persistence_worker import WriteTask
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
+from storage_probes import (
+    CACHE_STORAGE_SNAPSHOT_JS,
+    INDEXEDDB_SNAPSHOT_JS,
+    WEB_STORAGE_HOOK_JS,
+    WEB_STORAGE_SNAPSHOT_JS,
+)
 
 try:
     from playwright_stealth import Stealth
@@ -449,6 +455,13 @@ class BrowserManager(threading.Thread):
         self._pending_dialogs: Dict[str, dict] = {}
         self._console_counter = 0
         self._dialog_counter = 0
+        self._storage_event_counter = 0
+        self._idb_counter = 0
+        self._idb_bytes_written = 0
+        self._idb_storage_ref = None
+        self._last_cookie_state: Dict[tuple, dict] = {}
+        self._cookie_storage_ref = None
+        self._cookie_event_counter = 0
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -569,6 +582,102 @@ class BrowserManager(threading.Thread):
                 )
             return False
 
+    def _sync_storage_session_refs(self, storage) -> None:
+        if storage is not self._cookie_storage_ref:
+            self._cookie_storage_ref = storage
+            self._last_cookie_state = {}
+        if storage is not self._idb_storage_ref:
+            self._idb_storage_ref = storage
+            self._idb_bytes_written = 0
+
+    def _poll_live_cookies(self, pre_fetched: Optional[list] = None) -> None:
+        """Diff context cookies against previous snapshot and emit added/updated/deleted rows."""
+        if not self.context:
+            return
+        if not getattr(self.cfg, "save_cookies", True) or not getattr(self.cfg, "enable_live_cookies", True):
+            return
+        if not self.recorder.can_admit_new():
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is None:
+            return
+        self._sync_storage_session_refs(storage)
+
+        try:
+            if pre_fetched is not None:
+                cookies = pre_fetched
+            elif self._cdp_attached:
+                with self.recorder.lock:
+                    recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
+                if not recorded_hosts:
+                    return
+                all_cookies = self.context.cookies()
+                cookies = [
+                    c for c in all_cookies
+                    if _cookie_matches_hosts(c.get("domain", ""), recorded_hosts)
+                ]
+            else:
+                cookies = self.context.cookies()
+        except Exception as exc:
+            logger.debug("live cookie poll failed: %s", exc)
+            return
+
+        current_state: Dict[tuple, dict] = {}
+        for c in cookies:
+            if not isinstance(c, dict):
+                continue
+            key = (
+                str(c.get("name", "")),
+                str(c.get("domain", "")),
+                str(c.get("path", "/")),
+            )
+            current_state[key] = c
+
+        import datetime
+        prev_state = self._last_cookie_state
+        now_iso = datetime.datetime.now().isoformat()
+
+        for key, cookie in current_state.items():
+            if key not in prev_state:
+                change = "added"
+            elif prev_state[key] != cookie:
+                change = "updated"
+            else:
+                continue
+            with self.recorder.lock:
+                self._cookie_event_counter += 1
+                cid = f"ck-{self._cookie_event_counter:06d}"
+            self._submit_stream_event(
+                "cookies",
+                "cookies.jsonl",
+                {
+                    "event_id": cid,
+                    "timestamp": now_iso,
+                    "change": change,
+                    "cookie": cookie,
+                },
+                required=False,
+            )
+
+        for key, old_cookie in prev_state.items():
+            if key not in current_state:
+                with self.recorder.lock:
+                    self._cookie_event_counter += 1
+                    cid = f"ck-{self._cookie_event_counter:06d}"
+                self._submit_stream_event(
+                    "cookies",
+                    "cookies.jsonl",
+                    {
+                        "event_id": cid,
+                        "timestamp": now_iso,
+                        "change": "deleted",
+                        "cookie": old_cookie,
+                    },
+                    required=False,
+                )
+
+        self._last_cookie_state = current_state
+
     def _collect_cookies_now(self) -> None:
         """Collect context cookies strictly on the Playwright thread."""
         if not self.context or not getattr(self.cfg, "save_cookies", True):
@@ -576,6 +685,7 @@ class BrowserManager(threading.Thread):
         storage = getattr(self.recorder, "storage", None)
         if storage is None:
             return
+        self._sync_storage_session_refs(storage)
         if self._cdp_attached:
             with self.recorder.lock:
                 recorded_hosts = set(getattr(self.recorder, "recorded_hosts", set()))
@@ -587,10 +697,12 @@ class BrowserManager(threading.Thread):
                 ]
                 with storage.lock:
                     storage.final_cookies = filtered_cookies
+                self._poll_live_cookies(pre_fetched=filtered_cookies)
         else:
             cookies = self.context.cookies()
             with storage.lock:
                 storage.final_cookies = cookies
+            self._poll_live_cookies(pre_fetched=cookies)
 
     def snapshot_cookies(self, timeout: float = 3.0) -> bool:
         """Request a cookie snapshot (via PureCDP Storage.getCookies or Playwright thread)."""
@@ -772,6 +884,10 @@ class BrowserManager(threading.Thread):
             "shadow_dom": "open_and_new_closed" if self.cfg.enable_dom_snapshots else "disabled",
             "console": "supported" if getattr(self.cfg, "enable_console_capture", True) else "disabled",
             "dialogs": "supported" if getattr(self.cfg, "enable_dialog_capture", True) else "disabled",
+            "web_storage": "supported" if getattr(self.cfg, "enable_web_storage_capture", True) else "disabled",
+            "indexeddb": "supported" if getattr(self.cfg, "enable_indexeddb_capture", True) else "disabled",
+            "cache_storage": "supported" if getattr(self.cfg, "enable_cache_storage_capture", True) else "disabled",
+            "cookies_live": "supported" if (getattr(self.cfg, "save_cookies", True) and getattr(self.cfg, "enable_live_cookies", True)) else "disabled",
         }
         if self._cdp_attached:
             caps["downloads"] = "unsupported_main_chrome_no_defaults"
@@ -843,6 +959,10 @@ class BrowserManager(threading.Thread):
                     self.context.add_init_script(DOM_SERIALIZER_JS)
                     self.context.expose_binding("notify_dom_snapshot", self._on_dom_snapshot_trigger)
                     self.context.add_init_script(SPA_DOM_SNAPSHOT_JS)
+
+                if getattr(self.cfg, "enable_web_storage_capture", True):
+                    self.context.expose_binding("record_web_storage", self._on_web_storage_event)
+                    self.context.add_init_script(WEB_STORAGE_HOOK_JS)
 
                 if self.cfg.enable_interactions:
                     self.context.expose_binding("record_interaction", self._on_interaction)
@@ -1539,6 +1659,7 @@ class BrowserManager(threading.Thread):
                         page.goto("about:blank")
 
                 last_cdp_reconcile = time.monotonic()
+                last_cookie_poll = time.monotonic()
                 while self.running:
                     if self._cdp_attached:
                         if not self.browser or not self.browser.is_connected():
@@ -1555,6 +1676,13 @@ class BrowserManager(threading.Thread):
                             self.recorder.reconcile_cdp_only(now=now_mono)
                         except Exception as exc:
                             logger.debug(f"reconcile_cdp_only tick failed: {exc}")
+
+                    if (now_mono - last_cookie_poll) >= 1.5:
+                        last_cookie_poll = now_mono
+                        try:
+                            self._poll_live_cookies()
+                        except Exception as exc:
+                            logger.debug(f"live cookie poll tick failed: {exc}")
 
                     if not self.running:
                         break
@@ -1589,6 +1717,13 @@ class BrowserManager(threading.Thread):
                                 page_id = getattr(page, '_page_id', 'unknown')
                                 try:
                                     self.capture_all_frames(page, page_id, "shutdown")
+                                except Exception:
+                                    pass
+                        if self.running and self.recorder.can_admit_new():
+                            for page in list(self.context.pages):
+                                page_id = getattr(page, '_page_id', 'unknown')
+                                try:
+                                    self._collect_page_storage_now(page, page_id, "shutdown")
                                 except Exception:
                                     pass
 
@@ -1750,6 +1885,11 @@ class BrowserManager(threading.Thread):
                 self._handle_mutation(cmd.get("source"), cmd.get("payload"))
             elif action == "record_download":
                 self._handle_download(cmd.get("page_id"), cmd.get("download"))
+            elif action == "capture_storage":
+                target_pid = cmd.get("page_id")
+                target_pg = self.pages_by_id.get(target_pid)
+                if target_pg is not None and not target_pg.is_closed():
+                    self._collect_page_storage_now(target_pg, target_pid, cmd.get("reason", "load"))
 
     def _attach_cdp_session(self, page, page_id):
         if not self.cfg.enable_cdp or not page or not page_id:
@@ -1850,6 +1990,12 @@ class BrowserManager(threading.Thread):
         page.on("requestfailed", lambda r: self.recorder.handle_request_failed(r))
         page.on("close", lambda p: self._on_page_close(page_id))
         page.on("load", lambda p: self._enqueue_command({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}, critical=False))
+        if (
+            getattr(self.cfg, "enable_web_storage_capture", True)
+            or getattr(self.cfg, "enable_indexeddb_capture", True)
+            or getattr(self.cfg, "enable_cache_storage_capture", True)
+        ):
+            page.on("load", lambda p: self._enqueue_command({"action": "capture_storage", "reason": "load", "page_id": page_id}, critical=False))
         page.on("framedetached", lambda f: self._on_frame_detached(page_id, f))
         page.on("download", lambda d: self._on_download(page_id, d))
         if getattr(self.cfg, "enable_console_capture", True):
@@ -1942,6 +2088,176 @@ class BrowserManager(threading.Thread):
 
     def _handle_navigation_failed(self, page_id, event):
         pass
+
+    def _is_storage_capturable_url(self, url: str) -> bool:
+        if not url:
+            return False
+        low = url.lower()
+        return not low.startswith(("about:", "chrome:", "chrome-extension:", "devtools:", "edge:", "data:"))
+
+    def _on_web_storage_event(self, source, payload) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_web_storage_capture", True):
+            return
+        if not isinstance(payload, dict):
+            return
+        page = source.get("page") if isinstance(source, dict) else None
+        page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
+        import datetime
+        with self.recorder.lock:
+            self._storage_event_counter += 1
+            eid = f"wst-{self._storage_event_counter:06d}"
+        record = dict(payload)
+        record["event_id"] = eid
+        record["page_id"] = page_id
+        record["timestamp"] = datetime.datetime.now().isoformat()
+        self._submit_stream_event("web_storage", "web_storage.jsonl", record, required=False)
+
+    def _capture_web_storage_snapshot(self, page, page_id: str, reason: str) -> None:
+        if not getattr(self.cfg, "enable_web_storage_capture", True):
+            return
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        try:
+            snap = page.evaluate(WEB_STORAGE_SNAPSHOT_JS)
+        except Exception as exc:
+            logger.debug("web_storage snapshot failed for %s: %s", page_id, exc)
+            return
+        if not isinstance(snap, dict) or not snap.get("storages"):
+            return
+        if not self.recorder.can_admit_new():
+            return
+        import datetime
+        with self.recorder.lock:
+            self._storage_event_counter += 1
+            eid = f"wst-{self._storage_event_counter:06d}"
+        record = {
+            "event_id": eid,
+            "kind": "snapshot",
+            "reason": reason,
+            "page_id": page_id,
+            "origin": snap.get("origin", ""),
+            "timestamp": datetime.datetime.now().isoformat(),
+            "storages": snap["storages"],
+            "truncated": bool(snap.get("truncated", False)),
+        }
+        self._submit_stream_event("web_storage", "web_storage.jsonl", record, required=False)
+
+    def _capture_indexeddb(self, page, page_id: str, reason: str) -> None:
+        if not getattr(self.cfg, "enable_indexeddb_capture", True):
+            return
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            self._sync_storage_session_refs(storage)
+        try:
+            snap = page.evaluate(INDEXEDDB_SNAPSHOT_JS, {"maxRecordsPerStore": 1000})
+        except Exception as exc:
+            logger.debug("indexeddb snapshot failed for %s: %s", page_id, exc)
+            return
+        if not isinstance(snap, dict) or not snap.get("databases"):
+            return
+        if not self.recorder.can_admit_new():
+            return
+        import datetime
+        raw_bytes = json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8")
+        with self.recorder.lock:
+            self._idb_counter += 1
+            idb_id = f"idb-{self._idb_counter:06d}"
+        max_total = int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024))
+        db_summaries = [
+            {
+                "name": db.get("name"),
+                "version": db.get("version"),
+                "store_count": len(db.get("object_stores", [])),
+                "truncated": bool(db.get("truncated", False)),
+            }
+            for db in snap.get("databases", [])
+        ]
+        record = {
+            "snapshot_id": idb_id,
+            "page_id": page_id,
+            "origin": snap.get("origin", ""),
+            "reason": reason,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "database_count": len(db_summaries),
+            "databases": db_summaries,
+            "size": len(raw_bytes),
+            "truncated": bool(snap.get("truncated", False)),
+            "truncation_reason": None,
+            "artifact_path": None,
+        }
+        if (self._idb_bytes_written + len(raw_bytes)) > max_total:
+            record["truncated"] = True
+            record["truncation_reason"] = "max_indexeddb_size"
+            self._submit_stream_event("indexeddb", "indexeddb.jsonl", record, required=False)
+            return
+        self._idb_bytes_written += len(raw_bytes)
+        artifact_name = f"{idb_id}.json"
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="stream_artifact",
+                payload=(
+                    "indexeddb",
+                    "indexeddb",
+                    artifact_name,
+                    raw_bytes,
+                    "indexeddb.jsonl",
+                    record,
+                    "artifact_path",
+                ),
+                estimated_bytes=len(raw_bytes) + 256,
+                required=False,
+            )
+        )
+
+    def _capture_cache_storage(self, page, page_id: str, reason: str) -> None:
+        if not getattr(self.cfg, "enable_cache_storage_capture", True):
+            return
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        try:
+            snap = page.evaluate(CACHE_STORAGE_SNAPSHOT_JS, {"maxCaches": 50, "maxEntriesPerCache": 500})
+        except Exception as exc:
+            logger.debug("cache_storage snapshot failed for %s: %s", page_id, exc)
+            return
+        if not isinstance(snap, dict) or not snap.get("entries"):
+            return
+        if not self.recorder.can_admit_new():
+            return
+        import datetime
+        with self.recorder.lock:
+            self._storage_event_counter += 1
+            eid = f"cs-{self._storage_event_counter:06d}"
+        record = {
+            "snapshot_id": eid,
+            "page_id": page_id,
+            "origin": snap.get("origin", ""),
+            "reason": reason,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "cache_count": snap.get("cache_count", 0),
+            "entry_count": len(snap["entries"]),
+            "entries": snap["entries"],
+            "truncated": bool(snap.get("truncated", False)),
+        }
+        self._submit_stream_event("cache_storage", "cache_storage.jsonl", record, required=False)
+
+    def _collect_page_storage_now(self, page, page_id: str, reason: str) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        try:
+            if page is None or (callable(getattr(page, "is_closed", None)) and page.is_closed()):
+                return
+            url = getattr(page, "url", "") or ""
+        except Exception:
+            return
+        if not self._is_storage_capturable_url(url):
+            return
+        self._capture_web_storage_snapshot(page, page_id, reason)
+        self._capture_indexeddb(page, page_id, reason)
+        self._capture_cache_storage(page, page_id, reason)
 
     def _submit_stream_event(self, stream_name: str, filename: str, record: dict, *, required: bool) -> None:
         try:

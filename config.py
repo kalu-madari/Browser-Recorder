@@ -150,6 +150,11 @@ class AppConfig:
     enable_console_capture: bool = True
     enable_dialog_capture: bool = True
     dialog_policy: str = "auto"  # auto | observe_cdp | auto_safe | accept | dismiss
+    enable_web_storage_capture: bool = True
+    enable_indexeddb_capture: bool = True
+    enable_cache_storage_capture: bool = True
+    enable_live_cookies: bool = True
+    max_indexeddb_size: int = 25 * 1024 * 1024  # 25 MB
     enable_stealth_mode: bool = True
     headless: bool = True
     browser_mode: str = field(default_factory=_default_browser_mode)

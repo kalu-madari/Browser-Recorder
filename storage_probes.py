@@ -1,0 +1,490 @@
+"""Browser JS probes for Phase 9 client-side storage capture.
+
+Contains idempotent, bounded, non-breaking JavaScript scripts for:
+- Web Storage live mutation hooks and snapshots (`localStorage`, `sessionStorage`)
+- IndexedDB database/object-store/record snapshots with safe binary summaries
+- Cache Storage metadata-only snapshots
+
+Full unredacted capture is preserved per project data policy.
+"""
+
+WEB_STORAGE_HOOK_JS = """(() => {
+    if (window.__recorder_webStorageHookInstalled) return;
+    try {
+        Object.defineProperty(window, '__recorder_webStorageHookInstalled', {
+            value: true,
+            writable: false,
+            configurable: false,
+            enumerable: false
+        });
+    } catch (e) {
+        return;
+    }
+
+    const MAX_VAL_LEN = 65536;
+    const MAX_SNAP_LEN = 2097152;
+
+    function truncVal(v) {
+        if (v === null || v === undefined) return { value: null, truncated: false };
+        const s = String(v);
+        if (s.length > MAX_VAL_LEN) {
+            return { value: s.slice(0, MAX_VAL_LEN), truncated: true };
+        }
+        return { value: s, truncated: false };
+    }
+
+    function getOrigin() {
+        try {
+            return String(window.location ? window.location.origin : '');
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function storageName(st) {
+        try {
+            if (st === window.localStorage) return 'localStorage';
+        } catch (e) {}
+        try {
+            if (st === window.sessionStorage) return 'sessionStorage';
+        } catch (e) {}
+        return null;
+    }
+
+    function emit(payload) {
+        if (typeof window.record_web_storage === 'function') {
+            try {
+                window.record_web_storage(payload).catch(() => {});
+            } catch (e) {}
+        }
+    }
+
+    function snapOne(st, budget) {
+        const data = {};
+        let truncated = false;
+        let remaining = budget;
+        try {
+            const len = st.length;
+            for (let i = 0; i < len; i++) {
+                const k = st.key(i);
+                if (k === null) continue;
+                const rawV = st.getItem(k);
+                const tv = truncVal(rawV);
+                const cost = k.length + (tv.value ? tv.value.length : 0);
+                if (remaining - cost < 0) {
+                    truncated = true;
+                    break;
+                }
+                data[k] = tv.value;
+                remaining -= cost;
+                if (tv.truncated) truncated = true;
+            }
+        } catch (e) {
+            return { data: null, remaining: remaining, truncated: false };
+        }
+        return { data: data, remaining: remaining, truncated: truncated };
+    }
+
+    function sendUnloadSnapshot(ev) {
+        const storages = {};
+        let truncated = false;
+        let remaining = MAX_SNAP_LEN;
+        for (const name of ['localStorage', 'sessionStorage']) {
+            try {
+                const st = window[name];
+                if (!st) continue;
+                const res = snapOne(st, remaining);
+                remaining = res.remaining;
+                if (res.data !== null && Object.keys(res.data).length > 0) {
+                    storages[name] = res.data;
+                }
+                if (res.truncated) truncated = true;
+            } catch (e) {}
+        }
+        if (Object.keys(storages).length > 0) {
+            emit({
+                kind: 'snapshot',
+                reason: (ev && ev.type) ? ev.type : 'unload',
+                origin: getOrigin(),
+                storages: storages,
+                truncated: truncated
+            });
+        }
+    }
+
+    if (typeof Storage === 'function' && Storage.prototype) {
+        const origSetItem = Storage.prototype.setItem;
+        if (typeof origSetItem === 'function') {
+            Storage.prototype.setItem = function(key, value) {
+                const name = storageName(this);
+                let oldRaw = null;
+                if (name) {
+                    try { oldRaw = this.getItem(key); } catch (e) {}
+                }
+                const res = origSetItem.call(this, key, value);
+                if (name) {
+                    const ov = truncVal(oldRaw);
+                    const nv = truncVal(value);
+                    emit({
+                        kind: 'mutation',
+                        operation: 'setItem',
+                        storage_type: name,
+                        origin: getOrigin(),
+                        key: String(key),
+                        old_value: ov.value,
+                        new_value: nv.value,
+                        truncated: ov.truncated || nv.truncated
+                    });
+                }
+                return res;
+            };
+        }
+
+        const origRemoveItem = Storage.prototype.removeItem;
+        if (typeof origRemoveItem === 'function') {
+            Storage.prototype.removeItem = function(key) {
+                const name = storageName(this);
+                let oldRaw = null;
+                if (name) {
+                    try { oldRaw = this.getItem(key); } catch (e) {}
+                }
+                const res = origRemoveItem.call(this, key);
+                if (name) {
+                    const ov = truncVal(oldRaw);
+                    emit({
+                        kind: 'mutation',
+                        operation: 'removeItem',
+                        storage_type: name,
+                        origin: getOrigin(),
+                        key: String(key),
+                        old_value: ov.value,
+                        new_value: null,
+                        truncated: ov.truncated
+                    });
+                }
+                return res;
+            };
+        }
+
+        const origClear = Storage.prototype.clear;
+        if (typeof origClear === 'function') {
+            Storage.prototype.clear = function() {
+                const name = storageName(this);
+                const res = origClear.call(this);
+                if (name) {
+                    emit({
+                        kind: 'mutation',
+                        operation: 'clear',
+                        storage_type: name,
+                        origin: getOrigin(),
+                        key: null,
+                        old_value: null,
+                        new_value: null,
+                        truncated: false
+                    });
+                }
+                return res;
+            };
+        }
+    }
+
+    window.addEventListener('storage', (ev) => {
+        const name = storageName(ev.storageArea);
+        const ov = truncVal(ev.oldValue);
+        const nv = truncVal(ev.newValue);
+        emit({
+            kind: 'mutation',
+            operation: 'storage_event',
+            storage_type: name || 'unknown',
+            origin: getOrigin(),
+            key: ev.key === null ? null : String(ev.key),
+            old_value: ov.value,
+            new_value: nv.value,
+            truncated: ov.truncated || nv.truncated
+        });
+    }, { capture: true, passive: true });
+
+    window.addEventListener('pagehide', sendUnloadSnapshot, { capture: true, passive: true });
+    window.addEventListener('beforeunload', sendUnloadSnapshot, { capture: true, passive: true });
+})();
+"""
+
+
+WEB_STORAGE_SNAPSHOT_JS = """(() => {
+    const MAX_VAL_LEN = 65536;
+    const MAX_SNAP_LEN = 2097152;
+
+    function truncVal(v) {
+        if (v === null || v === undefined) return { value: null, truncated: false };
+        const s = String(v);
+        if (s.length > MAX_VAL_LEN) {
+            return { value: s.slice(0, MAX_VAL_LEN), truncated: true };
+        }
+        return { value: s, truncated: false };
+    }
+
+    let origin = '';
+    try { origin = String(window.location ? window.location.origin : ''); } catch (e) {}
+
+    const storages = {};
+    let truncated = false;
+    let remaining = MAX_SNAP_LEN;
+
+    for (const name of ['localStorage', 'sessionStorage']) {
+        try {
+            const st = window[name];
+            if (!st) continue;
+            const data = {};
+            const len = st.length;
+            for (let i = 0; i < len; i++) {
+                const k = st.key(i);
+                if (k === null) continue;
+                const tv = truncVal(st.getItem(k));
+                const cost = k.length + (tv.value ? tv.value.length : 0);
+                if (remaining - cost < 0) {
+                    truncated = true;
+                    break;
+                }
+                data[k] = tv.value;
+                remaining -= cost;
+                if (tv.truncated) truncated = true;
+            }
+            if (Object.keys(data).length > 0) {
+                storages[name] = data;
+            }
+        } catch (e) {}
+    }
+
+    return { origin: origin, storages: storages, truncated: truncated };
+})()"""
+
+
+INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
+    const maxRecords = (opts && opts.maxRecordsPerStore) ? opts.maxRecordsPerStore : 1000;
+    const MAX_DEPTH = 12;
+
+    let origin = '';
+    try { origin = String(window.location ? window.location.origin : ''); } catch (e) {}
+
+    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+        return { origin: origin, databases: [], truncated: false };
+    }
+
+    function safeVal(v, seen, depth) {
+        if (v === null || v === undefined) return v;
+        const t = typeof v;
+        if (t === 'string' || t === 'number' || t === 'boolean') return v;
+        if (t === 'bigint') return { __type: 'BigInt', value: v.toString() };
+        if (t === 'function' || t === 'symbol') return String(v);
+        if (depth > MAX_DEPTH) return '[MaxDepth]';
+        if (v instanceof Date) return v.toISOString();
+        if (v instanceof RegExp) return String(v);
+        if (typeof ArrayBuffer !== 'undefined' && v instanceof ArrayBuffer) {
+            return { __type: 'ArrayBuffer', byteLength: v.byteLength };
+        }
+        if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(v)) {
+            return {
+                __type: (v.constructor && v.constructor.name) ? v.constructor.name : 'TypedArray',
+                byteLength: v.byteLength
+            };
+        }
+        if (typeof File !== 'undefined' && v instanceof File) {
+            return { __type: 'File', name: v.name, byteLength: v.size, type: v.type };
+        }
+        if (typeof Blob !== 'undefined' && v instanceof Blob) {
+            return { __type: 'Blob', byteLength: v.size, type: v.type };
+        }
+        if (seen.has(v)) return '[Circular]';
+        seen.add(v);
+        if (Array.isArray(v)) {
+            return v.map((item) => safeVal(item, seen, depth + 1));
+        }
+        const out = {};
+        try {
+            for (const k of Object.keys(v)) {
+                out[k] = safeVal(v[k], seen, depth + 1);
+            }
+        } catch (e) {
+            return String(v);
+        }
+        return out;
+    }
+
+    function readStore(store, limit) {
+        return new Promise((resolve) => {
+            const records = [];
+            let truncated = false;
+            let req;
+            try {
+                req = store.openCursor();
+            } catch (e) {
+                resolve({ records: [], truncated: false, error: String(e) });
+                return;
+            }
+            req.onsuccess = (ev) => {
+                const cursor = ev.target.result;
+                if (!cursor) {
+                    resolve({ records: records, truncated: truncated });
+                    return;
+                }
+                if (records.length >= limit) {
+                    truncated = true;
+                    resolve({ records: records, truncated: true });
+                    return;
+                }
+                records.push({
+                    key: safeVal(cursor.key, new WeakSet(), 0),
+                    value: safeVal(cursor.value, new WeakSet(), 0)
+                });
+                cursor.continue();
+            };
+            req.onerror = () => resolve({ records: records, truncated: truncated });
+        });
+    }
+
+    function dumpDb(info) {
+        return new Promise((resolve) => {
+            if (!info || !info.name) {
+                resolve(null);
+                return;
+            }
+            let openReq;
+            try {
+                openReq = indexedDB.open(info.name);
+            } catch (e) {
+                resolve(null);
+                return;
+            }
+            openReq.onerror = () => resolve(null);
+            openReq.onblocked = () => resolve(null);
+            openReq.onsuccess = async () => {
+                const db = openReq.result;
+                let dbTrunc = false;
+                const stores = [];
+                try {
+                    const names = Array.from(db.objectStoreNames || []);
+                    for (const sName of names) {
+                        let tx;
+                        try {
+                            tx = db.transaction(sName, 'readonly');
+                            const store = tx.objectStore(sName);
+                            const dumped = await readStore(store, maxRecords);
+                            if (dumped.truncated) dbTrunc = true;
+                            stores.push({
+                                name: sName,
+                                key_path: store.keyPath,
+                                auto_increment: Boolean(store.autoIncrement),
+                                record_count: dumped.records.length,
+                                truncated: dumped.truncated,
+                                records: dumped.records
+                            });
+                        } catch (e) {}
+                    }
+                } finally {
+                    try { db.close(); } catch (e) {}
+                }
+                resolve({
+                    name: info.name,
+                    version: info.version,
+                    truncated: dbTrunc,
+                    object_stores: stores
+                });
+            };
+        });
+    }
+
+    let dbInfos = [];
+    try {
+        dbInfos = await indexedDB.databases();
+    } catch (e) {
+        return { origin: origin, databases: [], truncated: false };
+    }
+
+    const databases = [];
+    let anyTrunc = false;
+    for (const info of dbInfos) {
+        const dumped = await dumpDb(info);
+        if (dumped) {
+            if (dumped.truncated) anyTrunc = true;
+            databases.push(dumped);
+        }
+    }
+    return { origin: origin, databases: databases, truncated: anyTrunc };
+}"""
+
+
+CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
+    const maxCaches = (opts && opts.maxCaches) ? opts.maxCaches : 50;
+    const maxEntries = (opts && opts.maxEntriesPerCache) ? opts.maxEntriesPerCache : 500;
+
+    let origin = '';
+    try { origin = String(window.location ? window.location.origin : ''); } catch (e) {}
+
+    if (typeof caches === 'undefined' || typeof caches.keys !== 'function') {
+        return { origin: origin, entries: [], cache_count: 0, truncated: false };
+    }
+
+    let names = [];
+    try {
+        names = await caches.keys();
+    } catch (e) {
+        return { origin: origin, entries: [], cache_count: 0, truncated: false };
+    }
+
+    let truncated = false;
+    if (names.length > maxCaches) {
+        truncated = true;
+        names = names.slice(0, maxCaches);
+    }
+
+    const entries = [];
+    for (const cacheName of names) {
+        try {
+            const cache = await caches.open(cacheName);
+            let reqs = await cache.keys();
+            if (reqs.length > maxEntries) {
+                truncated = true;
+                reqs = reqs.slice(0, maxEntries);
+            }
+            for (const req of reqs) {
+                let status = null;
+                let statusText = '';
+                const headers = {};
+                let contentLength = null;
+                try {
+                    const resp = await cache.match(req);
+                    if (resp) {
+                        status = resp.status;
+                        statusText = resp.statusText || '';
+                        if (resp.headers && typeof resp.headers.forEach === 'function') {
+                            resp.headers.forEach((v, k) => {
+                                headers[k] = v;
+                            });
+                        }
+                        const cl = resp.headers ? resp.headers.get('content-length') : null;
+                        if (cl !== null && cl !== '') {
+                            const parsed = parseInt(cl, 10);
+                            if (!Number.isNaN(parsed)) contentLength = parsed;
+                        }
+                    }
+                } catch (e) {}
+                entries.push({
+                    cache_name: cacheName,
+                    url: req.url,
+                    method: req.method,
+                    status: status,
+                    status_text: statusText,
+                    headers: headers,
+                    content_length: contentLength
+                });
+            }
+        } catch (e) {}
+    }
+
+    return {
+        origin: origin,
+        entries: entries,
+        cache_count: names.length,
+        truncated: truncated
+    };
+}"""
