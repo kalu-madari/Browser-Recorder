@@ -383,10 +383,12 @@ class DialogReplayer:
                     f"(message={message!r}); dismissed"
                 )
                 if self.strict:
-                    self._on_fatal(ReplayFatal(msg, dialog_type=dtype, message=message))
+                    self._on_fatal(
+                        ReplayFatal(msg, dialog_type=dtype, dialog_message=message)
+                    )
                 else:
                     self._on_warning(
-                        ReplayWarning(msg, dialog_type=dtype, message=message)
+                        ReplayWarning(msg, dialog_type=dtype, dialog_message=message)
                     )
                 return
 
@@ -415,7 +417,7 @@ class DialogReplayer:
                     ReplayWarning(
                         msg,
                         dialog_type=dtype,
-                        message=message,
+                        dialog_message=message,
                         action=action,
                     )
                 )
@@ -424,7 +426,7 @@ class DialogReplayer:
                         ReplayFatal(
                             msg,
                             dialog_type=dtype,
-                            message=message,
+                            dialog_message=message,
                             action=action,
                         )
                     )
