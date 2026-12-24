@@ -30,10 +30,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 
 ### SSE, Workers & Cross-Context Messaging (`STR`)
 
-- [ ] **STR-01**: User can capture Server-Sent Events via CDP `Network.eventSourceMessageReceived` (event name, id, data, timestamp, request correlation) to `sse.jsonl` with bounded size caps.
-- [ ] **STR-02**: User can capture Web Worker, Service Worker, and Shared Worker lifecycle and network requests via `page.on("worker")` and CDP `Target.setAutoAttach` (with graceful fallback when a target rejects attachment).
-- [ ] **STR-03**: User can capture cross-frame `window.postMessage` and `BroadcastChannel` messages (origin, serialized payload, direction, timestamp) to `messaging.jsonl`.
-- [ ] **STR-04**: User can capture `RTCPeerConnection` signaling metadata (SDP offers/answers, ICE candidates, connection state changes, DataChannel open/close/messages) to `webrtc.jsonl`.
+- [x] **STR-01**: User can capture Server-Sent Events via CDP `Network.eventSourceMessageReceived` (event name, id, data, timestamp, request correlation) to `sse.jsonl` with bounded size caps.
+- [x] **STR-02**: User can capture Web Worker, Service Worker, and Shared Worker lifecycle and network requests via `page.on("worker")` and CDP `Target.setAutoAttach` (with graceful fallback when a target rejects attachment).
+- [x] **STR-03**: User can capture cross-frame `window.postMessage` and `BroadcastChannel` messages (origin, serialized payload, direction, timestamp) to `messaging.jsonl`.
+- [x] **STR-04**: User can capture `RTCPeerConnection` signaling metadata (SDP offers/answers, ICE candidates, connection state changes, DataChannel open/close/messages) to `webrtc.jsonl`.
 
 ### DOM & Interaction Completeness (`DOM`)
 
@@ -90,10 +90,10 @@ All 26 requirements across 6 categories (`SCH`, `DOM`, `EVT`, `STO`, `STR`, `VIS
 | STO-03 | Phase 9 | Complete |
 | STO-04 | Phase 9 | Complete |
 | STO-05 | Phase 9 | Complete |
-| STR-01 | Phase 10 | Pending |
-| STR-02 | Phase 10 | Pending |
-| STR-03 | Phase 10 | Pending |
-| STR-04 | Phase 10 | Pending |
+| STR-01 | Phase 10 | Complete |
+| STR-02 | Phase 10 | Complete |
+| STR-03 | Phase 10 | Complete |
+| STR-04 | Phase 10 | Complete |
 | VIS-01 | Phase 11 | Pending |
 | VIS-02 | Phase 11 | Pending |
 | VIS-03 | Phase 11 | Pending |

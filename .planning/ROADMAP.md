@@ -21,7 +21,7 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 - [x] **Phase 7: DOM & Interaction Completeness** - Flush pending mutations on idle/unload/SPA nav, capture rich `childList`/`oldValue`/`oldText`, expand interaction events with modifiers/clipboard/`contenteditable`/file metadata, track new closed shadow roots via `WeakMap`, and snapshot on SPA route changes. (completed 2026-12-24)
 - [x] **Phase 8: Console, Errors, Dialogs & Browser Events** - Capture `console.*`, `pageerror`/unhandled rejections, dialogs (`alert`/`confirm`/`prompt`/`beforeunload`), renderer crashes, `filechooser` metadata, and popup `opener_page_id` links. (completed 2026-12-24)
 - [x] **Phase 9: Client-Side Storage & Live State** - Capture `localStorage`/`sessionStorage` snapshots and live mutations, bounded `IndexedDB` and `Cache Storage` snapshots, and live cookie jar changes. (completed 2026-12-24)
-- [ ] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata.
+- [x] **Phase 10: SSE, Workers & Cross-Context Messaging** - Capture SSE streams (`Network.eventSourceMessageReceived`), Web/Service/Shared Worker lifecycles and network traffic (`Target.setAutoAttach`), `postMessage`/`BroadcastChannel`, and `RTCPeerConnection` signaling metadata. (completed 2026-12-24)
 - [ ] **Phase 11: Visual Capture, HAR Export & Timing Metadata** - Add configurable bounded screenshots, a standalone HAR 1.2 exporter CLI, Navigation/Resource Timing waterfalls, session environment metadata, and CDP TLS `securityDetails`.
 
 ## Phase Details
@@ -88,9 +88,9 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
   2. Web Workers, Service Workers, and Shared Workers are tracked via `page.on("worker")` and CDP `Target.setAutoAttach` with graceful fallback when a target rejects attachment.
   3. `messaging.jsonl` records cross-frame `window.postMessage` and `BroadcastChannel` payloads, origins, directions, and timestamps.
   4. `webrtc.jsonl` records `RTCPeerConnection` SDP offers/answers, ICE candidates, connection state transitions, and DataChannel lifecycle/messages.
-**Plans**: 2 plans
-- [ ] 10-01-PLAN.md — Config flags, SSE `eventSourceMessageReceived`, Web/Service/Shared Worker tracking (`STR-01`, `STR-02`)
-- [ ] 10-02-PLAN.md — `stream_probes.py` (`postMessage`, `BroadcastChannel`, `RTCPeerConnection` & `RTCDataChannel`) (`STR-03`, `STR-04`)
+**Plans**: 2/2 plans complete
+- [x] 10-01-PLAN.md — Config flags, SSE `eventSourceMessageReceived`, Web/Service/Shared Worker tracking (`STR-01`, `STR-02`)
+- [x] 10-02-PLAN.md — `stream_probes.py` (`postMessage`, `BroadcastChannel`, `RTCPeerConnection` & `RTCDataChannel`) (`STR-03`, `STR-04`)
 
 ### Phase 11: Visual Capture, HAR Export & Timing Metadata
 **Goal**: Deliver configurable visual capture, standard HAR 1.2 interoperability, detailed performance waterfalls, and complete session/TLS environment metadata.
@@ -111,5 +111,5 @@ Closing every identified capture gap in the default Playwright + CDP modes (`iso
 | 7. DOM & Interaction Completeness | 2/2 | Complete | 2026-12-24 |
 | 8. Console, Errors, Dialogs & Browser Events | 2/2 | Complete | 2026-12-24 |
 | 9. Client-Side Storage & Live State | 2/2 | Complete | 2026-12-24 |
-| 10. SSE, Workers & Cross-Context Messaging | 0/0 | Not started | - |
+| 10. SSE, Workers & Cross-Context Messaging | 2/2 | Complete | 2026-12-24 |
 | 11. Visual Capture, HAR Export & Timing Metadata | 0/0 | Not started | - |
