@@ -21,6 +21,38 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_MAX_CONSOLE_ARGS = 20
+_MAX_CONSOLE_ARG_LEN = 4096
+_MAX_CONSOLE_TEXT_LEN = 16384
+_MAX_CONSOLE_STACK_LEN = 16384
+_VALID_DIALOG_POLICIES = ("observe_cdp", "auto_safe", "accept", "dismiss")
+
+
+def _truncate_str(value: str, max_len: int):
+    s = "" if value is None else str(value)
+    if len(s) > max_len:
+        return s[:max_len], True
+    return s, False
+
+
+def _serialize_console_arg(arg, max_arg_len: int = _MAX_CONSOLE_ARG_LEN):
+    """Safely serialize a Playwright JSHandle console argument with a byte/char cap."""
+    try:
+        val = arg.json_value()
+    except Exception:
+        val = str(arg)
+    try:
+        encoded = json.dumps(val, ensure_ascii=False, default=str)
+    except Exception:
+        encoded = str(val)
+    if len(encoded) > max_arg_len:
+        return encoded[:max_arg_len], True
+    try:
+        # Ensure pure JSON-serializable value (fallback to string if custom type slipped in)
+        return json.loads(encoded), False
+    except Exception:
+        return encoded, False
+
 
 def _read_devtools_active_port(user_data_dir: str):
     """Read and strictly validate (port, ws_path) from Chrome's DevToolsActivePort."""
@@ -412,7 +444,11 @@ class BrowserManager(threading.Thread):
         self.latest_nav_id = {}
         self.latest_dom_id = {}
         self._page_frame_ids: Dict[str, set] = {}
+        self._page_openers: Dict[str, Optional[str]] = {}
         self._active_downloads: Dict[str, set] = {}
+        self._pending_dialogs: Dict[str, dict] = {}
+        self._console_counter = 0
+        self._dialog_counter = 0
         self.interaction_counter = 0
         self.primary_page = None
         self.pages_by_id = {}
@@ -704,6 +740,21 @@ class BrowserManager(threading.Thread):
             self.apply_capabilities(storage)
         return True
 
+    def _resolve_dialog_policy(self) -> str:
+        raw = str(getattr(self.cfg, "dialog_policy", "auto") or "auto").strip().lower()
+        is_headless = bool(getattr(self.cfg, "headless", True))
+        if raw == "auto":
+            policy = "auto_safe" if is_headless else "observe_cdp"
+        elif raw in _VALID_DIALOG_POLICIES:
+            policy = raw
+        else:
+            logger.warning("Unknown dialog_policy %r; falling back to auto", raw)
+            policy = "auto_safe" if is_headless else "observe_cdp"
+        if policy == "observe_cdp" and not getattr(self.cfg, "enable_cdp", True):
+            logger.warning("dialog_policy='observe_cdp' requires enable_cdp=True; falling back to auto_safe")
+            return "auto_safe"
+        return policy
+
     def apply_capabilities(self, storage) -> None:
         """Apply browser-mode/config capability flags onto a session StorageManager."""
         if storage is None:
@@ -719,6 +770,8 @@ class BrowserManager(threading.Thread):
             return
         caps = {
             "shadow_dom": "open_and_new_closed" if self.cfg.enable_dom_snapshots else "disabled",
+            "console": "supported" if getattr(self.cfg, "enable_console_capture", True) else "disabled",
+            "dialogs": "supported" if getattr(self.cfg, "enable_dialog_capture", True) else "disabled",
         }
         if self._cdp_attached:
             caps["downloads"] = "unsupported_main_chrome_no_defaults"
@@ -781,6 +834,9 @@ class BrowserManager(threading.Thread):
 
                     if getattr(self.cfg, 'enable_stealth_mode', False) and Stealth:
                         Stealth().apply_stealth_sync(self.context)
+                    storage = getattr(self.recorder, "storage", None)
+                    if storage is not None:
+                        self.apply_capabilities(storage)
                 
                 if self.cfg.enable_dom_snapshots:
                     self.context.add_init_script(SHADOW_TRACKER_JS)
@@ -1321,6 +1377,128 @@ class BrowserManager(threading.Thread):
     eventsToCapture.forEach(ev => {
         window.addEventListener(ev, interactionHandler, { capture: true, passive: true });
     });
+
+    // Non-blocking filechooser tracking (never suppresses native OS file picker)
+    window.addEventListener('click', (event) => {
+        const target = (event.composed && typeof event.composedPath === 'function' && event.composedPath().length > 0)
+            ? event.composedPath()[0]
+            : event.target;
+        if (target && target.tagName && target.tagName.toLowerCase() === 'input'
+                && String(target.type || '').toLowerCase() === 'file') {
+            let chooserMeta = '';
+            try {
+                chooserMeta = JSON.stringify({
+                    accept: target.accept || '',
+                    multiple: Boolean(target.multiple)
+                });
+            } catch (e) {}
+            emitInteraction({
+                event_type: 'filechooser',
+                target_tag: 'input',
+                target_selector: getCssSelector(target),
+                target_id: getNodeId(target),
+                target_text: '',
+                target_value: chooserMeta,
+                coordinates: null,
+                scroll_x: null,
+                scroll_y: null,
+                key: null,
+                key_code: null,
+                repeat: null,
+                modifiers: null,
+                clipboard_data: null,
+                files: null,
+                is_trusted: event.isTrusted
+            });
+        }
+    }, { capture: true, passive: true });
+
+    window.addEventListener('cancel', (event) => {
+        const target = (event.composed && typeof event.composedPath === 'function' && event.composedPath().length > 0)
+            ? event.composedPath()[0]
+            : event.target;
+        if (target && target.tagName && target.tagName.toLowerCase() === 'input'
+                && String(target.type || '').toLowerCase() === 'file') {
+            emitInteraction({
+                event_type: 'filechooser_cancel',
+                target_tag: 'input',
+                target_selector: getCssSelector(target),
+                target_id: getNodeId(target),
+                target_text: '',
+                target_value: null,
+                coordinates: null,
+                scroll_x: null,
+                scroll_y: null,
+                key: null,
+                key_code: null,
+                repeat: null,
+                modifiers: null,
+                clipboard_data: null,
+                files: null,
+                is_trusted: event.isTrusted
+            });
+        }
+    }, { capture: true, passive: true });
+
+    if (typeof window.showOpenFilePicker === 'function' && !window.__recorder_filePickerWrapped) {
+        try {
+            Object.defineProperty(window, '__recorder_filePickerWrapped', {
+                value: true,
+                writable: false,
+                configurable: false,
+                enumerable: false
+            });
+            const origPicker = window.showOpenFilePicker;
+            window.showOpenFilePicker = function(...args) {
+                let chooserMeta = '';
+                try { chooserMeta = JSON.stringify(args[0] || {}); } catch (e) {}
+                emitInteraction({
+                    event_type: 'filechooser',
+                    target_tag: 'window',
+                    target_selector: '',
+                    target_id: null,
+                    target_text: 'showOpenFilePicker',
+                    target_value: chooserMeta,
+                    coordinates: null,
+                    scroll_x: null,
+                    scroll_y: null,
+                    key: null,
+                    key_code: null,
+                    repeat: null,
+                    modifiers: null,
+                    clipboard_data: null,
+                    files: null,
+                    is_trusted: false
+                });
+                const p = origPicker.apply(this, args);
+                if (p && typeof p.then === 'function') {
+                    p.then(null, (err) => {
+                        if (err && err.name === 'AbortError') {
+                            emitInteraction({
+                                event_type: 'filechooser_cancel',
+                                target_tag: 'window',
+                                target_selector: '',
+                                target_id: null,
+                                target_text: 'showOpenFilePicker',
+                                target_value: null,
+                                coordinates: null,
+                                scroll_x: null,
+                                scroll_y: null,
+                                key: null,
+                                key_code: null,
+                                repeat: null,
+                                modifiers: null,
+                                clipboard_data: null,
+                                files: null,
+                                is_trusted: false
+                            });
+                        }
+                    });
+                }
+                return p;
+            };
+        } catch (e) {}
+    }
 })();
 """)
                 
@@ -1416,6 +1594,8 @@ class BrowserManager(threading.Thread):
 
                         self._collect_cookies_now()
                         self._drain_priority_commands(exiting=True)
+                        for pending_pid in list(self._pending_dialogs.keys()):
+                            self._flush_pending_dialog(pending_pid, action="unknown_open_at_close")
 
                         if self._cdp_attached:
                             if self.start_url and self._opened_own_page and not self._opened_own_page.is_closed():
@@ -1598,6 +1778,9 @@ class BrowserManager(threading.Thread):
             cdp.on("Network.webSocketFrameReceived", lambda event: self.recorder.attach_cdp_websocket_frame(event.get("requestId"), "RECEIVED", event.get("response", {})))
             cdp.on("Page.frameNavigated", lambda event: self._enqueue_command({"action": "navigation", "page_id": page_id, "event": event}, critical=True))
             cdp.on("Page.navigatedWithinDocument", lambda event: self._enqueue_command({"action": "navigatedWithinDocument", "page_id": page_id, "event": event}, critical=True))
+            if getattr(self.cfg, "enable_dialog_capture", True) and self._resolve_dialog_policy() == "observe_cdp":
+                cdp.on("Page.javascriptDialogOpening", lambda event: self._on_cdp_dialog_opening(page_id, event))
+                cdp.on("Page.javascriptDialogClosed", lambda event: self._on_cdp_dialog_closed(page_id, event))
             cdp.send("Network.enable")
             cdp.send("Page.enable")
         except Exception as e:
@@ -1636,6 +1819,29 @@ class BrowserManager(threading.Thread):
         self.pages_by_id[page_id] = page
         if self.primary_page is None:
             self.primary_page = page
+
+        opener_page_id = None
+        try:
+            opener_page = page.opener() if callable(getattr(page, "opener", None)) else None
+            if opener_page is not None:
+                opener_page_id = getattr(opener_page, "_page_id", None)
+        except Exception:
+            opener_page_id = None
+        self._page_openers[page_id] = opener_page_id
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None and self.recorder.can_admit_new():
+            import datetime
+            init_url = None
+            try:
+                init_url = getattr(page, "url", None) or None
+            except Exception:
+                init_url = None
+            storage.record_page_metadata(
+                page_id,
+                opener_page_id=opener_page_id,
+                initial_url=init_url,
+                created_time=datetime.datetime.now().isoformat(),
+            )
         
         # Playwright Events
         page.on("request", lambda r: self.recorder.handle_request(r, page_id))
@@ -1646,6 +1852,12 @@ class BrowserManager(threading.Thread):
         page.on("load", lambda p: self._enqueue_command({"action": "capture_dom", "reason": "initial_load", "page_id": page_id}, critical=False))
         page.on("framedetached", lambda f: self._on_frame_detached(page_id, f))
         page.on("download", lambda d: self._on_download(page_id, d))
+        if getattr(self.cfg, "enable_console_capture", True):
+            page.on("console", lambda m: self._on_console_message(page_id, m))
+            page.on("pageerror", lambda err: self._on_page_error(page_id, err))
+            page.on("crash", lambda p: self._on_page_crash(page_id, p))
+        if getattr(self.cfg, "enable_dialog_capture", True) and self._resolve_dialog_policy() != "observe_cdp":
+            page.on("dialog", lambda d: self._on_playwright_dialog(page_id, d))
         
         # Schedule CDP attachment outside the on("page") callback
         if self.cfg.enable_cdp:
@@ -1710,7 +1922,8 @@ class BrowserManager(threading.Thread):
             success=True,
             document_request_sequence=document_request_sequence,
             dom_snapshot_id=dom_snapshot_id,
-            error=None
+            error=None,
+            opener_page_id=self._page_openers.get(page_id),
         )
         self.recorder.submit_storage_task(
             WriteTask(
@@ -1730,7 +1943,215 @@ class BrowserManager(threading.Thread):
     def _handle_navigation_failed(self, page_id, event):
         pass
 
+    def _submit_stream_event(self, stream_name: str, filename: str, record: dict, *, required: bool) -> None:
+        try:
+            est_bytes = max(
+                256,
+                len(json.dumps(record, ensure_ascii=False, default=str).encode("utf-8")),
+            )
+        except Exception:
+            est_bytes = 512
+        self.recorder.submit_storage_task(
+            WriteTask(
+                kind="stream_jsonl",
+                payload=(stream_name, filename, record),
+                estimated_bytes=est_bytes,
+                required=required,
+            )
+        )
+
+    def _on_console_message(self, page_id: str, msg) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_console_capture", True):
+            return
+        try:
+            import datetime
+            raw_text = getattr(msg, "text", "") or ""
+            text, text_trunc = _truncate_str(raw_text, _MAX_CONSOLE_TEXT_LEN)
+            truncated = text_trunc
+            raw_args = list(getattr(msg, "args", None) or [])
+            if len(raw_args) > _MAX_CONSOLE_ARGS:
+                truncated = True
+                raw_args = raw_args[:_MAX_CONSOLE_ARGS]
+            serialized_args = []
+            for arg in raw_args:
+                if not self.running or not self.recorder.can_admit_new():
+                    return
+                val, arg_trunc = _serialize_console_arg(arg, _MAX_CONSOLE_ARG_LEN)
+                serialized_args.append(val)
+                if arg_trunc:
+                    truncated = True
+            loc = getattr(msg, "location", None) or {}
+            location = {
+                "url": loc.get("url", ""),
+                "lineNumber": loc.get("lineNumber"),
+                "columnNumber": loc.get("columnNumber"),
+            } if isinstance(loc, dict) else {}
+            with self.recorder.lock:
+                self._console_counter += 1
+                event_id = f"con-{self._console_counter:06d}"
+            record = {
+                "event_id": event_id,
+                "kind": "console",
+                "page_id": page_id,
+                "timestamp": datetime.datetime.now().isoformat(),
+                "type": getattr(msg, "type", "log") or "log",
+                "text": text,
+                "args": serialized_args,
+                "location": location,
+                "truncated": truncated,
+            }
+            self._submit_stream_event("console", "console.jsonl", record, required=False)
+        except Exception as exc:
+            logger.debug("console capture failed for %s: %s", page_id, exc)
+
+    def _on_page_error(self, page_id: str, error) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_console_capture", True):
+            return
+        try:
+            import datetime
+            raw_name = getattr(error, "name", None) or type(error).__name__
+            raw_msg = getattr(error, "message", None)
+            if raw_msg is None:
+                raw_msg = str(error)
+            raw_stack = getattr(error, "stack", None) or ""
+            msg, msg_trunc = _truncate_str(raw_msg, _MAX_CONSOLE_TEXT_LEN)
+            stack, stack_trunc = _truncate_str(raw_stack, _MAX_CONSOLE_STACK_LEN)
+            with self.recorder.lock:
+                self._console_counter += 1
+                event_id = f"err-{self._console_counter:06d}"
+            record = {
+                "event_id": event_id,
+                "kind": "pageerror",
+                "page_id": page_id,
+                "timestamp": datetime.datetime.now().isoformat(),
+                "name": str(raw_name),
+                "message": msg,
+                "stack": stack,
+                "truncated": msg_trunc or stack_trunc,
+            }
+            self._submit_stream_event("console", "console.jsonl", record, required=False)
+        except Exception as exc:
+            logger.debug("pageerror capture failed for %s: %s", page_id, exc)
+
+    def _on_page_crash(self, page_id: str, page) -> None:
+        url = ""
+        try:
+            url = getattr(page, "url", "") or ""
+        except Exception:
+            url = ""
+        logger.warning("Renderer crash detected on %s (%s)", page_id, url)
+        if not self.recorder.can_admit_new():
+            return
+        import datetime
+        with self.recorder.lock:
+            self._console_counter += 1
+            event_id = f"crash-{self._console_counter:06d}"
+        record = {
+            "event_id": event_id,
+            "kind": "crash",
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "url": url,
+            "message": "Renderer process crashed",
+        }
+        self._submit_stream_event("console", "console.jsonl", record, required=True)
+
+    def _on_playwright_dialog(self, page_id: str, dialog) -> None:
+        dialog_type = str(getattr(dialog, "type", "alert") or "alert").lower()
+        message = str(getattr(dialog, "message", "") or "")
+        default_prompt = getattr(dialog, "default_value", None)
+        policy = self._resolve_dialog_policy()
+        should_accept = False
+        if policy == "accept":
+            should_accept = True
+        elif policy == "dismiss":
+            should_accept = False
+        else:  # auto_safe
+            should_accept = dialog_type in ("alert", "beforeunload")
+        action = "accepted" if should_accept else "dismissed"
+        user_input = default_prompt if (should_accept and dialog_type == "prompt") else None
+        try:
+            if should_accept:
+                dialog.accept()
+            else:
+                dialog.dismiss()
+        except Exception as exc:
+            logger.debug("Dialog %s handling failed for %s: %s", dialog_type, page_id, exc)
+            action = "error"
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_dialog_capture", True):
+            return
+        import datetime
+        with self.recorder.lock:
+            self._dialog_counter += 1
+            dialog_id = f"dlg-{self._dialog_counter:06d}"
+        record = {
+            "dialog_id": dialog_id,
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "type": dialog_type,
+            "message": message,
+            "default_prompt": default_prompt,
+            "action": action,
+            "user_input": user_input,
+            "source": "playwright",
+        }
+        self._submit_stream_event("dialogs", "dialogs.jsonl", record, required=True)
+
+    def _on_cdp_dialog_opening(self, page_id: str, event: dict) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if not getattr(self.cfg, "enable_dialog_capture", True):
+            return
+        import datetime
+        with self.recorder.lock:
+            self._dialog_counter += 1
+            dialog_id = f"dlg-{self._dialog_counter:06d}"
+        self._pending_dialogs[page_id] = {
+            "dialog_id": dialog_id,
+            "page_id": page_id,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "type": str(event.get("type", "alert") or "alert").lower(),
+            "message": str(event.get("message", "") or ""),
+            "default_prompt": event.get("defaultPrompt"),
+            "url": event.get("url", ""),
+            "source": "cdp_observe",
+        }
+
+    def _on_cdp_dialog_closed(self, page_id: str, event: dict) -> None:
+        pending = self._pending_dialogs.pop(page_id, None)
+        if pending is None:
+            return
+        if not self.recorder.can_admit_new():
+            return
+        pending["action"] = "accepted" if event.get("result") else "dismissed"
+        pending["user_input"] = event.get("userInput")
+        self._submit_stream_event("dialogs", "dialogs.jsonl", pending, required=True)
+
+    def _flush_pending_dialog(self, page_id: str, action: str = "unknown_open_at_close") -> None:
+        pending = self._pending_dialogs.pop(page_id, None)
+        if pending is None:
+            return
+        if not self.recorder.can_admit_new():
+            return
+        pending["action"] = action
+        pending["user_input"] = None
+        self._submit_stream_event("dialogs", "dialogs.jsonl", pending, required=True)
+
     def _on_page_close(self, page_id):
+        self._flush_pending_dialog(page_id, action="unknown_open_at_close")
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None and hasattr(storage, "mark_page_closed"):
+            try:
+                storage.mark_page_closed(page_id)
+            except Exception:
+                pass
+        self._page_openers.pop(page_id, None)
         # Runs strictly on the Playwright thread — safe to cancel active downloads here.
         active_dls = self._active_downloads.pop(page_id, set())
         for dl in list(active_dls):

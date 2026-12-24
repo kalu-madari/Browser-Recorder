@@ -253,7 +253,7 @@ def test_slow_download_isolated_persists_real_file_and_pumps_events(tmp_path):
 
     session = json.loads((Path(storage.capture_dir) / "session.json").read_text(encoding="utf-8"))
     assert session["capabilities"]["downloads"] == "supported"
-    assert session["capabilities"]["shadow_dom"] == "open_and_new_closed"
+    assert session["capabilities"]["shadow_dom"] == "disabled"
 
 
 # ---------------------------------------------------------------------------

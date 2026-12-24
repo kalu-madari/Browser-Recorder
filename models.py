@@ -191,6 +191,7 @@ class NavigationRecord:
     document_request_sequence: Optional[int]
     dom_snapshot_id: Optional[str]
     error: Optional[str] = None
+    opener_page_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

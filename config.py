@@ -147,6 +147,9 @@ class AppConfig:
     enable_cdp: bool = True
     enable_dom_snapshots: bool = True
     enable_interactions: bool = True
+    enable_console_capture: bool = True
+    enable_dialog_capture: bool = True
+    dialog_policy: str = "auto"  # auto | observe_cdp | auto_safe | accept | dismiss
     enable_stealth_mode: bool = True
     headless: bool = True
     browser_mode: str = field(default_factory=_default_browser_mode)

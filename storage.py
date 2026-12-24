@@ -106,6 +106,7 @@ class StorageManager:
         self.lock = threading.RLock()
         self._open_handles: Dict[str, Any] = {}
         self.runtime_metrics: Dict[str, Any] = {}
+        self.pages_metadata: Dict[str, Dict[str, Any]] = {}
         self.capabilities: Dict[str, str] = {
             "downloads": "supported",
             "shadow_dom": "open_and_new_closed",
@@ -993,6 +994,33 @@ class StorageManager:
                 )
             )
             
+    def record_page_metadata(
+        self,
+        page_id: str,
+        *,
+        opener_page_id: Optional[str] = None,
+        initial_url: Optional[str] = None,
+        created_time: Optional[str] = None,
+    ) -> None:
+        if not page_id:
+            return
+        with self.lock:
+            entry = self.pages_metadata.setdefault(page_id, {})
+            if opener_page_id is not None or "opener_page_id" not in entry:
+                entry["opener_page_id"] = opener_page_id
+            if initial_url is not None and not entry.get("initial_url"):
+                entry["initial_url"] = initial_url
+            if created_time is not None and not entry.get("created_time"):
+                entry["created_time"] = created_time
+
+    def mark_page_closed(self, page_id: str, *, closed_time: Optional[str] = None) -> None:
+        if not page_id:
+            return
+        with self.lock:
+            entry = self.pages_metadata.get(page_id)
+            if entry is not None:
+                entry["closed_time"] = closed_time or datetime.now().isoformat()
+
     def write_session_info(self, session_status_override: Optional[str] = None) -> StorageWriteResult:
         with self.lock:
             temp_path = self.session_path + ".tmp"
@@ -1015,6 +1043,7 @@ class StorageManager:
                     "stats": self.stats,
                     "capabilities": dict(self.capabilities),
                     "runtime_metrics": dict(self.runtime_metrics),
+                    "pages": {k: dict(v) for k, v in self.pages_metadata.items()},
                     "context_cookies": self.final_cookies,
                 }
                 encoded = json.dumps(data, indent=2).encode("utf-8")
