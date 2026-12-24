@@ -1,20 +1,20 @@
 ---
 gsd_state_version: "1.0"
 milestone: v2.0
-current_phase: 11
-current_phase_name: Visual Capture, HAR Export & Timing Metadata
-status: milestone_complete
+status: completed
 stopped_at: Phase 11 completed — all 6 v2.0 phases done (486/486 tests passing)
-last_updated: "2026-12-24T16:49:00.000Z"
+last_updated: "2026-12-24T16:54:15.584Z"
 last_activity: 2026-12-24
-last_activity_desc: Phase 11 executed and verified (2/2 plans, 486/486 tests) — v2.0 complete
-state_head: 74f7feb
+last_activity_desc: Milestone v2.0 completed and archived
+state_head: ef5da905a04c1f0c0e44d8f5c4c5cc24ca65094f
 progress:
   total_phases: 6
   completed_phases: 6
   total_plans: 12
   completed_plans: 12
 milestone_name: Full-Fidelity Browser Capture
+current_phase: 11
+current_phase_name: Visual Capture, HAR Export & Timing Metadata
 ---
 
 # Project State
@@ -28,10 +28,10 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-24)
 
 ## Current Position
 
-Phase: 11 (6 of 6 in v2.0: Phases 6–11 — ALL COMPLETE)
-Plan: 12/12 plans complete
-Status: Milestone v2.0 complete (486/486 tests passing)
-Last activity: 2026-12-24 — Phase 11 executed and verified (2/2 plans, 486/486 tests)
+Phase: Milestone v2.0 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-24 — Milestone v2.0 completed and archived
 
 ## Performance Metrics
 
@@ -104,3 +104,7 @@ Decisions are logged in PROJECT.md Key Decisions table. Summary of roadmap-level
 Last session: 2026-12-24T16:37:58.212Z
 Stopped at: Phase 11 context gathered
 Resume file: .planning/phases/11-visual-capture-har-export-timing-metadata/11-CONTEXT.md
+
+## Operator Next Steps
+
+- Start the next milestone with /gsd-new-milestone

@@ -4,35 +4,40 @@
   "milestone": "v2.0",
   "phases": [
     {
-      "number": "1",
-      "name": "Capture Contract, Lifecycle & Test Bootstrap",
+      "number": "6",
+      "name": "Schema v3 Foundation & Replay Compatibility",
       "status": "complete"
     },
     {
-      "number": "2",
-      "name": "Replay Truthfulness, Strict Isolation & Path Safety",
+      "number": "7",
+      "name": "DOM & Interaction Completeness",
       "status": "complete"
     },
     {
-      "number": "3",
-      "name": "Async Persistence, Resource Bounds & Non-Blocking UX",
+      "number": "8",
+      "name": "Console, Errors, Dialogs & Browser Events",
       "status": "complete"
     },
     {
-      "number": "4",
-      "name": "Capture Completeness, Cleanup & Honest Config",
+      "number": "9",
+      "name": "Client-Side Storage & Live State",
       "status": "complete"
     },
     {
-      "number": "5",
-      "name": "Full Quality Gate, Dependency Pinning, CI & Docs",
+      "number": "10",
+      "name": "SSE, Workers & Cross-Context Messaging",
+      "status": "complete"
+    },
+    {
+      "number": "11",
+      "name": "Visual Capture, HAR Export & Timing Metadata",
       "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-discuss-phase",
-    "label": "Discuss the first phase",
-    "reason": "Project initialized — plan your first phase"
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
   },
-  "updated_at": "2026-12-24T13:34:03.545Z"
+  "updated_at": "2026-12-24T16:54:15.677Z"
 }
