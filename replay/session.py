@@ -42,6 +42,7 @@ from replay.matcher import RequestMatcher
 from replay.network import NetworkInterceptor
 from replay.pages import PageManager
 from replay.state import (
+    DialogReplayer,
     build_storage_init_script,
     normalize_cookie_for_playwright,
     partition_sse_events,
@@ -159,6 +160,8 @@ class ReplaySession:
         finally:
             self._shutdown()
 
+        self._finalize_expansion_honesty()
+
         for trunc in self.loader.truncated_files:
             msg = (
                 f"Truncated final JSONL record in {trunc['label']} "
@@ -250,6 +253,19 @@ class ReplaySession:
         # Note: capabilities["workers"] == "supported" without recorded workers.jsonl rows
         # does NOT fail replay (avoids false positives when a page created zero workers).
         for label, filename in _BEHAVIORAL_V2_STREAMS:
+            if filename == "dialogs.jsonl" and self.replay_dialogs:
+                replayer = DialogReplayer(
+                    strict=self.strict,
+                    on_warning=self._warn,
+                    on_fatal=self._on_mismatch,
+                )
+                loaded_dialogs = replayer.load(
+                    self.loader.iter_optional_jsonl(filename, label=label)
+                )
+                self._dialog_replayer = replayer
+                logger.info("Loaded %d recorded dialog(s) from %s", loaded_dialogs, filename)
+                continue
+
             if filename == "sse.jsonl" and self.replay_sse:
                 self._sse_by_seq, self._uncorrelated_sse_count = partition_sse_events(
                     self.loader.iter_optional_jsonl(filename, label=label)
@@ -349,10 +365,12 @@ class ReplaySession:
             on_warning=self._warn,
         )
 
-        self._context.on(
-            "page",
-            lambda page: page.on("websocket", self._on_page_websocket),
-        )
+        def _on_new_page(page) -> None:
+            page.on("websocket", self._on_page_websocket)
+            if self.replay_dialogs:
+                page.on("dialog", self._on_dialog)
+
+        self._context.on("page", _on_new_page)
         self._context.route_web_socket(
             re.compile(r"^wss?://", re.IGNORECASE),
             self._handle_websocket_route,
@@ -452,6 +470,70 @@ class ReplaySession:
         except Exception as exc:
             logger.debug("ws_route.close error: %s", exc)
         self._record_blocked_websocket(url, source="route_web_socket")
+
+    def _on_dialog(self, dialog) -> None:
+        """Delegate live Playwright dialog events to DialogReplayer safely."""
+        if self._dialog_replayer is None:
+            return
+        try:
+            self._dialog_replayer.handle_dialog(dialog)
+        except Exception as exc:
+            try:
+                dialog.dismiss()
+            except Exception:
+                pass
+            msg = f"Unexpected error in dialog handler: {exc}"
+            if self.strict:
+                self._on_mismatch(ReplayFatal(msg, detail=str(exc)))
+            else:
+                self._warn(ReplayWarning(msg, detail=str(exc)))
+
+    def _finalize_expansion_honesty(self) -> None:
+        """Report any uncorrelated or unconsumed SSE/dialog entries honestly."""
+        if self.replay_sse:
+            consumed = (
+                self.interceptor.consumed_sse_sequences
+                if self.interceptor is not None
+                else set()
+            )
+            unconsumed = sorted(set(self._sse_by_seq.keys()) - consumed)
+            if self._uncorrelated_sse_count > 0:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded SSE events ({self._uncorrelated_sse_count}) without transaction_sequence cannot be replayed in Strict Mock Mode",
+                        feature="SSE events",
+                        count=self._uncorrelated_sse_count,
+                    )
+                )
+            if unconsumed:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded SSE event sequence(s) ({len(unconsumed)}) were not consumed during replay",
+                        feature="SSE events",
+                        count=len(unconsumed),
+                        sequences=unconsumed,
+                    )
+                )
+
+        if self.replay_dialogs and self._dialog_replayer is not None:
+            unconsumed_dialogs = self._dialog_replayer.unconsumed_count
+            if unconsumed_dialogs > 0:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded dialogs ({unconsumed_dialogs}) were not consumed during replay",
+                        feature="dialogs",
+                        count=unconsumed_dialogs,
+                    )
+                )
+            unresolved_dialogs = self._dialog_replayer.unresolved_count
+            if unresolved_dialogs > 0:
+                self._unsupported(
+                    UnsupportedReplayFeature(
+                        f"Recorded dialogs ({unresolved_dialogs}) had unresolved error/unknown_open_at_close actions",
+                        feature="dialogs",
+                        count=unresolved_dialogs,
+                    )
+                )
 
     def _on_page_websocket(self, ws) -> None:
         """Catch WebSocket attempts that bypass route_web_socket (e.g. blob Workers)."""
