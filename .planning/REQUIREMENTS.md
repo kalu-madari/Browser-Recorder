@@ -22,9 +22,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 
 ### Content-Addressed Deduplication (`DED`)
 
-- [ ] **DED-01**: `StorageManager` deduplicates identical `resources/` response bodies by SHA-256 (controlled by `AppConfig.enable_dedup: bool = True`), reusing the existing file path on disk while keeping full `sha256`, `size`, and Windows path safety intact.
-- [ ] **DED-02**: `StorageManager.save_stream_artifact()` deduplicates identical `screenshots/` and `screencast/` artifacts by SHA-256 within each subdir when `enable_dedup=True`.
-- [ ] **DED-03**: Export `dedup_hits` and `dedup_bytes_saved` counters in `session.json["runtime_metrics"]`, keeping `replay/loader.py` and `har_exporter.py` 100% compatible with deduplicated captures.
+- [x] **DED-01**: `StorageManager` deduplicates identical `resources/` response bodies by SHA-256 (controlled by `AppConfig.enable_dedup: bool = True`), reusing the existing file path on disk while keeping full `sha256`, `size`, and Windows path safety intact.
+- [x] **DED-02**: `StorageManager.save_stream_artifact()` deduplicates identical `screenshots/` and `screencast/` artifacts by SHA-256 within each subdir when `enable_dedup=True`.
+- [x] **DED-03**: Export `dedup_hits` and `dedup_bytes_saved` counters in `session.json["runtime_metrics"]`, keeping `replay/loader.py` and `har_exporter.py` 100% compatible with deduplicated captures.
 
 ### Replay Expansion (`RPL`)
 
@@ -65,9 +65,9 @@ All 19 requirements across 7 categories (`CLI`, `DOC`, `GUI`, `DED`, `RPL`, `SCR
 | GUI-01 | Phase 13 | Complete |
 | GUI-02 | Phase 13 | Complete |
 | GUI-03 | Phase 13 | Complete |
-| DED-01 | Phase 14 | Pending |
-| DED-02 | Phase 14 | Pending |
-| DED-03 | Phase 14 | Pending |
+| DED-01 | Phase 14 | Complete |
+| DED-02 | Phase 14 | Complete |
+| DED-03 | Phase 14 | Complete |
 | RPL-08 | Phase 15 | Pending |
 | RPL-09 | Phase 15 | Pending |
 | RPL-10 | Phase 15 | Pending |
