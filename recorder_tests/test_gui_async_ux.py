@@ -1,6 +1,7 @@
 """Unit tests for Phase 3 non-blocking GUI async UX, bounded queues, and O(1) eviction."""
 
 import ast
+import gc
 import pathlib
 import queue
 import threading
@@ -111,9 +112,14 @@ def tk_app(tmp_path: pathlib.Path):
         if app.storage is not None:
             app.storage.close_handles()
         try:
-            root.destroy()
+            tk.Tk.destroy(root)
         except tk.TclError:
             pass
+        # Finalize any Tk Variable/widget wrappers on the Tcl thread so a later
+        # background worker thread cannot trigger Tcl finalizers during GC.
+        del app
+        del root
+        gc.collect()
 
 
 @pytest.mark.unit
@@ -312,19 +318,23 @@ def test_stop_recording_returns_immediately_without_blocking_tk(tk_app):
     app._stopping = True
     app._closing = True
     app._close_deadline = time.monotonic() + 15.0
+    orig_destroy = app.root.destroy
     app.root.destroy = lambda: destroy_calls.append(True)
-    app.gui_msg_queue.put_nowait({
-        "type": "STATE",
-        "state": "RECORDING_STOPPED",
-        "finalize_result": SessionFinalizeResult(ok=True, capture_dir=storage.capture_dir, session_status="COMPLETE"),
-        "from_browser_exit": False,
-    })
-    app.gui_msg_queue.put_nowait({"type": "STATE", "state": "READY_TO_DESTROY"})
-    app.poll_queues()
+    try:
+        app.gui_msg_queue.put_nowait({
+            "type": "STATE",
+            "state": "RECORDING_STOPPED",
+            "finalize_result": SessionFinalizeResult(ok=True, capture_dir=storage.capture_dir, session_status="COMPLETE"),
+            "from_browser_exit": False,
+        })
+        app.gui_msg_queue.put_nowait({"type": "STATE", "state": "READY_TO_DESTROY"})
+        app.poll_queues()
 
-    assert app._stopping is False
-    assert app._destroyed is True
-    assert destroy_calls == [True]
+        assert app._stopping is False
+        assert app._destroyed is True
+        assert destroy_calls == [True]
+    finally:
+        app.root.destroy = orig_destroy
 
 
 @pytest.mark.unit
