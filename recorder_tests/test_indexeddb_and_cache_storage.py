@@ -540,3 +540,349 @@ def test_cache_storage_body_capture_opaque_skip_and_caps(tmp_path):
     files = list((Path(storage.capture_dir) / "cache_storage_bodies").iterdir())
     assert len(files) == 1
     assert files[0].stat().st_size > 0
+
+
+@pytest.mark.unit
+def test_indexeddb_binary_two_pass_and_caps_unit(tmp_path):
+    """CAP-02 unit: strip binary_artifacts from snapshot JSON, validate base64, enforce caps, synthetic names."""
+    bin_ok = b"\x00\x01\x02\x03\x04\x05"
+    bin_ok_b64 = base64.b64encode(bin_ok).decode("ascii")
+    bin_big = b"B" * 64
+    bin_big_b64 = base64.b64encode(bin_big).decode("ascii")
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "c"),
+        enable_indexeddb_capture=True,
+        max_idb_binary_bytes=32,
+        max_indexeddb_size=4096,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=8), cfg=cfg)
+    bm.running = True
+
+    class _FakePage:
+        def evaluate(self, js, arg=None):
+            return {
+                "origin": "http://127.0.0.1",
+                "truncated": False,
+                "databases": [
+                    {
+                        "name": "../../evil-db",
+                        "version": 1,
+                        "truncated": False,
+                        "object_stores": [
+                            {
+                                "name": "../evil-store",
+                                "records": [
+                                    {"key": "k1", "value": {"raw": {"__type": "Uint8Array", "byteLength": 6}}}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "binary_artifacts": [
+                    {
+                        "database": "../../evil-db",
+                        "store": "../evil-store",
+                        "key_preview": "k1",
+                        "type": "Uint8Array",
+                        "byte_length": len(bin_ok),
+                        "mime_type": None,
+                        "file_name": "../../secret.bin",
+                        "data_b64": bin_ok_b64,
+                        "truncated": False,
+                        "truncation_reason": None,
+                    },
+                    {
+                        "database": "db",
+                        "store": "s",
+                        "key_preview": "dup",
+                        "type": "ArrayBuffer",
+                        "byte_length": len(bin_ok),
+                        "mime_type": None,
+                        "file_name": None,
+                        "data_b64": bin_ok_b64,
+                        "truncated": False,
+                        "truncation_reason": None,
+                    },
+                    {
+                        "database": "db",
+                        "store": "s",
+                        "key_preview": "bad",
+                        "type": "Uint8Array",
+                        "byte_length": 4,
+                        "mime_type": None,
+                        "file_name": None,
+                        "data_b64": "%%%INVALID%%%",
+                        "truncated": False,
+                        "truncation_reason": None,
+                    },
+                    {
+                        "database": "db",
+                        "store": "s",
+                        "key_preview": "py_big",
+                        "type": "Blob",
+                        "byte_length": len(bin_big),
+                        "mime_type": "application/octet-stream",
+                        "file_name": None,
+                        "data_b64": bin_big_b64,
+                        "truncated": False,
+                        "truncation_reason": None,
+                    },
+                    {
+                        "database": "db",
+                        "store": "s",
+                        "key_preview": "js_big",
+                        "type": "File",
+                        "byte_length": 5000,
+                        "mime_type": "application/octet-stream",
+                        "file_name": "huge.bin",
+                        "data_b64": None,
+                        "truncated": True,
+                        "truncation_reason": "max_idb_binary_bytes",
+                    },
+                ],
+            }
+
+    bm._capture_indexeddb(_FakePage(), "page-001", "unit")
+    recorder.seal_and_flush()
+    storage.finalize()
+
+    idb_jsonl = Path(storage.capture_dir) / "indexeddb.jsonl"
+    raw_jsonl = idb_jsonl.read_text(encoding="utf-8")
+    assert "data_b64" not in raw_jsonl
+    assert "binary_artifacts" not in raw_jsonl
+
+    rows = _read_jsonl(idb_jsonl)
+    snap_row = rows[0]
+    assert snap_row["artifact_path"] is not None
+    snap_path = Path(storage.capture_dir) / Path(*snap_row["artifact_path"].split("/"))
+    snap_data = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert "binary_artifacts" not in snap_data
+    assert "data_b64" not in snap_path.read_text(encoding="utf-8")
+
+    bin_rows = [r for r in rows[1:] if r.get("kind") == "binary_artifact"]
+    by_key = {r["key_preview"]: r for r in bin_rows}
+    assert "bad" not in by_key
+
+    assert by_key["k1"]["artifact_path"] == "indexeddb/idb-000001_bin_0000.bin"
+    assert ".." not in by_key["k1"]["artifact_path"]
+    assert by_key["k1"]["artifact_path"] == by_key["dup"]["artifact_path"]
+    assert storage.dedup_hits >= 1
+    assert (Path(storage.capture_dir) / Path(*by_key["k1"]["artifact_path"].split("/"))).read_bytes() == bin_ok
+
+    assert by_key["py_big"]["truncated"] is True
+    assert by_key["py_big"]["truncation_reason"] == "max_idb_binary_bytes"
+    assert by_key["py_big"]["artifact_path"] is None
+
+    assert by_key["js_big"]["truncated"] is True
+    assert by_key["js_big"]["truncation_reason"] == "max_idb_binary_bytes"
+    assert by_key["js_big"]["artifact_path"] is None
+
+    # Verify combined max_indexeddb_size blocks oversized binary cleanly without dangling file
+    cfg2 = AppConfig(
+        output_dir=str(tmp_path / "c_total"),
+        enable_indexeddb_capture=True,
+        max_idb_binary_bytes=1024,
+        max_indexeddb_size=320,
+    )
+    storage2 = StorageManager(cfg2.output_dir, cfg=cfg2)
+    recorder2 = NetworkRecorder(storage2, None, cfg=cfg2)
+    recorder2.start_recording()
+    bm2 = bm_mod.BrowserManager(recorder2, queue.Queue(maxsize=8), cfg=cfg2)
+    bm2.running = True
+    big_total = b"T" * 200
+    big_total_b64 = base64.b64encode(big_total).decode("ascii")
+
+    class _FakePage2:
+        def evaluate(self, js, arg=None):
+            return {
+                "origin": "http://127.0.0.1",
+                "truncated": False,
+                "databases": [{"name": "d", "version": 1, "truncated": False, "object_stores": []}],
+                "binary_artifacts": [
+                    {
+                        "database": "d",
+                        "store": "s",
+                        "key_preview": "overflow",
+                        "type": "Blob",
+                        "byte_length": len(big_total),
+                        "mime_type": "application/octet-stream",
+                        "file_name": None,
+                        "data_b64": big_total_b64,
+                        "truncated": False,
+                        "truncation_reason": None,
+                    }
+                ],
+            }
+
+    bm2._capture_indexeddb(_FakePage2(), "page-001", "unit")
+    recorder2.seal_and_flush()
+    storage2.finalize()
+    rows2 = _read_jsonl(Path(storage2.capture_dir) / "indexeddb.jsonl")
+    assert len(rows2) == 2
+    assert rows2[1]["kind"] == "binary_artifact"
+    assert rows2[1]["truncated"] is True
+    assert rows2[1]["truncation_reason"] == "max_indexeddb_size"
+    assert rows2[1]["artifact_path"] is None
+    assert not list((Path(storage2.capture_dir) / "indexeddb").glob("*_bin_*"))
+
+
+@pytest.mark.integration
+def test_live_indexeddb_binary_export_and_ghost_db_guard(tmp_path):
+    """CAP-02 live Chromium: ArrayBuffer, sliced Uint8Array, >70 KiB Blob/File, dedup, ghost-DB guard."""
+    server, port = _start_server()
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "captures"),
+        headless=True,
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud"),
+        enable_dom_snapshots=False,
+        enable_interactions=False,
+        enable_web_storage_capture=False,
+        enable_indexeddb_capture=True,
+        enable_indexeddb_mutations=False,
+        enable_cache_storage_capture=False,
+        enable_live_cookies=False,
+        max_idb_binary_bytes=2 * 1024 * 1024,
+        max_indexeddb_size=25 * 1024 * 1024,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    ctrl_q: queue.Queue = queue.Queue(maxsize=64)
+    bm = bm_mod.BrowserManager(
+        recorder,
+        ctrl_q,
+        start_url=f"http://127.0.0.1:{port}/",
+        browser_mode="isolated",
+        cfg=cfg,
+    )
+
+    try:
+        bm.start()
+        assert _wait_ready(ctrl_q), "Browser did not reach READY state"
+        time.sleep(1.0)
+
+        bm._enqueue_command(
+            {
+                "action": "evaluate",
+                "js": """(async () => {
+                    window.__testPageErrors = [];
+                    window.addEventListener('unhandledrejection', (e) => window.__testPageErrors.push(String(e.reason)));
+                    window.addEventListener('error', (e) => window.__testPageErrors.push(String(e.message)));
+
+                    await new Promise((resolve, reject) => {
+                        const req = indexedDB.open('bin_db', 1);
+                        req.onupgradeneeded = (ev) => {
+                            const db = ev.target.result;
+                            db.createObjectStore('bins', { keyPath: 'id' });
+                        };
+                        req.onsuccess = (ev) => {
+                            const db = ev.target.result;
+                            const tx = db.transaction('bins', 'readwrite');
+                            const store = tx.objectStore('bins');
+
+                            // Sliced Uint8Array with non-zero byteOffset (should export [10, 11, 12, 13])
+                            const backing = new Uint8Array([99, 98, 10, 11, 12, 13, 97, 96]);
+                            const sliced = backing.subarray(2, 6);
+
+                            // ArrayBuffer
+                            const ab = new Uint8Array([20, 21, 22, 23, 24]).buffer;
+
+                            // >70 KiB Blob (triggers chunked Base64 & second pass)
+                            const blobBytes = new Uint8Array(70000);
+                            for (let i = 0; i < blobBytes.length; i++) blobBytes[i] = i % 251;
+                            const bigBlob = new Blob([blobBytes], { type: 'application/octet-stream' });
+
+                            // File with identical bytes -> deduped!
+                            const dupFile = new File([blobBytes], 'dup.bin', { type: 'application/octet-stream' });
+
+                            store.put({ id: 'b1', raw: sliced, ab: ab, blob: bigBlob, file: dupFile });
+                            tx.oncomplete = () => { db.close(); resolve(); };
+                            tx.onerror = () => reject(tx.error);
+                        };
+                        req.onerror = () => reject(req.error);
+                    });
+
+                    // Ghost-DB guard probe: monkey-patch databases() to include a nonexistent DB name
+                    window.__ghostOrigDatabases = indexedDB.databases.bind(indexedDB);
+                    indexedDB.databases = async () => {
+                        const real = await window.__ghostOrigDatabases();
+                        return real.concat([{ name: 'ghost_nonexistent_db', version: 1 }]);
+                    };
+                })()""",
+            },
+            critical=True,
+        )
+        time.sleep(0.8)
+        bm._enqueue_command(
+            {"action": "capture_storage", "page_id": "page-001", "reason": "manual"},
+            critical=True,
+        )
+        time.sleep(1.5)
+
+        result = finalize_capture_session(
+            recorder, bm, storage, stop_browser=True, drain_timeout=5.0, join_timeout=15.0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.ok is True, f"Finalize failed: {result.storage_errors}"
+
+    idb_jsonl = Path(storage.capture_dir) / "indexeddb.jsonl"
+    rows = _read_jsonl(idb_jsonl)
+    assert rows, "Expected indexeddb.jsonl rows"
+
+    snap_row = rows[0]
+    assert snap_row["artifact_path"] is not None
+    # Ghost DB must NOT appear in any snapshot row
+    snap_rows = [r for r in rows if r.get("kind") != "binary_artifact"]
+    assert snap_rows
+    for sr in snap_rows:
+        assert all(d["name"] != "ghost_nonexistent_db" for d in sr["databases"])
+
+    snap_data = json.loads(
+        (Path(storage.capture_dir) / Path(*snap_row["artifact_path"].split("/"))).read_text(encoding="utf-8")
+    )
+    assert "binary_artifacts" not in snap_data
+    db = next(d for d in snap_data["databases"] if d["name"] == "bin_db")
+    rec_val = db["object_stores"][0]["records"][0]["value"]
+    assert rec_val["raw"] == {"__type": "Uint8Array", "byteLength": 4}
+    assert rec_val["ab"] == {"__type": "ArrayBuffer", "byteLength": 5}
+    assert rec_val["blob"] == {"__type": "Blob", "byteLength": 70000, "type": "application/octet-stream"}
+    assert rec_val["file"]["__type"] == "File"
+    assert rec_val["file"]["name"] == "dup.bin"
+    assert rec_val["file"]["byteLength"] == 70000
+
+    bin_rows = [
+        r
+        for r in rows[1:]
+        if r.get("kind") == "binary_artifact" and r.get("snapshot_id") == snap_row["snapshot_id"]
+    ]
+    assert len(bin_rows) == 4
+    by_type = {r["type"]: r for r in bin_rows}
+
+    sliced_bytes = (Path(storage.capture_dir) / Path(*by_type["Uint8Array"]["artifact_path"].split("/"))).read_bytes()
+    assert sliced_bytes == bytes([10, 11, 12, 13])
+
+    ab_bytes = (Path(storage.capture_dir) / Path(*by_type["ArrayBuffer"]["artifact_path"].split("/"))).read_bytes()
+    assert ab_bytes == bytes([20, 21, 22, 23, 24])
+
+    expected_blob = bytes(i % 251 for i in range(70000))
+    blob_path = by_type["Blob"]["artifact_path"]
+    file_path = by_type["File"]["artifact_path"]
+    assert blob_path == file_path, "Identical Blob and File payloads should deduplicate"
+    assert (Path(storage.capture_dir) / Path(*blob_path.split("/"))).read_bytes() == expected_blob
+    assert storage.dedup_hits >= 1
+
+    # No console/page errors from TransactionInactiveError or RangeError
+    console_rows = _read_jsonl(Path(storage.capture_dir) / "console.jsonl")
+    for cr in console_rows:
+        txt = str(cr.get("text", ""))
+        assert "TransactionInactiveError" not in txt
+        assert "RangeError" not in txt

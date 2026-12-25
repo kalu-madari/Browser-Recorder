@@ -2426,8 +2426,18 @@ class BrowserManager(threading.Thread):
         storage = getattr(self.recorder, "storage", None)
         if storage is not None:
             self._sync_storage_session_refs(storage)
+        max_bin = int(getattr(self.cfg, "max_idb_binary_bytes", 2 * 1024 * 1024))
+        max_total = int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024))
+        remaining_total = max(0, max_total - self._idb_bytes_written)
         try:
-            snap = page.evaluate(INDEXEDDB_SNAPSHOT_JS, {"maxRecordsPerStore": 1000})
+            snap = page.evaluate(
+                INDEXEDDB_SNAPSHOT_JS,
+                {
+                    "maxRecordsPerStore": 1000,
+                    "maxBinaryBytes": max_bin,
+                    "remainingTotalBytes": remaining_total,
+                },
+            )
         except Exception as exc:
             logger.debug("indexeddb snapshot failed for %s: %s", page_id, exc)
             return
@@ -2436,11 +2446,14 @@ class BrowserManager(threading.Thread):
         if not self.recorder.can_admit_new():
             return
         import datetime
-        raw_bytes = json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8")
+        snap_clean = dict(snap)
+        binary_artifacts = snap_clean.pop("binary_artifacts", None)
+        if not isinstance(binary_artifacts, list):
+            binary_artifacts = []
+        raw_bytes = json.dumps(snap_clean, ensure_ascii=False, default=str).encode("utf-8")
         with self.recorder.lock:
             self._idb_counter += 1
             idb_id = f"idb-{self._idb_counter:06d}"
-        max_total = int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024))
         db_summaries = [
             {
                 "name": db.get("name"),
@@ -2448,18 +2461,19 @@ class BrowserManager(threading.Thread):
                 "store_count": len(db.get("object_stores", [])),
                 "truncated": bool(db.get("truncated", False)),
             }
-            for db in snap.get("databases", [])
+            for db in snap_clean.get("databases", [])
         ]
+        origin = snap_clean.get("origin", "")
         record = {
             "snapshot_id": idb_id,
             "page_id": page_id,
-            "origin": snap.get("origin", ""),
+            "origin": origin,
             "reason": reason,
             "timestamp": datetime.datetime.now().isoformat(),
             "database_count": len(db_summaries),
             "databases": db_summaries,
             "size": len(raw_bytes),
-            "truncated": bool(snap.get("truncated", False)),
+            "truncated": bool(snap_clean.get("truncated", False)),
             "truncation_reason": None,
             "artifact_path": None,
         }
@@ -2486,6 +2500,72 @@ class BrowserManager(threading.Thread):
                 required=False,
             )
         )
+
+        for idx, item in enumerate(binary_artifacts):
+            if not isinstance(item, dict):
+                continue
+            item_trunc = bool(item.get("truncated", False))
+            trunc_reason = item.get("truncation_reason")
+            if item.get("read_error") and not trunc_reason:
+                trunc_reason = "read_error"
+            b64_data = item.get("data_b64")
+            bin_rec = {
+                "kind": "binary_artifact",
+                "snapshot_id": idb_id,
+                "page_id": page_id,
+                "origin": origin,
+                "database": item.get("database"),
+                "store": item.get("store"),
+                "key_preview": item.get("key_preview"),
+                "type": item.get("type"),
+                "byte_length": item.get("byte_length"),
+                "mime_type": item.get("mime_type"),
+                "file_name": item.get("file_name"),
+                "truncated": item_trunc,
+                "truncation_reason": trunc_reason,
+                "artifact_path": None,
+            }
+            if item_trunc or not b64_data:
+                self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
+                continue
+            if not isinstance(b64_data, str):
+                logger.debug("Non-string indexeddb data_b64 for %s", page_id)
+                continue
+            try:
+                raw_bin = base64.b64decode(b64_data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                logger.debug("Invalid base64 indexeddb binary for %s: %s", page_id, exc)
+                continue
+            bin_len = len(raw_bin)
+            bin_rec["byte_length"] = bin_len
+            if bin_len > max_bin:
+                bin_rec["truncated"] = True
+                bin_rec["truncation_reason"] = "max_idb_binary_bytes"
+                self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
+                continue
+            if (self._idb_bytes_written + bin_len) > max_total:
+                bin_rec["truncated"] = True
+                bin_rec["truncation_reason"] = "max_indexeddb_size"
+                self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
+                continue
+            self._idb_bytes_written += bin_len
+            bin_name = f"{idb_id}_bin_{idx:04d}.bin"
+            self.recorder.submit_storage_task(
+                WriteTask(
+                    kind="stream_artifact",
+                    payload=(
+                        "indexeddb",
+                        "indexeddb",
+                        bin_name,
+                        raw_bin,
+                        "indexeddb.jsonl",
+                        bin_rec,
+                        "artifact_path",
+                    ),
+                    estimated_bytes=bin_len + 256,
+                    required=False,
+                )
+            )
 
     def _capture_cache_storage(self, page, page_id: str, reason: str) -> None:
         if not getattr(self.cfg, "enable_cache_storage_capture", True):

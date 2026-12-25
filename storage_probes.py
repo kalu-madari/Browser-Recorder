@@ -261,16 +261,110 @@ WEB_STORAGE_SNAPSHOT_JS = """(() => {
 
 INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
     const maxRecords = (opts && opts.maxRecordsPerStore) ? opts.maxRecordsPerStore : 1000;
+    const maxBinaryBytes = (opts && typeof opts.maxBinaryBytes === 'number') ? opts.maxBinaryBytes : (2 * 1024 * 1024);
+    const initialRemaining = (opts && typeof opts.remainingTotalBytes === 'number') ? opts.remainingTotalBytes : (25 * 1024 * 1024);
+    let remainingBinaryBudget = Math.max(0, initialRemaining);
     const MAX_DEPTH = 12;
+
+    function uint8ToBase64(bytes) {
+        const CHUNK = 0x4000;
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+        return btoa(bin);
+    }
+
+    function makeKeyPreview(k) {
+        try {
+            if (typeof k === 'string') return k.slice(0, 120);
+            if (typeof k === 'number' || typeof k === 'boolean') return String(k);
+            return JSON.stringify(k).slice(0, 120);
+        } catch (e) {
+            return String(k).slice(0, 120);
+        }
+    }
 
     let origin = '';
     try { origin = String(window.location ? window.location.origin : ''); } catch (e) {}
 
     if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
-        return { origin: origin, databases: [], truncated: false };
+        return { origin: origin, databases: [], binary_artifacts: [], truncated: false };
     }
 
-    function safeVal(v, seen, depth) {
+    const pendingBinaries = [];
+
+    function pushBinaryBuffer(ctx, typeName, byteLen, copyFn) {
+        if (!ctx) return;
+        if (byteLen > maxBinaryBytes) {
+            pendingBinaries.push({
+                database: ctx.database,
+                store: ctx.store,
+                key_preview: ctx.key_preview,
+                type: typeName,
+                byte_length: byteLen,
+                mime_type: null,
+                file_name: null,
+                bytes: null,
+                blobRef: null,
+                truncated: true,
+                truncation_reason: 'max_idb_binary_bytes'
+            });
+            return;
+        }
+        if (byteLen > remainingBinaryBudget) {
+            pendingBinaries.push({
+                database: ctx.database,
+                store: ctx.store,
+                key_preview: ctx.key_preview,
+                type: typeName,
+                byte_length: byteLen,
+                mime_type: null,
+                file_name: null,
+                bytes: null,
+                blobRef: null,
+                truncated: true,
+                truncation_reason: 'max_indexeddb_size'
+            });
+            return;
+        }
+        let copied = null;
+        try {
+            copied = copyFn();
+        } catch (e) {
+            pendingBinaries.push({
+                database: ctx.database,
+                store: ctx.store,
+                key_preview: ctx.key_preview,
+                type: typeName,
+                byte_length: byteLen,
+                mime_type: null,
+                file_name: null,
+                bytes: null,
+                blobRef: null,
+                truncated: false,
+                truncation_reason: 'read_error',
+                read_error: String(e)
+            });
+            return;
+        }
+        remainingBinaryBudget -= byteLen;
+        pendingBinaries.push({
+            database: ctx.database,
+            store: ctx.store,
+            key_preview: ctx.key_preview,
+            type: typeName,
+            byte_length: byteLen,
+            mime_type: null,
+            file_name: null,
+            bytes: copied,
+            blobRef: null,
+            truncated: false,
+            truncation_reason: null
+        });
+    }
+
+    function safeVal(v, seen, depth, ctx) {
         if (v === null || v === undefined) return v;
         const t = typeof v;
         if (t === 'string' || t === 'number' || t === 'boolean') return v;
@@ -280,29 +374,67 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
         if (v instanceof Date) return v.toISOString();
         if (v instanceof RegExp) return String(v);
         if (typeof ArrayBuffer !== 'undefined' && v instanceof ArrayBuffer) {
+            pushBinaryBuffer(ctx, 'ArrayBuffer', v.byteLength, () => new Uint8Array(v).slice());
             return { __type: 'ArrayBuffer', byteLength: v.byteLength };
         }
         if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(v)) {
+            const typeName = (v.constructor && v.constructor.name) ? v.constructor.name : 'TypedArray';
+            pushBinaryBuffer(
+                ctx,
+                typeName,
+                v.byteLength,
+                () => new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice()
+            );
             return {
-                __type: (v.constructor && v.constructor.name) ? v.constructor.name : 'TypedArray',
+                __type: typeName,
                 byteLength: v.byteLength
             };
         }
         if (typeof File !== 'undefined' && v instanceof File) {
+            if (ctx) {
+                pendingBinaries.push({
+                    database: ctx.database,
+                    store: ctx.store,
+                    key_preview: ctx.key_preview,
+                    type: 'File',
+                    byte_length: v.size,
+                    mime_type: v.type || null,
+                    file_name: v.name || null,
+                    bytes: null,
+                    blobRef: v,
+                    truncated: false,
+                    truncation_reason: null
+                });
+            }
             return { __type: 'File', name: v.name, byteLength: v.size, type: v.type };
         }
         if (typeof Blob !== 'undefined' && v instanceof Blob) {
+            if (ctx) {
+                pendingBinaries.push({
+                    database: ctx.database,
+                    store: ctx.store,
+                    key_preview: ctx.key_preview,
+                    type: 'Blob',
+                    byte_length: v.size,
+                    mime_type: v.type || null,
+                    file_name: null,
+                    bytes: null,
+                    blobRef: v,
+                    truncated: false,
+                    truncation_reason: null
+                });
+            }
             return { __type: 'Blob', byteLength: v.size, type: v.type };
         }
         if (seen.has(v)) return '[Circular]';
         seen.add(v);
         if (Array.isArray(v)) {
-            return v.map((item) => safeVal(item, seen, depth + 1));
+            return v.map((item) => safeVal(item, seen, depth + 1, ctx));
         }
         const out = {};
         try {
             for (const k of Object.keys(v)) {
-                out[k] = safeVal(v[k], seen, depth + 1);
+                out[k] = safeVal(v[k], seen, depth + 1, ctx);
             }
         } catch (e) {
             return String(v);
@@ -310,7 +442,7 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
         return out;
     }
 
-    function readStore(store, limit) {
+    function readStore(store, limit, dbName, storeName) {
         return new Promise((resolve) => {
             const records = [];
             let truncated = false;
@@ -321,6 +453,7 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
                 resolve({ records: [], truncated: false, error: String(e) });
                 return;
             }
+            // Synchronous cursor handler: ZERO awaits before cursor.continue().
             req.onsuccess = (ev) => {
                 const cursor = ev.target.result;
                 if (!cursor) {
@@ -332,9 +465,15 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
                     resolve({ records: records, truncated: true });
                     return;
                 }
+                const keySafe = safeVal(cursor.key, new WeakSet(), 0, null);
+                const ctx = {
+                    database: dbName,
+                    store: storeName,
+                    key_preview: makeKeyPreview(keySafe)
+                };
                 records.push({
-                    key: safeVal(cursor.key, new WeakSet(), 0),
-                    value: safeVal(cursor.value, new WeakSet(), 0)
+                    key: keySafe,
+                    value: safeVal(cursor.value, new WeakSet(), 0, ctx)
                 });
                 cursor.continue();
             };
@@ -355,10 +494,17 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
                 resolve(null);
                 return;
             }
+            openReq.onupgradeneeded = () => {
+                try { openReq.transaction.abort(); } catch (e) {}
+                resolve(null);
+            };
             openReq.onerror = () => resolve(null);
             openReq.onblocked = () => resolve(null);
             openReq.onsuccess = async () => {
                 const db = openReq.result;
+                db.onversionchange = () => {
+                    try { db.close(); } catch (e) {}
+                };
                 let dbTrunc = false;
                 const stores = [];
                 try {
@@ -368,7 +514,7 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
                         try {
                             tx = db.transaction(sName, 'readonly');
                             const store = tx.objectStore(sName);
-                            const dumped = await readStore(store, maxRecords);
+                            const dumped = await readStore(store, maxRecords, info.name, sName);
                             if (dumped.truncated) dbTrunc = true;
                             stores.push({
                                 name: sName,
@@ -397,7 +543,7 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
     try {
         dbInfos = await indexedDB.databases();
     } catch (e) {
-        return { origin: origin, databases: [], truncated: false };
+        return { origin: origin, databases: [], binary_artifacts: [], truncated: false };
     }
 
     const databases = [];
@@ -409,7 +555,78 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
             databases.push(dumped);
         }
     }
-    return { origin: origin, databases: databases, truncated: anyTrunc };
+
+    // Pass 2: encode deferred binary buffers and read Blob/File slices outside any cursor/transaction.
+    const binaryArtifacts = [];
+    for (const item of pendingBinaries) {
+        const base = {
+            database: item.database,
+            store: item.store,
+            key_preview: item.key_preview,
+            type: item.type,
+            byte_length: item.byte_length,
+            mime_type: item.mime_type,
+            file_name: item.file_name,
+            data_b64: null,
+            truncated: Boolean(item.truncated),
+            truncation_reason: item.truncation_reason || null
+        };
+        if (item.read_error) {
+            base.read_error = item.read_error;
+        }
+        if (base.truncated || item.read_error) {
+            binaryArtifacts.push(base);
+            continue;
+        }
+        if (item.bytes) {
+            try {
+                base.data_b64 = uint8ToBase64(item.bytes);
+            } catch (e) {
+                base.read_error = String(e);
+                base.truncation_reason = 'read_error';
+            }
+            binaryArtifacts.push(base);
+            continue;
+        }
+        if (item.blobRef) {
+            if (item.byte_length > maxBinaryBytes) {
+                base.truncated = true;
+                base.truncation_reason = 'max_idb_binary_bytes';
+                binaryArtifacts.push(base);
+                continue;
+            }
+            if (item.byte_length > remainingBinaryBudget) {
+                base.truncated = true;
+                base.truncation_reason = 'max_indexeddb_size';
+                binaryArtifacts.push(base);
+                continue;
+            }
+            try {
+                const sliced = item.blobRef.slice(0, maxBinaryBytes);
+                const ab = await sliced.arrayBuffer();
+                const u8 = new Uint8Array(ab);
+                if (u8.byteLength > remainingBinaryBudget) {
+                    base.truncated = true;
+                    base.truncation_reason = 'max_indexeddb_size';
+                } else {
+                    remainingBinaryBudget -= u8.byteLength;
+                    base.data_b64 = uint8ToBase64(u8);
+                    base.byte_length = u8.byteLength;
+                }
+            } catch (e) {
+                base.read_error = String(e);
+                base.truncation_reason = 'read_error';
+            }
+            binaryArtifacts.push(base);
+        }
+    }
+
+    return {
+        origin: origin,
+        databases: databases,
+        binary_artifacts: binaryArtifacts,
+        truncated: anyTrunc
+    };
 }"""
 
 
