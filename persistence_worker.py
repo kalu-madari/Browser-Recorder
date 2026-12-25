@@ -9,12 +9,12 @@ Lock-ordering invariant:
 """
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 import logging
 import os
 import threading
 import time
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
 from config import AppConfig, config
 from models import BodyStatus, ResourceRecord
@@ -82,12 +82,14 @@ class PersistenceWorker:
         cfg: Optional[AppConfig] = None,
         *,
         name: str = "PersistenceWorker",
+        on_txn_finalized: Optional[Callable[[dict], None]] = None,
     ):
         self.storage = storage
         self.cfg = cfg if cfg is not None else config
         self.max_items = int(self.cfg.max_persist_queue_items)
         self.max_bytes = int(self.cfg.max_persist_queue_bytes)
         self._name = name
+        self.on_txn_finalized = on_txn_finalized
 
         self._cond = threading.Condition(threading.Lock())
         self._queue: Deque[WriteTask] = deque()
@@ -466,6 +468,32 @@ class PersistenceWorker:
                     txn.post_data_file = resolved_path
 
             self.storage.finalize_transaction(txn)
+            callback = self.on_txn_finalized
+            if callback is not None:
+                res_obj = txn.resource
+                if res_obj is None:
+                    resource_dict = None
+                elif is_dataclass(res_obj) and not isinstance(res_obj, type):
+                    resource_dict = asdict(res_obj)
+                elif isinstance(res_obj, dict):
+                    resource_dict = dict(res_obj)
+                else:
+                    resource_dict = None
+                meta = {
+                    "sequence": txn.sequence,
+                    "resource": resource_dict,
+                    "body_status": txn.body_status,
+                    "post_data_file": txn.post_data_file,
+                    "request_body_status": txn.request_body_status,
+                }
+                try:
+                    callback(meta)
+                except Exception as exc:
+                    logger.debug(
+                        "on_txn_finalized callback failed for seq=%s: %s",
+                        txn.sequence,
+                        exc,
+                    )
             return
 
         if kind == "request_body":
