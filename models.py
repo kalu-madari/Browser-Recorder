@@ -149,6 +149,13 @@ class TransactionState:
     post_data_sha256: Optional[str] = None
     collision_candidates: Optional[List[int]] = None
     tls_security_details: Optional[Dict[str, Any]] = None
+    extra_request_headers: Dict[str, str] = field(default_factory=dict)
+    extra_response_headers: Dict[str, str] = field(default_factory=dict)
+    extra_response_status_code: Optional[int] = None
+    extra_response_headers_text: Optional[str] = None
+    extra_request_metadata: Optional[Dict[str, Any]] = None
+    extra_response_metadata: Optional[Dict[str, Any]] = None
+    response_provenance: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> dict:
         d = asdict(self)

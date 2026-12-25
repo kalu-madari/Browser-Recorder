@@ -51,6 +51,79 @@ def _extract_tls_details(resp: dict) -> Optional[Dict[str, Any]]:
     }
 
 
+_CDP_TIMING_KEYS = (
+    "requestTime",
+    "proxyStart",
+    "proxyEnd",
+    "dnsStart",
+    "dnsEnd",
+    "connectStart",
+    "connectEnd",
+    "sslStart",
+    "sslEnd",
+    "workerStart",
+    "workerReady",
+    "sendStart",
+    "sendEnd",
+    "pushStart",
+    "pushEnd",
+    "receiveHeadersStart",
+    "receiveHeadersEnd",
+)
+
+
+def _extract_compact_cdp_timing(timing: Optional[dict]) -> Optional[Dict[str, Any]]:
+    """Extract compact non-None timing phase fields from CDP response.timing."""
+    if not isinstance(timing, dict) or not timing:
+        return None
+    out: Dict[str, Any] = {}
+    for key in _CDP_TIMING_KEYS:
+        val = timing.get(key)
+        if val is not None:
+            out[key] = val
+    return out or None
+
+
+def _extract_response_provenance(resp: dict) -> Optional[Dict[str, Any]]:
+    """Extract additive response provenance metadata from CDP Network.responseReceived.response."""
+    if not isinstance(resp, dict) or not resp:
+        return None
+    field_map = (
+        ("remoteIPAddress", "remote_ip"),
+        ("remotePort", "remote_port"),
+        ("protocol", "protocol"),
+        ("fromDiskCache", "from_disk_cache"),
+        ("fromServiceWorker", "from_service_worker"),
+        ("fromPrefetchCache", "from_prefetch_cache"),
+        ("connectionReused", "connection_reused"),
+        ("connectionId", "connection_id"),
+        ("encodedDataLength", "encoded_data_length"),
+        ("securityState", "security_state"),
+    )
+    out: Dict[str, Any] = {}
+    for src_key, dst_key in field_map:
+        val = resp.get(src_key)
+        if val is not None:
+            out[dst_key] = val
+    compact_timing = _extract_compact_cdp_timing(resp.get("timing"))
+    if compact_timing is not None:
+        out["timing"] = compact_timing
+    return out or None
+
+
+def _merge_redirect_hops(
+    provenance: Optional[Dict[str, Any]],
+    redirect_hops: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return a deep-copied provenance dict with redirect_hops attached when non-empty."""
+    out = copy.deepcopy(provenance) if provenance is not None else None
+    if redirect_hops:
+        if out is None:
+            out = {}
+        out["redirect_hops"] = copy.deepcopy(redirect_hops)
+    return out
+
+
 @dataclass
 class PendingCDPRecord:
     """
@@ -81,6 +154,15 @@ class PendingCDPRecord:
     loading_finished_monotonic: Optional[float] = None
     completion_time: Optional[str] = None
     tls_security_details: Optional[Dict[str, Any]] = None
+    hop_index: int = 0
+    response_provenance: Optional[Dict[str, Any]] = None
+    extra_request_headers: Dict[str, str] = field(default_factory=dict)
+    extra_response_headers: Dict[str, str] = field(default_factory=dict)
+    extra_response_status_code: Optional[int] = None
+    extra_response_headers_text: Optional[str] = None
+    extra_request_metadata: Optional[Dict[str, Any]] = None
+    extra_response_metadata: Optional[Dict[str, Any]] = None
+    redirect_hops: List[Dict[str, Any]] = field(default_factory=list)
 @dataclass
 class PendingPWRecord:
     """
@@ -283,6 +365,34 @@ def _snapshot_txn(txn: TransactionState) -> TransactionState:
         collision_candidates=(
             list(txn.collision_candidates)
             if txn.collision_candidates is not None
+            else None
+        ),
+        tls_security_details=(
+            copy.deepcopy(txn.tls_security_details)
+            if txn.tls_security_details is not None
+            else None
+        ),
+        extra_request_headers=(
+            dict(txn.extra_request_headers) if txn.extra_request_headers else {}
+        ),
+        extra_response_headers=(
+            dict(txn.extra_response_headers) if txn.extra_response_headers else {}
+        ),
+        extra_response_status_code=txn.extra_response_status_code,
+        extra_response_headers_text=txn.extra_response_headers_text,
+        extra_request_metadata=(
+            copy.deepcopy(txn.extra_request_metadata)
+            if txn.extra_request_metadata is not None
+            else None
+        ),
+        extra_response_metadata=(
+            copy.deepcopy(txn.extra_response_metadata)
+            if txn.extra_response_metadata is not None
+            else None
+        ),
+        response_provenance=(
+            copy.deepcopy(txn.response_provenance)
+            if txn.response_provenance is not None
             else None
         ),
     )
@@ -755,6 +865,36 @@ class NetworkRecorder:
                         frame_id=cdp_rec.frame_id,
                         frame_url="",
                         initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                        tls_security_details=(
+                            copy.deepcopy(cdp_rec.tls_security_details)
+                            if cdp_rec.tls_security_details is not None
+                            else None
+                        ),
+                        extra_request_headers=(
+                            dict(cdp_rec.extra_request_headers)
+                            if cdp_rec.extra_request_headers
+                            else {}
+                        ),
+                        extra_response_headers=(
+                            dict(cdp_rec.extra_response_headers)
+                            if cdp_rec.extra_response_headers
+                            else {}
+                        ),
+                        extra_response_status_code=cdp_rec.extra_response_status_code,
+                        extra_response_headers_text=cdp_rec.extra_response_headers_text,
+                        extra_request_metadata=(
+                            copy.deepcopy(cdp_rec.extra_request_metadata)
+                            if cdp_rec.extra_request_metadata is not None
+                            else None
+                        ),
+                        extra_response_metadata=(
+                            copy.deepcopy(cdp_rec.extra_response_metadata)
+                            if cdp_rec.extra_response_metadata is not None
+                            else None
+                        ),
+                        response_provenance=_merge_redirect_hops(
+                            cdp_rec.response_provenance, cdp_rec.redirect_hops
+                        ),
                         error="INCOMPLETE (CDP-only: no Playwright event observed)",
                         completed=True,
                         completion_time=datetime.now().isoformat(),
@@ -1390,7 +1530,36 @@ class NetworkRecorder:
             status_text=cdp_rec.response_status_text,
             response_headers=dict(cdp_rec.response_headers) if cdp_rec.response_headers else {},
             content_type=cdp_rec.content_type or "",
-            tls_security_details=cdp_rec.tls_security_details,
+            tls_security_details=(
+                copy.deepcopy(cdp_rec.tls_security_details)
+                if cdp_rec.tls_security_details is not None
+                else None
+            ),
+            extra_request_headers=(
+                dict(cdp_rec.extra_request_headers)
+                if cdp_rec.extra_request_headers
+                else {}
+            ),
+            extra_response_headers=(
+                dict(cdp_rec.extra_response_headers)
+                if cdp_rec.extra_response_headers
+                else {}
+            ),
+            extra_response_status_code=cdp_rec.extra_response_status_code,
+            extra_response_headers_text=cdp_rec.extra_response_headers_text,
+            extra_request_metadata=(
+                copy.deepcopy(cdp_rec.extra_request_metadata)
+                if cdp_rec.extra_request_metadata is not None
+                else None
+            ),
+            extra_response_metadata=(
+                copy.deepcopy(cdp_rec.extra_response_metadata)
+                if cdp_rec.extra_response_metadata is not None
+                else None
+            ),
+            response_provenance=_merge_redirect_hops(
+                cdp_rec.response_provenance, cdp_rec.redirect_hops
+            ),
             error=None,
             completed=True,
             completion_time=cdp_rec.completion_time or datetime.now().isoformat(),
@@ -1529,6 +1698,36 @@ class NetworkRecorder:
                     post_data_file=None,
                     request_cookies=[],
                     initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                    tls_security_details=(
+                        copy.deepcopy(cdp_rec.tls_security_details)
+                        if cdp_rec.tls_security_details is not None
+                        else None
+                    ),
+                    extra_request_headers=(
+                        dict(cdp_rec.extra_request_headers)
+                        if cdp_rec.extra_request_headers
+                        else {}
+                    ),
+                    extra_response_headers=(
+                        dict(cdp_rec.extra_response_headers)
+                        if cdp_rec.extra_response_headers
+                        else {}
+                    ),
+                    extra_response_status_code=cdp_rec.extra_response_status_code,
+                    extra_response_headers_text=cdp_rec.extra_response_headers_text,
+                    extra_request_metadata=(
+                        copy.deepcopy(cdp_rec.extra_request_metadata)
+                        if cdp_rec.extra_request_metadata is not None
+                        else None
+                    ),
+                    extra_response_metadata=(
+                        copy.deepcopy(cdp_rec.extra_response_metadata)
+                        if cdp_rec.extra_response_metadata is not None
+                        else None
+                    ),
+                    response_provenance=_merge_redirect_hops(
+                        cdp_rec.response_provenance, cdp_rec.redirect_hops
+                    ),
                     error=error,
                     correlation_state="CDP_ONLY_FAILED",
                     schema_version=SCHEMA_VERSION,
@@ -1570,6 +1769,7 @@ class NetworkRecorder:
             content_type = str(resp.get("mimeType") or "")
         resp_time = datetime.now().isoformat()
         tls_details = _extract_tls_details(resp)
+        provenance = _extract_response_provenance(resp)
         t = resp.get("timing")
         fp = compute_cdp_timing_fingerprint(t) if t else None
         with self.lock:
@@ -1585,6 +1785,11 @@ class NetworkRecorder:
             cdp_rec.response_time = resp_time
             if tls_details is not None:
                 cdp_rec.tls_security_details = tls_details
+            if provenance is not None or cdp_rec.redirect_hops:
+                cdp_rec.response_provenance = _merge_redirect_hops(
+                    provenance if provenance is not None else cdp_rec.response_provenance,
+                    cdp_rec.redirect_hops,
+                )
             if fp:
                 bucket = self.cdp_timing_fps.get(fp)
                 if bucket and request_id in bucket:
@@ -1764,8 +1969,37 @@ class NetworkRecorder:
                             page_id=cdp_rec.page_id,
                             frame_id=cdp_rec.frame_id,
                             frame_url=pw_rec.frame_url if pw_rec else "",
-                            initiator=cdp_rec.initiator,
-                            tls_security_details=cdp_rec.tls_security_details,
+                            initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                            tls_security_details=(
+                                copy.deepcopy(cdp_rec.tls_security_details)
+                                if cdp_rec.tls_security_details is not None
+                                else None
+                            ),
+                            extra_request_headers=(
+                                dict(cdp_rec.extra_request_headers)
+                                if cdp_rec.extra_request_headers
+                                else {}
+                            ),
+                            extra_response_headers=(
+                                dict(cdp_rec.extra_response_headers)
+                                if cdp_rec.extra_response_headers
+                                else {}
+                            ),
+                            extra_response_status_code=cdp_rec.extra_response_status_code,
+                            extra_response_headers_text=cdp_rec.extra_response_headers_text,
+                            extra_request_metadata=(
+                                copy.deepcopy(cdp_rec.extra_request_metadata)
+                                if cdp_rec.extra_request_metadata is not None
+                                else None
+                            ),
+                            extra_response_metadata=(
+                                copy.deepcopy(cdp_rec.extra_response_metadata)
+                                if cdp_rec.extra_response_metadata is not None
+                                else None
+                            ),
+                            response_provenance=_merge_redirect_hops(
+                                cdp_rec.response_provenance, cdp_rec.redirect_hops
+                            ),
                             post_data=pw_rec.post_data if pw_rec else None,
                             post_data_file=pw_rec.post_data_file if pw_rec else None,
                             post_data_sha256=pw_rec.post_data_sha256 if pw_rec else None,
@@ -1929,8 +2163,37 @@ class NetworkRecorder:
                                 page_id=cdp_rec.page_id,
                                 frame_id=cdp_rec.frame_id,
                                 frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
-                                initiator=cdp_rec.initiator,
-                            tls_security_details=cdp_rec.tls_security_details,
+                                initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                                tls_security_details=(
+                                    copy.deepcopy(cdp_rec.tls_security_details)
+                                    if cdp_rec.tls_security_details is not None
+                                    else None
+                                ),
+                                extra_request_headers=(
+                                    dict(cdp_rec.extra_request_headers)
+                                    if cdp_rec.extra_request_headers
+                                    else {}
+                                ),
+                                extra_response_headers=(
+                                    dict(cdp_rec.extra_response_headers)
+                                    if cdp_rec.extra_response_headers
+                                    else {}
+                                ),
+                                extra_response_status_code=cdp_rec.extra_response_status_code,
+                                extra_response_headers_text=cdp_rec.extra_response_headers_text,
+                                extra_request_metadata=(
+                                    copy.deepcopy(cdp_rec.extra_request_metadata)
+                                    if cdp_rec.extra_request_metadata is not None
+                                    else None
+                                ),
+                                extra_response_metadata=(
+                                    copy.deepcopy(cdp_rec.extra_response_metadata)
+                                    if cdp_rec.extra_response_metadata is not None
+                                    else None
+                                ),
+                                response_provenance=_merge_redirect_hops(
+                                    cdp_rec.response_provenance, cdp_rec.redirect_hops
+                                ),
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
@@ -2180,8 +2443,37 @@ class NetworkRecorder:
                                 page_id=cdp_rec.page_id,
                                 frame_id=cdp_rec.frame_id,
                                 frame_url=pw_rec.frame_url if pw_rec else fallback_frame_url,
-                                initiator=cdp_rec.initiator,
-                            tls_security_details=cdp_rec.tls_security_details,
+                                initiator=copy.deepcopy(cdp_rec.initiator) if cdp_rec.initiator is not None else None,
+                                tls_security_details=(
+                                    copy.deepcopy(cdp_rec.tls_security_details)
+                                    if cdp_rec.tls_security_details is not None
+                                    else None
+                                ),
+                                extra_request_headers=(
+                                    dict(cdp_rec.extra_request_headers)
+                                    if cdp_rec.extra_request_headers
+                                    else {}
+                                ),
+                                extra_response_headers=(
+                                    dict(cdp_rec.extra_response_headers)
+                                    if cdp_rec.extra_response_headers
+                                    else {}
+                                ),
+                                extra_response_status_code=cdp_rec.extra_response_status_code,
+                                extra_response_headers_text=cdp_rec.extra_response_headers_text,
+                                extra_request_metadata=(
+                                    copy.deepcopy(cdp_rec.extra_request_metadata)
+                                    if cdp_rec.extra_request_metadata is not None
+                                    else None
+                                ),
+                                extra_response_metadata=(
+                                    copy.deepcopy(cdp_rec.extra_response_metadata)
+                                    if cdp_rec.extra_response_metadata is not None
+                                    else None
+                                ),
+                                response_provenance=_merge_redirect_hops(
+                                    cdp_rec.response_provenance, cdp_rec.redirect_hops
+                                ),
                                 post_data=pw_rec.post_data if pw_rec else fallback_post_data,
                                 post_data_file=pw_rec.post_data_file if pw_rec else None,
                                 post_data_sha256=pw_rec.post_data_sha256 if pw_rec else fallback_post_data_sha256,
