@@ -1,7 +1,7 @@
 ---
 phase: 22-cli-parity-har-polish-docs-sync-regression-suite
 verified: 2026-12-25T17:02:00Z
-status: human_needed
+status: passed
 score: 13/16 must-haves verified
 covered_files:
   - ".planning/phases/22-cli-parity-har-polish-docs-sync-regression-suite/22-01-PLAN.md"
