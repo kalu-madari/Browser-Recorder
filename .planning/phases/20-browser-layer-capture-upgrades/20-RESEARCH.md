@@ -437,15 +437,15 @@ self.recorder.submit_storage_task(
 | A1 | `Cache Storage` body cap defaults (`2 MiB` per entry, `25 MiB` total) and `max_idb_binary_bytes` (`2 MiB`), `max_idb_mutations` (`1000`) are appropriate defaults. | Architecture Patterns | Low — configurable via `AppConfig`; CLI exposure follows in Phase 22 (`CLI-04`). |
 | A2 | Older Chromium versions may reject `buffered: true` on `longtask` even though Chromium `159.0.8154.6` accepts it. | Pattern 5 | Low — per-type `try/catch` handles both cleanly. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **`test_visual_timing_and_metadata.py:263` (`len(tm_rows) == 1`)**
+1. **`test_visual_timing_and_metadata.py:263` (`len(tm_rows) == 1`)** — **RESOLVED** in `20-02-PLAN.md` Task 2 (assert unique entry keys across all rows + both `navigation` and `resource` present + repeat `capture_meta` adding 0 duplicate rows, relaxing `== 1` only when late Web Vitals flush on Stop).
    - What we know: Current test expects a single `timing.jsonl` row after `load` + repeat `capture_meta` + `stop`. With Web Vitals (`paint`, `largest-contentful-paint`, `layout-shift`, `longtask`), a late LCP/paint entry can appear between `load` and `stop`.
    - Recommendation: Keep per-entry deduplication intact and update the test assertion only if a late Web Vital legitimately flushes on `stop` (verify live during execution — asserting unique entry keys across all rows + both `navigation` and `resource` present + repeat `capture_meta` adding 0 duplicate rows).
-2. **`indexeddb.jsonl` binary artifact link shape**
+2. **`indexeddb.jsonl` binary artifact link shape** — **RESOLVED** in `20-01-PLAN.md` Task 2 (keep `rec_val["raw"]` stub untouched in `idb-XXXXXX.json` and emit linked `kind: "binary_artifact"` rows in `indexeddb.jsonl`).
    - What we know: `test_indexeddb_and_cache_storage.py:211` asserts exact dict equality `rec_val["raw"] == {"__type": "Uint8Array", "byteLength": 4}`.
    - Recommendation: Keep `rec_val["raw"]` untouched in `idb-XXXXXX.json` and emit each binary artifact as a linked `kind: "binary_artifact"` row in `indexeddb.jsonl` (referencing `snapshot_id`, `database`, `store`, `type`, `byte_length`, `artifact_path`, `truncated`) — zero breakage to existing test contracts while fully fulfilling `CAP-02`!
-3. **`CSSOM` serialization scope for `<style>` vs `<link rel="stylesheet">`**
+3. **`CSSOM` serialization scope for `<style>` vs `<link rel="stylesheet">`** — **RESOLVED** in `20-02-PLAN.md` Task 1 (serialize `document.adoptedStyleSheets`, `shadowRoot.adoptedStyleSheets`, and runtime `<style>` CSSOM rules; emit only a comment marker for cross-origin `<link>` sheets throwing `SecurityError`).
    - What we know: Same-origin `<link>` stylesheets are already captured in `resources/`. Dynamic `<style>` rules (`sheet.insertRule()`) and `document.adoptedStyleSheets` / `shadowRoot.adoptedStyleSheets` are NOT in `resources/` or static DOM HTML.
    - Recommendation: Serialize `document.adoptedStyleSheets`, `shadowRoot.adoptedStyleSheets`, and `<style>` elements whose live `sheet.cssRules` exist while static text is empty/differs; for cross-origin `<link>` stylesheets throwing `SecurityError`, emit only a harmless `<!-- recorder:cssom-inaccessible ... -->` comment (or ignore silently) without duplicating same-origin external `<link>` bodies.
 

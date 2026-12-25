@@ -1,43 +1,38 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v3.0 — Operator UX, Deduplication, Replay & Media",
+  "milestone": "v4.0 — Modern GUI & Full-Fidelity Capture",
   "phases": [
     {
-      "number": "12",
-      "name": "Stop-Time Snapshots, CLI & Docs",
+      "number": "18",
+      "name": "Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix",
       "status": "complete"
     },
     {
-      "number": "13",
-      "name": "GUI Controls, Live Counters & HAR Export",
+      "number": "19",
+      "name": "Worker & Service Worker CDP Capture",
       "status": "complete"
     },
     {
-      "number": "14",
-      "name": "Content-Addressed Deduplication",
-      "status": "complete"
+      "number": "20",
+      "name": "Browser-Layer Capture Upgrades",
+      "status": "pending"
     },
     {
-      "number": "15",
-      "name": "Replay Expansion for State, SSE & Dialogs",
-      "status": "complete"
+      "number": "21",
+      "name": "`SessionController` & Hardened Local Web UI",
+      "status": "pending"
     },
     {
-      "number": "16",
-      "name": "Continuous Screencast Recording",
-      "status": "complete"
-    },
-    {
-      "number": "17",
-      "name": "`main_chrome` Download Capture via CDP",
-      "status": "complete"
+      "number": "22",
+      "name": "CLI Parity, HAR Polish, Docs Sync & Regression Suite",
+      "status": "pending"
     }
   ],
   "next": {
-    "command": "/gsd-new-milestone",
-    "label": "Start a new milestone",
-    "reason": "All phases complete — start a new milestone"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step",
+    "reason": "Phase 3 of 5 · 40% · executing"
   },
-  "updated_at": "2026-12-24T19:00:20.796Z"
+  "updated_at": "2026-12-25T13:24:04.236Z"
 }
