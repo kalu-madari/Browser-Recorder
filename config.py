@@ -147,11 +147,25 @@ class AppConfig:
         passwords, auth tokens, cookies, headers, request/response bodies, and
         form/text input values by design. No filtering or redaction flags exist.
 
-    Always-on / unimplemented behavior:
+    Always-on / implemented behavior:
         - Response/request headers, CDP initiators (when ``enable_cdp=True``),
           and all response resource types (images, fonts, media, etc. when
           ``save_response_bodies=True``) are always captured.
-        - HAR export and screenshot capture are not implemented.
+        - HAR 1.2 export is implemented via ``har_exporter.py``,
+          ``export_har_cli.py``, ``record_cli.py --export-har``, and Web UI
+          ``/api/session/export-har``.
+        - Viewport screenshot capture is controlled by ``screenshot_mode``
+          (``"off" | "navigation" | "interaction" | "interval"``), and
+          continuous screencast recording is controlled by ``enable_screencast``
+          with export via ``export_screencast_cli.py``.
+        - ``enable_timing_capture`` gates both Navigation/Resource Timing and
+          buffered ``PerformanceObserver`` Web Vitals (``paint``,
+          ``largest-contentful-paint``, ``layout-shift``, ``longtask``,
+          ``mark``, ``measure``).
+        - ``enable_worker_capture``, ``enable_indexeddb_mutations``,
+          ``enable_cache_storage_bodies``, ``enable_timing_capture``, and
+          ``enable_screencast`` are excluded in ``main_chrome_cdp`` pure-CDP
+          mode (``Runtime.enable`` strictly disabled).
         - When ``save_request_bodies=False``, request body text/files are not
           persisted, though ``post_data_sha256`` is still computed (bounded by
           ``max_request_body_size``) for strict replay request matching (L-02).
@@ -163,7 +177,9 @@ class AppConfig:
     Removed dead/misleading flags (had no effect in older configs):
         ``save_headers``, ``save_initiators``, ``save_images``, ``save_fonts``,
         ``save_media``, ``enable_har``, ``enable_screenshots``,
-        ``record_text_input_values``.
+        ``record_text_input_values``. Historical boolean names ``enable_har``
+        and ``enable_screenshots`` were replaced by ``export_har_cli.py`` /
+        ``--export-har`` and ``screenshot_mode``.
     """
 
     output_dir: str = "captures"

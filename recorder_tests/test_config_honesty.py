@@ -152,6 +152,7 @@ def test_appconfig_documents_unredacted_and_l02() -> None:
     assert "post_data_sha256" in doc
     assert "save_request_bodies=False" in doc
     assert "L-02" in doc
+    assert "har export and screenshot capture are not implemented" not in low
     for dead_flag in _DEAD_FLAGS:
         assert dead_flag in doc, f"Removed flag {dead_flag!r} missing from AppConfig docstring"
 
