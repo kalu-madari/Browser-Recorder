@@ -25,6 +25,7 @@ from storage_probes import (
 )
 from stream_probes import MESSAGING_HOOK_JS, WEBRTC_HOOK_JS
 from timing_probes import ENV_METADATA_JS, TIMING_SNAPSHOT_JS
+from worker_cdp import WorkerCDPRouter
 
 _MAX_SSE_DATA_LEN = 65536
 _WORKER_TARGET_TYPES = ("worker", "service_worker", "shared_worker")
@@ -488,6 +489,18 @@ class BrowserManager(threading.Thread):
         self._webrtc_counter = 0
         self._cdp_req_sequences: Dict[str, int] = {}
         self._attached_worker_sessions: set = set()
+        self._worker_storage_ref = None
+        self._worker_cdp = WorkerCDPRouter(
+            emit_event=self._emit_worker_event,
+            get_browser=lambda: self.browser or getattr(self.context, "browser", None),
+            browser_mode=self.browser_mode,
+            enabled=(
+                bool(getattr(self.cfg, "enable_worker_capture", True))
+                and self.browser_mode != "main_chrome_cdp"
+            ),
+            can_emit=lambda: self.recorder.can_admit_new(),
+            on_degrade=self._on_worker_cdp_degraded,
+        )
         self._ss_counter = 0
         self._ss_bytes_written = 0
         self._ss_truncated_logged = False
@@ -794,6 +807,7 @@ class BrowserManager(threading.Thread):
             except Exception as exc:
                 logger.debug("final state snapshot failed for page: %s", exc)
         self._collect_cookies_now()
+        self._worker_cdp.detach_all(emit_events=True)
         self._disable_cdp_downloads()
 
     def snapshot_final_state(self, timeout: float = 3.0) -> bool:
@@ -1016,6 +1030,16 @@ class BrowserManager(threading.Thread):
                 "runtime_enable": False,
             })
             return
+        self._worker_storage_ref = storage
+        worker_cap = (
+            "disabled"
+            if not getattr(self.cfg, "enable_worker_capture", True)
+            else (
+                "lifecycle_only"
+                if self._worker_cdp.mode == "lifecycle_only"
+                else "supported"
+            )
+        )
         caps = {
             "shadow_dom": "open_and_new_closed" if self.cfg.enable_dom_snapshots else "disabled",
             "console": "supported" if getattr(self.cfg, "enable_console_capture", True) else "disabled",
@@ -1025,7 +1049,7 @@ class BrowserManager(threading.Thread):
             "cache_storage": "supported" if getattr(self.cfg, "enable_cache_storage_capture", True) else "disabled",
             "cookies_live": "supported" if (getattr(self.cfg, "save_cookies", True) and getattr(self.cfg, "enable_live_cookies", True)) else "disabled",
             "sse": "supported" if getattr(self.cfg, "enable_sse_capture", True) else "disabled",
-            "workers": "supported" if getattr(self.cfg, "enable_worker_capture", True) else "disabled",
+            "workers": worker_cap,
             "messaging": "supported" if getattr(self.cfg, "enable_messaging_capture", True) else "disabled",
             "webrtc": "supported" if getattr(self.cfg, "enable_webrtc_capture", True) else "disabled",
             "screenshots": "supported" if str(getattr(self.cfg, "screenshot_mode", "off") or "off").lower() != "off" else "disabled",
@@ -1056,6 +1080,17 @@ class BrowserManager(threading.Thread):
         ):
             self._enqueue_command(
                 {"action": "enable_cdp_downloads", "storage": storage},
+                critical=True,
+            )
+        if (
+            self.browser_mode != "main_chrome_cdp"
+            and getattr(self.cfg, "enable_worker_capture", True)
+            and self.is_alive()
+            and threading.current_thread() is not self
+            and self.context is not None
+        ):
+            self._enqueue_command(
+                {"action": "enable_worker_cdp", "storage": storage},
                 critical=True,
             )
         
@@ -1915,6 +1950,7 @@ class BrowserManager(threading.Thread):
                             self._flush_pending_dialog(pending_pid, action="unknown_open_at_close")
 
                         self._stop_all_screencasts()
+                        self._worker_cdp.close()
                         self._disable_cdp_downloads()
 
                         if self._cdp_attached:
@@ -2087,6 +2123,12 @@ class BrowserManager(threading.Thread):
                 self._handle_download(cmd.get("page_id"), cmd.get("download"))
             elif action == "enable_cdp_downloads":
                 self._enable_cdp_downloads(storage=cmd.get("storage"))
+            elif action == "enable_worker_cdp":
+                storage_arg = cmd.get("storage")
+                if storage_arg is not None:
+                    self._worker_storage_ref = storage_arg
+                if self.browser_mode != "main_chrome_cdp" and getattr(self.cfg, "enable_worker_capture", True):
+                    self._worker_cdp.re_enable(self.cdp_sessions)
             elif action == "capture_storage":
                 target_pid = cmd.get("page_id")
                 target_pg = self.pages_by_id.get(target_pid)
@@ -2137,29 +2179,8 @@ class BrowserManager(threading.Thread):
                 cdp.on("Page.javascriptDialogClosed", lambda event: self._on_cdp_dialog_closed(page_id, event))
             if getattr(self.cfg, "enable_sse_capture", True):
                 cdp.on("Network.eventSourceMessageReceived", lambda event: self._on_cdp_sse_message(page_id, event))
-            if getattr(self.cfg, "enable_worker_capture", True):
-                cdp.on("Target.attachedToTarget", lambda event: self._on_cdp_target_attached(page_id, event))
-                cdp.on("Target.detachedFromTarget", lambda event: self._on_cdp_target_detached(page_id, event))
-                try:
-                    cdp.send(
-                        "Target.setAutoAttach",
-                        {
-                            "autoAttach": True,
-                            "waitForDebuggerOnStart": False,
-                            "flatten": True,
-                        },
-                    )
-                except Exception as exc:
-                    logger.debug("Target.setAutoAttach unsupported/failed for %s: %s", page_id, exc)
-                    self._emit_worker_event(
-                        page_id,
-                        {
-                            "kind": "lifecycle",
-                            "event": "attach_error",
-                            "target_type": "auto_attach",
-                            "error": str(exc),
-                        },
-                    )
+            if self.browser_mode != "main_chrome_cdp" and getattr(self.cfg, "enable_worker_capture", True):
+                self._worker_cdp.attach_page(page_id, cdp)
             cdp.send("Network.enable")
             cdp.send("Page.enable")
             self._start_screencast_on_page(page_id, cdp)
@@ -3094,6 +3115,7 @@ class BrowserManager(threading.Thread):
         if page_id in self.cdp_sessions:
             try:
                 self._stop_screencast_on_page(page_id)
+                self._worker_cdp.detach_page(page_id)
                 # Playwright automatically detaches CDP on page close, 
                 # we just need to clean up our reference.
                 del self.cdp_sessions[page_id]
@@ -3256,6 +3278,14 @@ class BrowserManager(threading.Thread):
         }
         self._submit_stream_event("sse", "sse.jsonl", record, required=False)
 
+    def _on_worker_cdp_degraded(self, info: dict) -> None:
+        storage = self._worker_storage_ref or getattr(self.recorder, "storage", None)
+        if storage is not None and hasattr(storage, "set_capabilities"):
+            try:
+                storage.set_capabilities({"workers": "lifecycle_only"})
+            except Exception as exc:
+                logger.debug("Failed to downgrade workers capability: %s", exc)
+
     def _emit_worker_event(self, page_id: str, fields: dict) -> None:
         if not self.recorder.can_admit_new():
             return
@@ -3323,6 +3353,7 @@ class BrowserManager(threading.Thread):
             {
                 "kind": "lifecycle",
                 "event": "attached",
+                "worker_id": tinfo.get("targetId") or session_id,
                 "target_type": ttype,
                 "target_id": tinfo.get("targetId"),
                 "session_id": session_id,
@@ -3345,6 +3376,7 @@ class BrowserManager(threading.Thread):
             {
                 "kind": "lifecycle",
                 "event": "detached",
+                "worker_id": event.get("targetId") or session_id,
                 "target_id": event.get("targetId"),
                 "session_id": session_id,
                 "source": "cdp_target",

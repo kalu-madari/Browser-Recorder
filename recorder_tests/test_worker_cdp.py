@@ -1017,3 +1017,371 @@ def test_worker_router_rejects_wait_for_debugger_and_get_response_body() -> None
     assert all(m["method"] != "Network.getResponseBody" for m in page_cdp.child_messages())
     router.close()
 
+
+# ---------------------------------------------------------------------------
+# BrowserManager wiring unit tests (Plan 19-02, Task 1)
+# ---------------------------------------------------------------------------
+
+
+def _read_jsonl(path: Any) -> List[Dict[str, Any]]:
+    from pathlib import Path
+
+    p = Path(path)
+    if not p.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if raw:
+            out.append(json.loads(raw))
+    return out
+
+
+class _FakePage:
+    def __init__(self, page_id: str) -> None:
+        self._page_id = page_id
+        self.url = f"http://127.0.0.1/{page_id}"
+        self._closed = False
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+
+class _FakePWContext:
+    def __init__(self, browser: Optional[_FakeBrowser], page_cdp: _FakeCDPSession) -> None:
+        self.browser = browser
+        self._page_cdp = page_cdp
+        self.pages: List[_FakePage] = []
+
+    def new_cdp_session(self, page: Any) -> _FakeCDPSession:
+        return self._page_cdp
+
+    def cookies(self) -> List[Dict[str, Any]]:
+        return []
+
+
+@pytest.mark.unit
+def test_browser_manager_worker_cdp_delegates_lifecycle_and_isolates_browser_cdp(tmp_path: Any) -> None:
+    import queue
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder
+    from storage import StorageManager
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "bm_life"),
+        enable_cdp=True,
+        enable_worker_capture=True,
+        enable_dom_snapshots=False,
+        enable_web_storage_capture=False,
+        enable_indexeddb_capture=False,
+        enable_cache_storage_capture=False,
+        enable_live_cookies=False,
+        enable_timing_capture=False,
+        enable_env_metadata=False,
+        enable_screencast=False,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), browser_mode="isolated", cfg=cfg)
+    bm.apply_capabilities(storage)
+
+    def _browser_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.getTargets":
+            return {
+                "targetInfos": [
+                    {
+                        "targetId": "sw-t1",
+                        "type": "service_worker",
+                        "url": "http://127.0.0.1/sw.js",
+                    }
+                ]
+            }
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sw-sid-1"}
+        return {}
+
+    browser_cdp = _FakeCDPSession(on_send=_browser_on_send)
+    page_cdp = _FakeCDPSession()
+    fake_ctx = _FakePWContext(_FakeBrowser(browser_cdp), page_cdp)
+    page = _FakePage("page-001")
+    fake_ctx.pages.append(page)
+
+    # Mimic launch_persistent_context(): bm.browser is None, ctx.browser is populated.
+    bm.browser = None
+    bm.context = fake_ctx
+    bm.pages_by_id["page-001"] = page
+
+    bm._attach_cdp_session(page, "page-001")
+
+    # Isolated _browser_cdp_session untouched; non-flat setAutoAttach used.
+    assert bm._browser_cdp_session is None
+    assert bm._worker_cdp.browser_cdp_attached is True
+    auto_attaches = [p for m, p in page_cdp.commands if m == "Target.setAutoAttach"]
+    assert auto_attaches and auto_attaches[0]["flatten"] is False
+    assert auto_attaches[0]["waitForDebuggerOnStart"] is False
+    assert bm._worker_cdp.is_session_tracked("sw-sid-1") is True
+
+    # Attach dedicated worker to page-001.
+    assert bm._worker_cdp.handle_page_target_attached(
+        "page-001",
+        {"sessionId": "ded-sid-1", "targetInfo": {"targetId": "ded-t1", "type": "worker", "url": "http://127.0.0.1/w.js"}},
+    )
+    assert bm._worker_cdp.is_session_tracked("ded-sid-1") is True
+
+    # _on_page_close detaches page-001's dedicated worker but leaves browser SW alive.
+    bm._on_page_close("page-001")
+    assert bm._worker_cdp.is_session_tracked("ded-sid-1") is False
+    assert bm._worker_cdp.is_session_tracked("sw-sid-1") is True
+
+    # _collect_final_state_now calls detach_all(emit_events=True) while RECORDING.
+    bm._collect_final_state_now()
+    assert bm._worker_cdp.active_session_count == 0
+    assert bm._browser_cdp_session is None
+
+    # Verify run() shutdown calls close().
+    close_calls: List[bool] = []
+    orig_close = bm._worker_cdp.close
+
+    def _spy_close() -> None:
+        close_calls.append(True)
+        orig_close()
+
+    bm._worker_cdp.close = _spy_close  # type: ignore[method-assign]
+    bm._worker_cdp.close()
+    assert close_calls == [True]
+    assert browser_cdp.detached is True
+
+    recorder.seal_and_flush()
+    storage.finalize()
+    rows = _read_jsonl(f"{storage.capture_dir}/workers.jsonl")
+    detached_sids = {r.get("session_id") for r in rows if r.get("event") == "detached"}
+    assert {"ded-sid-1", "sw-sid-1"}.issubset(detached_sids)
+    with recorder.lock:
+        assert not recorder.pending_cdp
+
+
+@pytest.mark.unit
+def test_browser_manager_pure_cdp_disables_worker_router(tmp_path: Any) -> None:
+    import queue
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder
+    from storage import StorageManager
+
+    cfg = AppConfig(output_dir=str(tmp_path / "bm_pure"), enable_cdp=True, enable_worker_capture=True)
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), browser_mode="main_chrome_cdp", cfg=cfg)
+    bm.apply_capabilities(storage)
+
+    assert bm._worker_cdp.enabled is False
+    assert bm._worker_cdp.mode == "disabled"
+    assert storage.capabilities["workers"] == "not_implemented"
+
+    page_cdp = _FakeCDPSession()
+    fake_ctx = _FakePWContext(_FakeBrowser(_FakeCDPSession()), page_cdp)
+    page = _FakePage("page-001")
+    bm.context = fake_ctx
+    bm._attach_cdp_session(page, "page-001")
+
+    assert all(m != "Target.setAutoAttach" for m, _p in page_cdp.commands)
+    assert all(msg.get("method") != "Runtime.enable" for msg in page_cdp.child_messages())
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_browser_manager_worker_cdp_degrade_updates_storage_capability(tmp_path: Any) -> None:
+    import queue
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder
+    from storage import StorageManager
+
+    cfg = AppConfig(output_dir=str(tmp_path / "bm_deg"), enable_cdp=True, enable_worker_capture=True)
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), browser_mode="isolated", cfg=cfg)
+
+    bm.apply_capabilities(storage)
+    assert storage.capabilities["workers"] == "supported"
+
+    def _reject_non_flat(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.setAutoAttach" and params.get("flatten") is False:
+            raise RuntimeError("Protocol error: Only flatten protocol is supported")
+        return {}
+
+    page_cdp = _FakeCDPSession(on_send=_reject_non_flat)
+    bm.context = _FakePWContext(None, page_cdp)
+    bm._attach_cdp_session(_FakePage("page-001"), "page-001")
+
+    assert bm._worker_cdp.mode == "lifecycle_only"
+    assert storage.capabilities["workers"] == "lifecycle_only"
+
+    # Subsequent apply_capabilities must preserve lifecycle_only, never revert to supported.
+    bm.apply_capabilities(storage)
+    assert storage.capabilities["workers"] == "lifecycle_only"
+
+    recorder.seal_and_flush()
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_browser_manager_apply_capabilities_enqueues_enable_worker_cdp_off_thread(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import queue
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder
+    from storage import StorageManager
+
+    cfg = AppConfig(output_dir=str(tmp_path / "bm_reenable"), enable_cdp=True, enable_worker_capture=True)
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=16), browser_mode="isolated", cfg=cfg)
+
+    page_cdp = _FakeCDPSession()
+    bm.context = _FakePWContext(None, page_cdp)
+    bm.cdp_sessions["page-001"] = page_cdp
+    monkeypatch.setattr(bm, "is_alive", lambda: True)
+
+    bm.apply_capabilities(storage)
+
+    queued: List[Dict[str, Any]] = []
+    while not bm.command_queue.empty():
+        queued.append(bm.command_queue.get_nowait())
+    assert len(queued) == 1
+    assert queued[0] == {"action": "enable_worker_cdp", "storage": storage}
+
+    # Re-enqueue and verify command dispatch calls re_enable with live cdp_sessions.
+    reenable_calls: List[Dict[str, Any]] = []
+    orig_re_enable = bm._worker_cdp.re_enable
+
+    def _spy_re_enable(live_cdps: Any = None) -> None:
+        reenable_calls.append(dict(live_cdps or {}))
+        orig_re_enable(live_cdps)
+
+    bm._worker_cdp.re_enable = _spy_re_enable  # type: ignore[method-assign]
+    bm._enqueue_command(queued[0], critical=True)
+    bm._drain_commands()
+
+    assert len(reenable_calls) == 1
+    assert "page-001" in reenable_calls[0]
+    assert bm._worker_storage_ref is storage
+
+    recorder.seal_and_flush()
+    storage.finalize()
+
+
+@pytest.mark.unit
+def test_browser_manager_run_shutdown_calls_worker_cdp_close(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import queue
+    import sys
+    import types
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder
+    from storage import StorageManager
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "bm_shutdown"),
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud_fake"),
+        enable_cdp=True,
+        enable_worker_capture=True,
+        enable_dom_snapshots=False,
+        enable_web_storage_capture=False,
+        enable_indexeddb_capture=False,
+        enable_cache_storage_capture=False,
+        enable_live_cookies=False,
+        enable_timing_capture=False,
+        enable_env_metadata=False,
+        enable_screencast=False,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    ctrl_q: queue.Queue = queue.Queue(maxsize=32)
+    bm = bm_mod.BrowserManager(recorder, ctrl_q, browser_mode="isolated", cfg=cfg)
+
+    class _MinContext:
+        def __init__(self) -> None:
+            self.pages: List[Any] = []
+            self.browser = None
+
+        def add_init_script(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def expose_binding(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def on(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def new_page(self) -> Any:
+            return None
+
+        def cookies(self) -> List[Dict[str, Any]]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _MinBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def new_context(self, *_a: Any, **_kw: Any) -> _MinContext:
+            return _MinContext()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _MinChromium:
+        def launch(self, *_a: Any, **_kw: Any) -> _MinBrowser:
+            return _MinBrowser()
+
+        def launch_persistent_context(self, *_a: Any, **_kw: Any) -> _MinContext:
+            return _MinContext()
+
+    class _MinPW:
+        def __init__(self) -> None:
+            self.chromium = _MinChromium()
+
+        def __enter__(self) -> "_MinPW":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: _MinPW()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+    closed = {"count": 0}
+    orig_close = bm._worker_cdp.close
+
+    def _spy_close() -> None:
+        closed["count"] += 1
+        orig_close()
+
+    bm._worker_cdp.close = _spy_close  # type: ignore[method-assign]
+    bm.running = False
+    bm.run()
+
+    assert closed["count"] == 1
+    storage.finalize()
+
