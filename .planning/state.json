@@ -21,7 +21,7 @@
     {
       "number": "21",
       "name": "`SessionController` & Hardened Local Web UI",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "22",
@@ -31,8 +31,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 4 of 5 · 60% · executing"
+    "label": "Advance to the next step (plan phase 22)",
+    "reason": "Phase 5 of 5 — needs a plan"
   },
-  "updated_at": "2026-12-25T14:50:04.591Z"
+  "updated_at": "2026-12-25T15:44:08.836Z"
 }

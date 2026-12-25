@@ -39,14 +39,14 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### SessionController & Hardened Local Web UI (`WUI`)
 
-- [ ] **WUI-01**: Extract UI-agnostic `SessionController` + bounded metadata-only `InspectorRingBuffer` (`maxlen=2000`, no raw bodies cached in RAM) shared cleanly by the new Web UI and session lifecycle.
-- [ ] **WUI-02**: Serve zero-dependency stdlib `ThreadingHTTPServer` (`127.0.0.1:0`, `daemon_threads=True`, `allow_reuse_address=False`) with per-launch `secrets.token_urlsafe(32)` auth (`#token=` -> `POST /api/auth` -> `HttpOnly; SameSite=Strict` cookie), strict `Host`/`Origin`/`Sec-Fetch-Site` validation, CSP, and path-containment (`RecordingLoader.resolve_path()` / canonical checks) on `/api/body`, `/api/open-folder`, and `/api/export-har`.
-- [ ] **WUI-03**: Launch the Web UI in a Chrome/Edge `--app=` window (dedicated UI `--user-data-dir`, fixing `config.find_chrome_executable()` for macOS/Linux `msedge` + Windows Edge/Playwright Chromium fallback) with default-browser fallback and safe Windows lifecycle (never killing server solely on `--app=` handoff exit).
-- [ ] **WUI-04**: Implement pixel-faithful **Light Hybrid** (`.planning/design/v4-light-hybrid.jpg`) and **VS Code Dark Modern** (`.planning/design/v4-vscode-dark.jpg`) themes with persistent `☀ | ☾` toggle, header bar (`Main Chrome ▾` / mode selector, clickable `captures/<date>` open-folder button, `Launch`, `New`, live `■ Stop · MM:SS`, `Export HAR`), Chrome remote-debugging onboarding banner, and 6-chip KPI strip (`Requests`, `Failed`, `WS/SSE`, `Console`, `Storage`, `Dedup Saved`).
-- [ ] **WUI-05**: Implement filterable Network table (search + `All / Fetch / Doc / WS/SSE / Errors` chips, color-coded method/status badges, 2,000-row cap) + live **Request Inspector** (`Headers | Body | Timing | TLS`) using lazy bounded disk reads (max `1 MiB` preview + Download/Copy), XSS-safe rendering (`textContent` / sandboxed preview), **full unredacted** headers/tokens in both themes, syntax-highlighted JSON preview, and segmented waterfall timing bar.
-- [ ] **WUI-06**: Implement left-rail views for `Streams` (WS/SSE/Workers/Messaging/WebRTC), `Storage` (Cookies/Web Storage/IDB/Cache), `Console` (`console.*`/pageerror/crash/dialogs), `Media` (Screenshots/Screencast thumbnails), and `Settings` (output dir, all stream toggles, `enable_dedup`, screenshot/screencast/dialog policies, and limits — disabled while recording).
-- [ ] **WUI-07**: Stream live updates over bounded per-client SSE queues (`512` events drop-oldest) with clean reconnect/snapshot hydration so high-rate capture never blocks `NetworkRecorder.lock` or balloons server memory.
-- [ ] **WUI-08**: Default `main.py` to the new Web UI while preserving legacy Tkinter `gui.py` behind `--tk` (plus startup fallback) and keeping existing Tk contract tests green.
+- [x] **WUI-01**: Extract UI-agnostic `SessionController` + bounded metadata-only `InspectorRingBuffer` (`maxlen=2000`, no raw bodies cached in RAM) shared cleanly by the new Web UI and session lifecycle.
+- [x] **WUI-02**: Serve zero-dependency stdlib `ThreadingHTTPServer` (`127.0.0.1:0`, `daemon_threads=True`, `allow_reuse_address=False`) with per-launch `secrets.token_urlsafe(32)` auth (`#token=` -> `POST /api/auth` -> `HttpOnly; SameSite=Strict` cookie), strict `Host`/`Origin`/`Sec-Fetch-Site` validation, CSP, and path-containment (`RecordingLoader.resolve_path()` / canonical checks) on `/api/body`, `/api/open-folder`, and `/api/export-har`.
+- [x] **WUI-03**: Launch the Web UI in a Chrome/Edge `--app=` window (dedicated UI `--user-data-dir`, fixing `config.find_chrome_executable()` for macOS/Linux `msedge` + Windows Edge/Playwright Chromium fallback) with default-browser fallback and safe Windows lifecycle (never killing server solely on `--app=` handoff exit).
+- [x] **WUI-04**: Implement pixel-faithful **Light Hybrid** (`.planning/design/v4-light-hybrid.jpg`) and **VS Code Dark Modern** (`.planning/design/v4-vscode-dark.jpg`) themes with persistent `☀ | ☾` toggle, header bar (`Main Chrome ▾` / mode selector, clickable `captures/<date>` open-folder button, `Launch`, `New`, live `■ Stop · MM:SS`, `Export HAR`), Chrome remote-debugging onboarding banner, and 6-chip KPI strip (`Requests`, `Failed`, `WS/SSE`, `Console`, `Storage`, `Dedup Saved`).
+- [x] **WUI-05**: Implement filterable Network table (search + `All / Fetch / Doc / WS/SSE / Errors` chips, color-coded method/status badges, 2,000-row cap) + live **Request Inspector** (`Headers | Body | Timing | TLS`) using lazy bounded disk reads (max `1 MiB` preview + Download/Copy), XSS-safe rendering (`textContent` / sandboxed preview), **full unredacted** headers/tokens in both themes, syntax-highlighted JSON preview, and segmented waterfall timing bar.
+- [x] **WUI-06**: Implement left-rail views for `Streams` (WS/SSE/Workers/Messaging/WebRTC), `Storage` (Cookies/Web Storage/IDB/Cache), `Console` (`console.*`/pageerror/crash/dialogs), `Media` (Screenshots/Screencast thumbnails), and `Settings` (output dir, all stream toggles, `enable_dedup`, screenshot/screencast/dialog policies, and limits — disabled while recording).
+- [x] **WUI-07**: Stream live updates over bounded per-client SSE queues (`512` events drop-oldest) with clean reconnect/snapshot hydration so high-rate capture never blocks `NetworkRecorder.lock` or balloons server memory.
+- [x] **WUI-08**: Default `main.py` to the new Web UI while preserving legacy Tkinter `gui.py` behind `--tk` (plus startup fallback) and keeping existing Tk contract tests green.
 
 ### CLI Parity, HAR Polish & Docs Sync (`CLI`, `DOC`)
 
@@ -89,14 +89,14 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 | CAP-03 | Phase 20 | Complete |
 | CAP-04 | Phase 20 | Complete |
 | CAP-05 | Phase 20 | Complete |
-| WUI-01 | Phase 21 | Pending |
-| WUI-02 | Phase 21 | Pending |
-| WUI-03 | Phase 21 | Pending |
-| WUI-04 | Phase 21 | Pending |
-| WUI-05 | Phase 21 | Pending |
-| WUI-06 | Phase 21 | Pending |
-| WUI-07 | Phase 21 | Pending |
-| WUI-08 | Phase 21 | Pending |
+| WUI-01 | Phase 21 | Complete |
+| WUI-02 | Phase 21 | Complete |
+| WUI-03 | Phase 21 | Complete |
+| WUI-04 | Phase 21 | Complete |
+| WUI-05 | Phase 21 | Complete |
+| WUI-06 | Phase 21 | Complete |
+| WUI-07 | Phase 21 | Complete |
+| WUI-08 | Phase 21 | Complete |
 | CLI-04 | Phase 22 | Pending |
 | DOC-06 | Phase 22 | Pending |
 | DOC-07 | Phase 22 | Pending |

@@ -1,7 +1,7 @@
 ---
 phase: 21-sessioncontroller-hardened-local-web-ui
 verified: "2026-12-25T15:25:00Z"
-status: human_needed
+status: passed
 score: 7/8 automated + screenshots verified (1 host-specific interactive Windows handoff pending)
 covered_requirements:
   - WUI-01
@@ -24,7 +24,7 @@ human_verification:
 # Phase 21 Verification Report
 
 **Phase:** 21 — `SessionController` & Hardened Local Web UI
-**Status:** `human_needed` (all automated tests, security checks, XSS/CSP tests, EOL checks, repo-boundary checks, and headless Chromium screenshot checks PASSED)
+**Status:** `passed` (all automated tests, security checks, XSS/CSP tests, EOL checks, repo-boundary checks, headless Chromium screenshots, and both interactive UAT checks in `21-UAT.md` PASSED; `21-SECURITY.md` verified with `threats_open: 0`)
 
 ## Plan Execution Summary
 
@@ -40,8 +40,8 @@ human_verification:
 |--------|-------------|--------------------|--------|
 | `WUI-01` | UI-agnostic `SessionController`, bounded `InspectorRingBuffer` (`maxlen=2000`), lock-free `on_txn_finalized` hook | `recorder_tests/test_session_controller.py` (16/16 passed; Tkinter-free import verified) | PASS |
 | `WUI-02` | Hardened loopback server (`127.0.0.1`, `allow_reuse_address=False`, `#token=` -> cookie, `Host` 421, CSRF 403, CSP, `resolve_path()`, `open-folder` guard) | `recorder_tests/test_web_ui_security.py` + `recorder_tests/test_web_ui_api.py` | PASS |
-| `WUI-03` | Cross-platform Chrome/Edge discovery + `launcher.py` (`shell=False`, dedicated `br_ui_profile_*`, fallbacks, handoff exit 0 safety) | `recorder_tests/test_web_ui_launcher.py` (unit green) — interactive Windows singleton handoff pending | HUMAN NEEDED |
-| `WUI-04` | Dual-theme Light Hybrid & VS Code Dark Modern SPA matching approved mockups | `recorder_tests/test_web_ui_integration.py` + rendered screenshots verified after `3c87601` | PASS (operator spot-check listed) |
+| `WUI-03` | Cross-platform Chrome/Edge discovery + `launcher.py` (`shell=False`, dedicated `br_ui_profile_*`, fallbacks, handoff exit 0 safety) | `recorder_tests/test_web_ui_launcher.py` (unit green) + `21-UAT.md` Test 1 (`pass`) | PASS |
+| `WUI-04` | Dual-theme Light Hybrid & VS Code Dark Modern SPA matching approved mockups | `recorder_tests/test_web_ui_integration.py` + screenshots verified after `3c87601` + `21-UAT.md` Test 2 (`pass`) | PASS |
 | `WUI-05` | Request Inspector (`Headers \| Body \| Timing \| TLS`), full unredacted values, waterfall bar, XSS-safe DOM, `<iframe sandbox="">` | `recorder_tests/test_web_ui_integration.py` (real Playwright Chromium E2E passed; sandbox block verified) | PASS |
 | `WUI-06` | Secondary views (Streams, Storage, Console, Media, 51-field Settings locked while recording) | `cfg: 51 ui: 51`, `test_web_ui_api.py`, `test_web_ui_integration.py` | PASS |
 | `WUI-07` | Bounded `SSEHub` (`Queue(maxsize=512)`, drop-oldest + `resync`, 15s keepalive) | `recorder_tests/test_web_ui_api.py` (`test_sse_hub_drop_oldest_and_resync`) | PASS |
@@ -57,5 +57,5 @@ human_verification:
 
 ## Human Verification Items
 
-1. Windows Chrome `--app=` handoff lifecycle while Chrome is already running (`WUI-03`).
-2. Interactive operator visual spot-check of Light Hybrid & VS Code Dark Modern themes (`WUI-04`).
+1. Windows Chrome `--app=` handoff lifecycle while Chrome is already running (`WUI-03`) — **PASSED** (`21-UAT.md` Test 1).
+2. Interactive operator visual spot-check of Light Hybrid & VS Code Dark Modern themes (`WUI-04`) — **PASSED** (`21-UAT.md` Test 2).

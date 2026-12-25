@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
-current_phase: 21
-current_phase_name: SessionController & Hardened Local Web UI
-status: executing
-stopped_at: Phase 20 complete, ready to plan Phase 21
-last_updated: "2026-12-25T14:50:04.491Z"
+current_phase: 22
+current_phase_name: CLI Parity, HAR Polish, Docs Sync & Regression Suite
+status: planning
+stopped_at: Phase 21 complete, ready to plan Phase 22
+last_updated: "2026-12-25T15:44:08.737Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 21 execution started
-state_head: 6d8985fe54c34ea5ffb35160da48a2312e30cf72
+last_activity_desc: Phase 21 complete, transitioned to Phase 22
+state_head: 019293d586f36484acdc917660bb17efa64647d5
 progress:
   total_phases: 5
-  completed_phases: 3
+  completed_phases: 4
   total_plans: 9
-  completed_plans: 6
-  percent: 60
+  completed_plans: 9
+  percent: 80
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 ## Current Position
 
-Phase: 21 (SessionController & Hardened Local Web UI) — EXECUTING
-Plan: 1 of 3
-Status: Executing Phase 21
-Last activity: 2026-12-25 — Phase 21 execution started
+Phase: 22 — CLI Parity, HAR Polish, Docs Sync & Regression Suite
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-12-25 — Phase 21 complete, transitioned to Phase 22
 
-Progress: [██████░░░░] 60%
+Progress: [████████░░] 80%
 
 ## Performance Metrics
 
@@ -68,7 +68,7 @@ Progress: [██████░░░░] 60%
 ## Session Continuity
 
 Last session: 2026-12-25T12:10:00.697Z
-Stopped at: Phase 20 complete, ready to plan Phase 21
+Stopped at: Phase 21 complete, ready to plan Phase 22
 Resume file: None
 
 ## Operator Next Steps
