@@ -17,12 +17,22 @@ Memory and lock invariants:
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime
+import json
 import logging
+import os
 import queue
 import threading
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from browser_manager import BrowserManager
+from config import AppConfig, config
+from har_exporter import export_capture_to_har
+from models import CaptureState, GUIEvent
+from network_recorder import NetworkRecorder, finalize_capture_session
+from storage import StorageManager
 
 logger = logging.getLogger(__name__)
 
@@ -527,3 +537,942 @@ def _matches_query(item: dict, query: str) -> bool:
         f"{item.get('error', '')} {item.get('page_id', '')}"
     ).lower()
     return query in haystack
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when settings are mutated while recording/stopping/resetting."""
+
+
+_STREAM_COUNTER_KEYS = (
+    "console",
+    "dialogs",
+    "web_storage",
+    "indexeddb",
+    "cache_storage",
+    "cookies",
+    "sse",
+    "workers",
+    "messaging",
+    "webrtc",
+    "screenshots",
+    "timing",
+)
+
+_ACTIVE_CAPTURE_STATES = (CaptureState.RECORDING, CaptureState.DRAINING)
+
+
+def _read_session_json_metrics(capture_dir: Optional[str]) -> tuple[Dict[str, Any], int]:
+    """Read runtime_metrics and stats.failed from session.json if present."""
+    if not capture_dir:
+        return {}, 0
+    path = os.path.join(capture_dir, "session.json")
+    if not os.path.isfile(path):
+        return {}, 0
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return {}, 0
+    if not isinstance(data, dict):
+        return {}, 0
+    rm = data.get("runtime_metrics")
+    runtime_metrics = dict(rm) if isinstance(rm, dict) else {}
+    stats = data.get("stats")
+    failed = 0
+    if isinstance(stats, dict):
+        raw_failed = stats.get("failed", 0)
+        if isinstance(raw_failed, (int, float)) and not isinstance(raw_failed, bool):
+            failed = int(raw_failed)
+    return runtime_metrics, failed
+
+
+def _read_counters_lockfree(bm: Any) -> tuple[Dict[str, int], int]:
+    """Return exact 12-key stream counter dict and separate screencast_count."""
+    raw: Dict[str, Any] = {}
+    if bm is not None and hasattr(bm, "get_stream_counters"):
+        try:
+            candidate = bm.get_stream_counters()
+            if isinstance(candidate, dict):
+                raw = candidate
+        except Exception as exc:
+            logger.debug("get_stream_counters() failed: %s", exc)
+    counters = {
+        key: int(raw.get(key, 0) or 0)
+        if not isinstance(raw.get(key, 0), bool)
+        else 0
+        for key in _STREAM_COUNTER_KEYS
+    }
+    screencast_raw = getattr(bm, "_screencast_counter", 0) if bm is not None else 0
+    screencast_count = (
+        int(screencast_raw or 0) if not isinstance(screencast_raw, bool) else 0
+    )
+    return counters, screencast_count
+
+
+def _drain_queue_nonblocking(q: queue.Queue) -> None:
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            break
+
+
+class SessionController:
+    """UI-agnostic session lifecycle orchestrator and telemetry event pump."""
+
+    def __init__(
+        self,
+        base_cfg: Optional[AppConfig] = None,
+        *,
+        on_event: Optional[Callable[[str, dict], None]] = None,
+        browser_mode: Optional[str] = None,
+        storage_factory: Callable[..., Any] = StorageManager,
+        recorder_factory: Callable[..., Any] = NetworkRecorder,
+        browser_manager_factory: Callable[..., Any] = BrowserManager,
+        finalize_fn: Callable[..., Any] = finalize_capture_session,
+        har_export_fn: Callable[..., Any] = export_capture_to_har,
+        pump_interval_sec: float = 0.05,
+        metrics_interval_sec: float = 0.25,
+    ):
+        source_cfg = base_cfg if base_cfg is not None else config
+        self.cfg: AppConfig = replace(source_cfg, headless=False)
+        self._on_event = on_event
+        self.browser_mode: str = (
+            browser_mode
+            if browser_mode is not None
+            else str(getattr(self.cfg, "browser_mode", "isolated") or "isolated")
+        )
+        self._storage_factory = storage_factory
+        self._recorder_factory = recorder_factory
+        self._browser_manager_factory = browser_manager_factory
+        self._finalize_fn = finalize_fn
+        self._har_export_fn = har_export_fn
+        self._pump_interval_sec = max(0.01, float(pump_interval_sec))
+        self._metrics_interval_sec = max(0.05, float(metrics_interval_sec))
+
+        self.gui_queue: queue.Queue = queue.Queue(maxsize=4096)
+        self.gui_msg_queue: queue.Queue = queue.Queue(maxsize=256)
+        self.ring = InspectorRingBuffer(maxlen=2000)
+
+        self._lock = threading.RLock()
+        self._session_gen: int = 0
+        self._stopping: bool = False
+        self._resetting_session: bool = False
+        self._closing: bool = False
+        self._har_exporting: bool = False
+        self._browser_state: str = "IDLE"
+        self._onboarding_info: Optional[dict] = None
+        self._last_capture_dir: Optional[str] = None
+        self._recording_started_at: Optional[float] = None
+        self._last_error: Optional[str] = None
+        self._cached_runtime_metrics: Dict[str, Any] = {}
+        self._cached_storage_failed: int = 0
+        self._metrics_cached_for_dir: Optional[str] = None
+
+        self._pending_terminal_msgs: deque = deque()
+        self._terminal_control_lock = threading.Lock()
+        self._control_queue_lock = threading.Lock()
+
+        self.storage: Optional[Any] = None
+        self.recorder: Optional[Any] = None
+        self.browser_manager: Optional[Any] = None
+        self._stop_thread: Optional[threading.Thread] = None
+        self._new_session_thread: Optional[threading.Thread] = None
+        self._har_thread: Optional[threading.Thread] = None
+
+        self._pump_stop = threading.Event()
+        self._pump_thread: Optional[threading.Thread] = None
+        self._last_stats_emit_mono: float = 0.0
+        self._last_emitted_stats: Optional[dict] = None
+        self._last_emitted_counters_payload: Optional[dict] = None
+
+    def _emit_event(self, event_name: str, payload: dict) -> None:
+        cb = self._on_event
+        if cb is None:
+            return
+        try:
+            cb(event_name, payload)
+        except Exception as exc:
+            logger.debug("SessionController on_event(%s) failed: %s", event_name, exc)
+
+    def _emit_control(self, control_q: queue.Queue, msg: dict) -> bool:
+        return _put_control(
+            control_q,
+            msg,
+            fallback_deque=self._pending_terminal_msgs,
+            fallback_lock=self._terminal_control_lock,
+            control_lock=self._control_queue_lock,
+        )
+
+    def _attach_finalized_hook(self, recorder: Any) -> None:
+        worker = getattr(recorder, "persistence_worker", None)
+        if worker is not None:
+            worker.on_txn_finalized = self._on_txn_finalized
+
+    def _on_txn_finalized(self, meta: dict) -> None:
+        updated = self.ring.apply_finalized_meta(meta)
+        if updated is not None:
+            self._emit_event("txn_finalized", updated)
+
+    def _drain_pending_control_msgs(self) -> List[dict]:
+        msgs: List[dict] = []
+        with self._terminal_control_lock:
+            while self._pending_terminal_msgs:
+                msgs.append(self._pending_terminal_msgs.popleft())
+        return msgs
+
+    def _capture_state_value(self, recorder: Any) -> str:
+        if recorder is None:
+            return CaptureState.IDLE.value
+        state = getattr(recorder, "state", CaptureState.IDLE)
+        return state.value if isinstance(state, CaptureState) else str(state)
+
+    def _refresh_sealed_cache(self, capture_dir: Optional[str]) -> None:
+        if not capture_dir:
+            return
+        rm, failed = _read_session_json_metrics(capture_dir)
+        with self._lock:
+            self._cached_runtime_metrics = rm
+            self._cached_storage_failed = failed
+            self._metrics_cached_for_dir = capture_dir
+
+    def get_last_or_active_capture_dir(self) -> Optional[str]:
+        with self._lock:
+            if self.storage is not None:
+                cdir = getattr(self.storage, "capture_dir", None)
+                if cdir:
+                    return str(cdir)
+            return self._last_capture_dir
+
+    def _build_snapshot_and_counters(self) -> tuple[dict, Dict[str, int], int]:
+        with self._lock:
+            bm = self.browser_manager
+            recorder = self.recorder
+            storage = self.storage
+            browser_state = self._browser_state
+            stopping = self._stopping
+            resetting = self._resetting_session
+            closing = self._closing
+            har_exporting = self._har_exporting
+            session_gen = self._session_gen
+            browser_mode = self.browser_mode
+            last_capture_dir = self._last_capture_dir
+            output_dir = self.cfg.output_dir
+            recording_started_at = self._recording_started_at
+            onboarding = dict(self._onboarding_info) if self._onboarding_info else None
+            last_error = self._last_error
+            cached_rm = dict(self._cached_runtime_metrics)
+            cached_failed = self._cached_storage_failed
+            cached_dir = self._metrics_cached_for_dir
+
+        bm_alive = bool(bm is not None and bm.is_alive())
+        capture_state = self._capture_state_value(recorder)
+        recording = capture_state in (
+            CaptureState.RECORDING.value,
+            CaptureState.DRAINING.value,
+        )
+        busy = stopping or resetting or closing
+        active_capture_dir = (
+            str(getattr(storage, "capture_dir", "") or "") or None
+            if storage is not None
+            else None
+        )
+        effective_dir = active_capture_dir or last_capture_dir
+
+        counters, screencast_count = _read_counters_lockfree(bm)
+        ring_stats = self.ring.stats_snapshot()
+
+        dedup_hits = 0
+        dedup_bytes_saved = 0
+        storage_failed = 0
+        if storage is not None:
+            raw_hits = getattr(storage, "dedup_hits", 0)
+            raw_saved = getattr(storage, "dedup_bytes_saved", 0)
+            dedup_hits = int(raw_hits or 0) if not isinstance(raw_hits, bool) else 0
+            dedup_bytes_saved = (
+                int(raw_saved or 0) if not isinstance(raw_saved, bool) else 0
+            )
+            if capture_state == CaptureState.SEALED.value:
+                s_stats = getattr(storage, "stats", None)
+                if isinstance(s_stats, dict):
+                    rf = s_stats.get("failed", 0)
+                    if isinstance(rf, (int, float)) and not isinstance(rf, bool):
+                        storage_failed = int(rf)
+
+        if (
+            storage is None or capture_state == CaptureState.SEALED.value
+        ) and effective_dir:
+            if cached_dir != effective_dir:
+                rm, disk_failed = _read_session_json_metrics(effective_dir)
+                with self._lock:
+                    self._cached_runtime_metrics = rm
+                    self._cached_storage_failed = disk_failed
+                    self._metrics_cached_for_dir = effective_dir
+                cached_rm = rm
+                cached_failed = disk_failed
+            if dedup_hits == 0 and dedup_bytes_saved == 0:
+                rh = cached_rm.get("dedup_hits", 0)
+                rs = cached_rm.get("dedup_bytes_saved", 0)
+                dedup_hits = int(rh or 0) if not isinstance(rh, bool) else 0
+                dedup_bytes_saved = int(rs or 0) if not isinstance(rs, bool) else 0
+            storage_failed = max(storage_failed, cached_failed)
+
+        failed_total = (
+            max(ring_stats["failed"], storage_failed)
+            if capture_state == CaptureState.SEALED.value
+            else ring_stats["failed"]
+        )
+        stats = {
+            "requests": ring_stats["requests"],
+            "failed": failed_total,
+            "ws_sse": ring_stats["ws_active_count"] + counters["sse"],
+            "console": counters["console"],
+            "storage": (
+                counters["web_storage"]
+                + counters["indexeddb"]
+                + counters["cache_storage"]
+                + counters["cookies"]
+            ),
+            "dedup_hits": dedup_hits,
+            "dedup_bytes_saved": dedup_bytes_saved,
+            "evicted_count": ring_stats["evicted_count"],
+        }
+
+        elapsed = (
+            round(max(0.0, time.monotonic() - recording_started_at), 2)
+            if (recording and recording_started_at is not None)
+            else 0.0
+        )
+
+        snapshot = {
+            "browser_state": browser_state,
+            "capture_state": capture_state,
+            "recording": recording,
+            "stopping": stopping,
+            "resetting": resetting,
+            "session_gen": session_gen,
+            "browser_mode": browser_mode,
+            "capture_dir": active_capture_dir,
+            "last_capture_dir": last_capture_dir,
+            "output_dir": output_dir,
+            "recording_elapsed_sec": elapsed,
+            "onboarding": onboarding,
+            "counters": counters,
+            "screencast_count": screencast_count,
+            "stats": stats,
+            "can_start": bool(
+                bm_alive
+                and not busy
+                and not recording
+                and browser_state
+                not in ("STARTING", "WAITING_FOR_CHROME_DEBUG", "CONNECTING_CHROME", "CLOSED", "ERROR")
+            ),
+            "can_stop": bool(recording and not busy),
+            "can_launch": bool(not bm_alive and not busy),
+            "can_new": bool(not busy),
+            "can_export_har": bool(not har_exporting and not busy and bool(effective_dir)),
+            "can_edit_settings": bool(not busy and not recording),
+            "last_error": last_error,
+        }
+        return snapshot, counters, screencast_count
+
+    def get_state_snapshot(self) -> dict:
+        snapshot, _, _ = self._build_snapshot_and_counters()
+        return snapshot
+
+    def launch_browser(self, mode: Optional[str] = None) -> None:
+        emit_state = False
+        with self._lock:
+            if self._stopping or self._resetting_session or self._closing:
+                return
+            if self.browser_manager is not None and self.browser_manager.is_alive():
+                return
+            selected_mode = mode if mode is not None else self.browser_mode
+            self.browser_mode = selected_mode
+            self._last_error = None
+            self._onboarding_info = None
+            self._cached_runtime_metrics = {}
+            self._cached_storage_failed = 0
+            self._metrics_cached_for_dir = None
+            self._session_gen += 1
+            self._browser_state = "STARTING"
+            self._recording_started_at = None
+            self._last_emitted_stats = None
+            self._last_emitted_counters_payload = None
+            with self._terminal_control_lock:
+                self._pending_terminal_msgs.clear()
+            _drain_queue_nonblocking(self.gui_msg_queue)
+            _drain_queue_nonblocking(self.gui_queue)
+            self.ring.clear()
+
+            cfg_copy = replace(self.cfg, browser_mode=selected_mode, headless=False)
+            try:
+                storage = self._storage_factory(cfg_copy.output_dir, cfg=cfg_copy)
+            except OSError as exc:
+                self._last_error = f"Failed to initialize storage: {exc}"
+                self._browser_state = "ERROR"
+                emit_state = True
+            else:
+                recorder = self._recorder_factory(storage, self.gui_queue, cfg=cfg_copy)
+                self._attach_finalized_hook(recorder)
+                bm = self._browser_manager_factory(
+                    recorder,
+                    self.gui_msg_queue,
+                    browser_mode=selected_mode,
+                    cfg=cfg_copy,
+                )
+                self.storage = storage
+                self.recorder = recorder
+                self.browser_manager = bm
+                bm.start()
+                emit_state = True
+
+        if emit_state:
+            self._emit_event("state", self.get_state_snapshot())
+
+    def start_recording(self) -> None:
+        emit_state = False
+        with self._lock:
+            if self._stopping or self._resetting_session or self._closing:
+                return
+            if self.recorder is None:
+                return
+            cfg_copy = replace(self.cfg, browser_mode=self.browser_mode, headless=False)
+            if self.recorder.state == CaptureState.SEALED:
+                prev_worker = getattr(self.recorder, "persistence_worker", None)
+                if prev_worker is not None and prev_worker.is_alive():
+                    self._last_error = (
+                        "Previous session is still flushing; please retry in a moment."
+                    )
+                    emit_state = True
+                else:
+                    try:
+                        new_storage = self._storage_factory(
+                            cfg_copy.output_dir, cfg=cfg_copy
+                        )
+                    except OSError as exc:
+                        self._last_error = f"Failed to initialize storage: {exc}"
+                        self._browser_state = "ERROR"
+                        emit_state = True
+                    else:
+                        self._session_gen += 1
+                        self._cached_runtime_metrics = {}
+                        self._cached_storage_failed = 0
+                        self._metrics_cached_for_dir = None
+                        self.storage = new_storage
+                        self.recorder.cfg = cfg_copy
+                        self.recorder.prepare_next_session(new_storage)
+                        self._attach_finalized_hook(self.recorder)
+                        if self.browser_manager is not None:
+                            self.browser_manager.cfg = cfg_copy
+                            if hasattr(self.browser_manager, "apply_capabilities"):
+                                self.browser_manager.apply_capabilities(new_storage)
+                        self.ring.clear()
+                        self._last_error = None
+                        self._last_emitted_stats = None
+                        self._recording_started_at = time.monotonic()
+                        self.recorder.start_recording()
+                        emit_state = True
+            else:
+                self.recorder.cfg = cfg_copy
+                if self.storage is not None:
+                    self.storage.cfg = cfg_copy
+                if self.browser_manager is not None:
+                    self.browser_manager.cfg = cfg_copy
+                    if self.storage is not None and hasattr(
+                        self.browser_manager, "apply_capabilities"
+                    ):
+                        self.browser_manager.apply_capabilities(self.storage)
+                self._last_error = None
+                self._last_emitted_stats = None
+                self._recording_started_at = time.monotonic()
+                self.recorder.start_recording()
+                emit_state = True
+
+        if emit_state:
+            self._emit_event("state", self.get_state_snapshot())
+
+    def stop_recording(self, from_browser_exit: bool = False) -> Optional[threading.Thread]:
+        with self._lock:
+            if self._stopping or self._resetting_session:
+                return None
+            if (
+                self.recorder is None
+                or self.recorder.state not in _ACTIVE_CAPTURE_STATES
+            ):
+                return None
+            self._stopping = True
+            recorder = self.recorder
+            browser_manager = self.browser_manager
+            storage = self.storage
+            control_q = self.gui_msg_queue
+            session_gen = self._session_gen
+            finalize_fn = self._finalize_fn
+
+            def _stop_worker() -> None:
+                res = None
+                error_text = None
+                try:
+                    res = finalize_fn(
+                        recorder,
+                        browser_manager,
+                        storage,
+                        stop_browser=False,
+                    )
+                except Exception as exc:
+                    error_text = str(exc)
+                    logger.exception("Async stop_recording failed: %s", exc)
+                self._emit_control(
+                    control_q,
+                    {
+                        "type": "STATE",
+                        "state": "RECORDING_STOPPED",
+                        "finalize_result": res,
+                        "from_browser_exit": from_browser_exit,
+                        "error": error_text,
+                        "session_gen": session_gen,
+                        "storage": storage,
+                    },
+                )
+
+            stop_thread = threading.Thread(
+                target=_stop_worker, name="SessionControllerStop", daemon=True
+            )
+            self._stop_thread = stop_thread
+            stop_thread.start()
+
+        self._emit_event("state", self.get_state_snapshot())
+        return stop_thread
+
+    def new_session(self) -> Optional[threading.Thread]:
+        with self._lock:
+            if self._resetting_session or self._closing:
+                return None
+            self._resetting_session = True
+            stop_thread = self._stop_thread
+            recorder = self.recorder
+            browser_manager = self.browser_manager
+            storage = self.storage
+            control_q = self.gui_msg_queue
+            finalize_fn = self._finalize_fn
+
+            def _new_session_worker() -> None:
+                if stop_thread is not None and stop_thread.is_alive():
+                    stop_thread.join(timeout=35.0)
+                finalize_res = None
+                error_text = None
+                if recorder is not None:
+                    try:
+                        finalize_res = finalize_fn(
+                            recorder,
+                            browser_manager,
+                            storage,
+                            stop_browser=True,
+                            join_timeout=30.0,
+                        )
+                    except Exception as exc:
+                        error_text = str(exc)
+                        logger.exception("New session finalization failed: %s", exc)
+                elif browser_manager is not None and browser_manager.is_alive():
+                    browser_manager.stop()
+                    browser_manager.join(timeout=30.0)
+                prev_worker = getattr(recorder, "persistence_worker", None)
+                self._emit_control(
+                    control_q,
+                    {
+                        "type": "STATE",
+                        "state": "NEW_SESSION_READY",
+                        "finalize_result": finalize_res,
+                        "error": error_text,
+                        "prev_bm": browser_manager,
+                        "prev_worker": prev_worker,
+                        "stop_thread": stop_thread,
+                    },
+                )
+
+            t = threading.Thread(
+                target=_new_session_worker, name="SessionControllerNew", daemon=True
+            )
+            self._new_session_thread = t
+            t.start()
+
+        self._emit_event("state", self.get_state_snapshot())
+        return t
+
+    def export_har(self, output_path: str) -> threading.Thread:
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise ValueError("output_path must be a non-empty string")
+        src_dir = self.get_last_or_active_capture_dir()
+        if not src_dir:
+            raise ValueError("No active or completed capture directory available for HAR export")
+
+        with self._lock:
+            self._har_exporting = True
+            control_q = self.gui_msg_queue
+            har_export_fn = self._har_export_fn
+
+            def _har_export_worker() -> None:
+                try:
+                    summary = har_export_fn(src_dir, output_path)
+                except Exception as exc:
+                    logger.exception("HAR export failed: %s", exc)
+                    self._emit_control(
+                        control_q,
+                        {
+                            "type": "STATE",
+                            "state": "HAR_EXPORT_ERROR",
+                            "error": str(exc),
+                            "src_dir": src_dir,
+                            "output_path": output_path,
+                        },
+                    )
+                    return
+                self._emit_control(
+                    control_q,
+                    {
+                        "type": "STATE",
+                        "state": "HAR_EXPORT_DONE",
+                        "summary": summary,
+                        "src_dir": src_dir,
+                        "output_path": output_path,
+                    },
+                )
+
+            t = threading.Thread(
+                target=_har_export_worker, name="SessionControllerHar", daemon=True
+            )
+            self._har_thread = t
+            t.start()
+
+        self._emit_event("state", self.get_state_snapshot())
+        return t
+
+    def update_settings(self, updates: dict) -> AppConfig:
+        if not isinstance(updates, dict):
+            raise ValueError("Settings updates must be a dict")
+        with self._lock:
+            recording = (
+                self.recorder is not None
+                and self.recorder.state in _ACTIVE_CAPTURE_STATES
+            )
+            if recording or self._stopping or self._resetting_session or self._closing:
+                raise SessionBusyError(
+                    "Cannot update settings while recording, stopping, or resetting"
+                )
+            new_cfg = replace(self.cfg, **updates)
+            self.cfg = new_cfg
+            if "browser_mode" in updates and updates["browser_mode"] is not None:
+                self.browser_mode = str(updates["browser_mode"])
+
+        self._emit_event("state", self.get_state_snapshot())
+        return new_cfg
+
+    def _handle_control_msg(self, msg: dict) -> None:
+        if not isinstance(msg, dict) or msg.get("type") != "STATE":
+            return
+        state = msg.get("state")
+
+        if state == "HAR_EXPORT_DONE":
+            with self._lock:
+                self._har_exporting = False
+            summary = msg.get("summary") or {}
+            out_path = msg.get("output_path") or summary.get("output_path", "")
+            src_dir = msg.get("src_dir") or ""
+            self._emit_event(
+                "har_done",
+                {"summary": summary, "src_dir": src_dir, "output_path": out_path},
+            )
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "HAR_EXPORT_ERROR":
+            with self._lock:
+                self._har_exporting = False
+            err = msg.get("error") or "Unknown HAR export error"
+            src_dir = msg.get("src_dir") or ""
+            out_path = msg.get("output_path") or ""
+            self._emit_event(
+                "har_error",
+                {"error": err, "src_dir": src_dir, "output_path": out_path},
+            )
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "RECORDING_STOPPED":
+            res = msg.get("finalize_result")
+            from_browser_exit = bool(msg.get("from_browser_exit", False))
+            worker_error = msg.get("error")
+            final_dir = ""
+            with self._lock:
+                msg_gen = msg.get("session_gen")
+                msg_storage = msg.get("storage")
+                if (msg_gen is not None and msg_gen != self._session_gen) or (
+                    msg_storage is not None and msg_storage is not self.storage
+                ):
+                    logger.debug(
+                        "Ignoring stale RECORDING_STOPPED (msg_gen=%s, current=%s)",
+                        msg_gen,
+                        self._session_gen,
+                    )
+                    return
+                self._stopping = False
+                self._stop_thread = None
+                self._recording_started_at = None
+                if self._closing or self._resetting_session:
+                    return
+                if res is not None and getattr(res, "capture_dir", ""):
+                    final_dir = str(res.capture_dir)
+                elif msg_storage is not None:
+                    final_dir = str(getattr(msg_storage, "capture_dir", "") or "")
+                elif self.storage is not None:
+                    final_dir = str(getattr(self.storage, "capture_dir", "") or "")
+                if final_dir:
+                    self._last_capture_dir = final_dir
+                is_alive = (
+                    bool(self.browser_manager and self.browser_manager.is_alive())
+                    and not from_browser_exit
+                )
+                if res is not None and not res.ok:
+                    err_msg = "; ".join(res.storage_errors) or "Storage finalization failed"
+                    self._last_error = (
+                        f"{self._last_error} | Storage error: {err_msg}"
+                        if self._last_error
+                        else err_msg
+                    )
+                    self._browser_state = "ERROR"
+                elif worker_error:
+                    self._last_error = (
+                        f"{self._last_error} | Storage error: {worker_error}"
+                        if self._last_error
+                        else str(worker_error)
+                    )
+                    self._browser_state = "ERROR"
+                elif not self._last_error:
+                    self._browser_state = "READY" if is_alive else "CLOSED"
+
+            if final_dir:
+                self._refresh_sealed_cache(final_dir)
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "NEW_SESSION_READY":
+            finalize_res = msg.get("finalize_result")
+            msg_error = msg.get("error")
+            prev_bm = msg.get("prev_bm")
+            prev_worker = msg.get("prev_worker")
+            stop_thread = msg.get("stop_thread")
+            final_dir = ""
+            with self._lock:
+                self._resetting_session = False
+                if self._closing:
+                    return
+                if self.storage is not None:
+                    cdir = getattr(self.storage, "capture_dir", None)
+                    if cdir:
+                        self._last_capture_dir = str(cdir)
+                        final_dir = str(cdir)
+                if finalize_res is not None and getattr(finalize_res, "capture_dir", ""):
+                    final_dir = str(finalize_res.capture_dir)
+                    self._last_capture_dir = final_dir
+
+                if (finalize_res is not None and not finalize_res.ok) or msg_error:
+                    err_msg = (
+                        "; ".join(finalize_res.storage_errors)
+                        if (finalize_res is not None and finalize_res.storage_errors)
+                        else (msg_error or "Storage finalization failed")
+                    )
+                    self._last_error = err_msg
+                    self._browser_state = "ERROR"
+                elif (
+                    (prev_bm is not None and prev_bm.is_alive())
+                    or (prev_worker is not None and prev_worker.is_alive())
+                    or (stop_thread is not None and stop_thread.is_alive())
+                ):
+                    self._last_error = (
+                        "Previous browser did not exit in time; close it and retry."
+                    )
+                    self._browser_state = "ERROR"
+                else:
+                    self._stopping = False
+                    self._stop_thread = None
+                    self._recording_started_at = None
+                    self._onboarding_info = None
+                    self._last_error = None
+                    self.storage = None
+                    self.recorder = None
+                    self.browser_manager = None
+                    self._browser_state = "IDLE"
+                    self.ring.clear()
+
+            if final_dir:
+                self._refresh_sealed_cache(final_dir)
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "WAITING_FOR_CHROME_DEBUG":
+            with self._lock:
+                if self._closing or self._resetting_session:
+                    return
+                self._browser_state = "WAITING_FOR_CHROME_DEBUG"
+                self._onboarding_info = {
+                    "url": msg.get("url") or "chrome://inspect/#remote-debugging",
+                    "user_data_dir": msg.get("user_data_dir") or "",
+                }
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "CONNECTING_CHROME":
+            with self._lock:
+                if self._closing or self._resetting_session:
+                    return
+                self._browser_state = "CONNECTING_CHROME"
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "READY":
+            with self._lock:
+                if self._closing or self._resetting_session:
+                    return
+                self._last_error = None
+                self._onboarding_info = None
+                self._browser_state = "READY"
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state == "STARTING":
+            with self._lock:
+                if self._closing or self._resetting_session:
+                    return
+                self._browser_state = "STARTING"
+            self._emit_event("state", self.get_state_snapshot())
+            return
+
+        if state in ("ERROR", "CLOSED"):
+            should_stop = False
+            with self._lock:
+                self._onboarding_info = None
+                if self._closing:
+                    return
+                if state == "ERROR":
+                    self._last_error = msg.get("error") or "Browser error"
+                    self._browser_state = "ERROR"
+                elif not self._last_error:
+                    self._browser_state = "CLOSED"
+                if self._resetting_session:
+                    return
+                if (
+                    self.recorder is not None
+                    and self.recorder.state in _ACTIVE_CAPTURE_STATES
+                    and not self._stopping
+                ):
+                    should_stop = True
+
+            self._emit_event("state", self.get_state_snapshot())
+            if should_stop:
+                self.stop_recording(from_browser_exit=True)
+
+    def drain_once(self, *, force_metrics: bool = False) -> None:
+        """Drain control messages, up to 100 network events, and emit coalesced metrics."""
+        control_msgs = self._drain_pending_control_msgs()
+        while True:
+            try:
+                control_msgs.append(self.gui_msg_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        for msg in control_msgs:
+            self._handle_control_msg(msg)
+
+        for _ in range(100):
+            try:
+                item = self.gui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, dict) and item.get("type") == "WS_UPDATED":
+                raw_count = item.get("stats", 0)
+                if not isinstance(raw_count, bool):
+                    self.ring.set_ws_active_count(int(raw_count or 0))
+            elif isinstance(item, GUIEvent) or (
+                hasattr(item, "type") and hasattr(item, "transaction")
+            ):
+                entry = self.ring.upsert(
+                    item.type,
+                    item.transaction,
+                    body_size=getattr(item, "body_size", None),
+                )
+                self._emit_event("txn", entry)
+
+        now = time.monotonic()
+        if force_metrics or (now - self._last_stats_emit_mono) >= self._metrics_interval_sec:
+            self._last_stats_emit_mono = now
+            snapshot, counters, screencast_count = self._build_snapshot_and_counters()
+            stats = snapshot["stats"]
+            counters_payload = {
+                "counters": counters,
+                "screencast_count": screencast_count,
+            }
+            if force_metrics or stats != self._last_emitted_stats:
+                self._last_emitted_stats = dict(stats)
+                self._emit_event("stats", stats)
+            if force_metrics or counters_payload != self._last_emitted_counters_payload:
+                self._last_emitted_counters_payload = {
+                    "counters": dict(counters),
+                    "screencast_count": screencast_count,
+                }
+                self._emit_event("counters", counters_payload)
+
+    def _pump_loop(self) -> None:
+        while not self._pump_stop.is_set():
+            try:
+                self.drain_once()
+            except Exception as exc:
+                logger.debug("SessionController pump tick failed: %s", exc)
+            self._pump_stop.wait(self._pump_interval_sec)
+
+    def start_pump(self) -> None:
+        with self._lock:
+            if self._pump_thread is not None and self._pump_thread.is_alive():
+                return
+            self._pump_stop.clear()
+            t = threading.Thread(
+                target=self._pump_loop, name="SessionControllerPump", daemon=True
+            )
+            self._pump_thread = t
+            t.start()
+
+    def stop_pump(self, timeout: float = 2.0) -> None:
+        self._pump_stop.set()
+        with self._lock:
+            t = self._pump_thread
+            self._pump_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+
+    def shutdown(self, timeout: float = 10.0) -> None:
+        with self._lock:
+            self._closing = True
+            if self.storage is not None:
+                cdir = getattr(self.storage, "capture_dir", None)
+                if cdir:
+                    self._last_capture_dir = str(cdir)
+            recorder = self.recorder
+            bm = self.browser_manager
+            storage = self.storage
+            stop_thread = self._stop_thread
+            new_thread = self._new_session_thread
+            finalize_fn = self._finalize_fn
+
+        self.stop_pump(timeout=2.0)
+
+        for t in (stop_thread, new_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=timeout)
+
+        if recorder is not None:
+            try:
+                finalize_fn(recorder, bm, storage, stop_browser=True, join_timeout=timeout)
+            except Exception as exc:
+                logger.warning("SessionController shutdown finalization error: %s", exc)
+        elif bm is not None and bm.is_alive():
+            bm.stop()
+            bm.join(timeout=timeout)
