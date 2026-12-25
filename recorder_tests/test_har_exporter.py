@@ -236,3 +236,120 @@ def test_har_exporter_maps_response_provenance_backward_compatibly(tmp_path: Pat
     assert "_fromServiceWorker" not in e1
     assert e1["cache"] == {}
     assert e1["_sequence"] == 2
+
+
+@pytest.mark.unit
+def test_har_exporter_provenance_edge_cases_and_unredacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cap = _write_sample_capture(tmp_path / "cap_edge", schema_version=3)
+    manifest_path = cap / "manifest.jsonl"
+    txns = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    txns[0]["request_headers"] = {
+        "accept": "text/html",
+        "authorization": "Bearer secret-tok",
+    }
+    txns[0]["request_cookies"] = [
+        {"name": "sid", "value": "raw-session-secret", "domain": "example.test", "path": "/"}
+    ]
+    txns[0]["response_headers"] = {
+        "content-type": "text/html; charset=utf-8",
+        "set-cookie": "sid=raw-val; HttpOnly",
+    }
+    txns[0]["response_provenance"] = {
+        "remote_ip": "",
+        "connection_id": True,
+        "protocol": "",
+        "from_disk_cache": False,
+        "from_prefetch_cache": False,
+        "from_service_worker": False,
+    }
+    txns[1]["response_provenance"] = {"connection_id": ""}
+
+    base = {k: v for k, v in txns[1].items() if k not in ("resource", "response_provenance")}
+    txns.append({**base, "id": "tx-3", "sequence": 3, "response_provenance": "bad"})
+    txns.append({**base, "id": "tx-4", "sequence": 4, "response_provenance": {"connection_id": False}})
+    txns.append({
+        **base,
+        "id": "tx-5",
+        "sequence": 5,
+        "response_provenance": {
+            "remote_ip": "198.51.100.7",
+            "connection_id": 77,
+            "protocol": "h3",
+            "from_disk_cache": True,
+            "from_prefetch_cache": False,
+            "from_service_worker": False,
+        },
+    })
+    txns.append({**base, "id": "tx-6", "sequence": 6, "response_provenance": {"connection_id": 0}})
+    manifest_path.write_text("\n".join(json.dumps(t) for t in txns) + "\n", encoding="utf-8")
+
+    before = _snapshot_tree(cap)
+    out_har = tmp_path / "edge.har"
+    har_exporter.export_capture_to_har(str(cap), str(out_har))
+    assert _snapshot_tree(cap) == before, "Source capture must never be mutated"
+
+    har = json.loads(out_har.read_text(encoding="utf-8"))
+    e0, e1, e2, e3, e4, e5 = har["log"]["entries"]
+
+    assert "serverIPAddress" not in e0
+    assert "connection" not in e0
+    assert "_protocol" not in e0
+    assert e0["cache"] == {}
+    assert e0["_fromServiceWorker"] is False
+
+    req_headers = {h["name"]: h["value"] for h in e0["request"]["headers"]}
+    resp_headers = {h["name"]: h["value"] for h in e0["response"]["headers"]}
+    assert req_headers["authorization"] == "Bearer secret-tok"
+    assert e0["request"]["cookies"][0]["value"] == "raw-session-secret"
+    assert resp_headers["set-cookie"] == "sid=raw-val; HttpOnly"
+
+    assert "connection" not in e1
+    assert "serverIPAddress" not in e1
+    assert e1["cache"] == {}
+
+    assert "serverIPAddress" not in e2
+    assert "connection" not in e2
+    assert "_protocol" not in e2
+    assert "_fromServiceWorker" not in e2
+    assert e2["cache"] == {}
+
+    assert "connection" not in e3
+    assert e3["cache"] == {}
+
+    assert e4["serverIPAddress"] == "198.51.100.7"
+    assert e4["connection"] == "77"
+    assert e4["_protocol"] == "h3"
+    assert e4["cache"] == {"_fromDiskCache": True}
+    assert e4["_fromServiceWorker"] is False
+
+    assert e5["connection"] == "0"
+
+    # CLI round-trip on the provenance-bearing capture
+    cli = str(_REPO_ROOT / "export_har_cli.py")
+    cli_har = tmp_path / "cli_prov.har"
+    r_cli = subprocess.run([sys.executable, cli, str(cap), "-o", str(cli_har)], capture_output=True, text=True)
+    assert r_cli.returncode == 0, r_cli.stderr
+    cli_data = json.loads(cli_har.read_text(encoding="utf-8"))
+    cli_e4 = cli_data["log"]["entries"][4]
+    assert cli_e4["serverIPAddress"] == "198.51.100.7"
+    assert cli_e4["connection"] == "77"
+
+    # Simulated os.replace failure cleans up .tmp without mutating source or existing output
+    sentinel_bytes = b'{"existing": true}'
+    existing_out = tmp_path / "existing.har"
+    existing_out.write_bytes(sentinel_bytes)
+
+    def _boom(_src: str, _dst: str) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(har_exporter.os, "replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        har_exporter.export_capture_to_har(str(cap), str(existing_out))
+
+    assert existing_out.read_bytes() == sentinel_bytes
+    assert not (tmp_path / "existing.har.tmp").exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert _snapshot_tree(cap) == before, "Failed export must never mutate source capture"
