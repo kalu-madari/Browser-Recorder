@@ -25,7 +25,7 @@ from storage_probes import (
     WEB_STORAGE_SNAPSHOT_JS,
 )
 from stream_probes import MESSAGING_HOOK_JS, WEBRTC_HOOK_JS
-from timing_probes import ENV_METADATA_JS, TIMING_SNAPSHOT_JS
+from timing_probes import ENV_METADATA_JS, TIMING_SNAPSHOT_JS, WEB_VITALS_OBSERVER_JS
 from worker_cdp import WorkerCDPRouter
 
 _MAX_SSE_DATA_LEN = 65536
@@ -1351,6 +1351,13 @@ class BrowserManager(threading.Thread):
                 ):
                     self.context.expose_binding("record_indexeddb_mutation", self._on_indexeddb_mutation)
                     self.context.add_init_script(INDEXEDDB_HOOK_JS)
+
+                if (
+                    self.browser_mode != "main_chrome_cdp"
+                    and getattr(self.cfg, "enable_timing_capture", True)
+                ):
+                    self.context.expose_binding("record_timing_vitals", self._on_timing_vitals)
+                    self.context.add_init_script(WEB_VITALS_OBSERVER_JS)
 
                 if getattr(self.cfg, "enable_messaging_capture", True):
                     self.context.expose_binding("record_messaging", self._on_messaging_event)
@@ -3229,6 +3236,80 @@ class BrowserManager(threading.Thread):
             )
         )
 
+    def _submit_timing_entries(
+        self, page_id: str, origin: str, reason: str, entries: list, truncated: bool
+    ) -> int:
+        if not isinstance(entries, list) or not entries:
+            return 0
+        seen = self._seen_timing_keys.setdefault(page_id, set())
+        new_entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            key = (
+                entry.get("entryType"),
+                entry.get("name"),
+                entry.get("startTime"),
+                entry.get("duration"),
+                entry.get("value"),
+                entry.get("hadRecentInput"),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            new_entries.append(entry)
+        if not new_entries:
+            return 0
+        with self.recorder.lock:
+            self._timing_counter += 1
+            tid = f"tm-{self._timing_counter:06d}"
+        self._submit_stream_event(
+            "timing",
+            "timing.jsonl",
+            {
+                "snapshot_id": tid,
+                "page_id": page_id,
+                "origin": str(origin or ""),
+                "reason": str(reason or "unknown"),
+                "timestamp": datetime.datetime.now().isoformat(),
+                "entry_count": len(new_entries),
+                "entries": new_entries,
+                "truncated": bool(truncated),
+            },
+            required=False,
+        )
+        return len(new_entries)
+
+    def _on_timing_vitals(self, source, payload) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if self.browser_mode == "main_chrome_cdp":
+            return
+        if not getattr(self.cfg, "enable_timing_capture", True):
+            return
+        if not isinstance(payload, dict):
+            return
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            self._sync_storage_session_refs(storage)
+        page = source.get("page") if isinstance(source, dict) else None
+        page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
+        truncated = bool(payload.get("truncated", False))
+        entries = raw_entries
+        if len(entries) > _MAX_TIMING_ENTRIES:
+            entries = entries[:_MAX_TIMING_ENTRIES]
+            truncated = True
+        self._submit_timing_entries(
+            page_id,
+            payload.get("origin", ""),
+            payload.get("reason", "unload"),
+            entries,
+            truncated,
+        )
+
     def _capture_timing_snapshot(self, page, page_id: str, reason: str) -> None:
         if not getattr(self.cfg, "enable_timing_capture", True):
             return
@@ -3252,36 +3333,12 @@ class BrowserManager(threading.Thread):
             return
         if not isinstance(snap, dict) or not snap.get("entries"):
             return
-        seen = self._seen_timing_keys.setdefault(page_id, set())
-        new_entries = []
-        for entry in snap["entries"]:
-            if not isinstance(entry, dict):
-                continue
-            key = (entry.get("entryType"), entry.get("name"), entry.get("startTime"))
-            if key in seen:
-                continue
-            seen.add(key)
-            new_entries.append(entry)
-        if not new_entries:
-            return
-        import datetime
-        with self.recorder.lock:
-            self._timing_counter += 1
-            tid = f"tm-{self._timing_counter:06d}"
-        self._submit_stream_event(
-            "timing",
-            "timing.jsonl",
-            {
-                "snapshot_id": tid,
-                "page_id": page_id,
-                "origin": snap.get("origin", ""),
-                "reason": reason,
-                "timestamp": datetime.datetime.now().isoformat(),
-                "entry_count": len(new_entries),
-                "entries": new_entries,
-                "truncated": bool(snap.get("truncated", False)),
-            },
-            required=False,
+        self._submit_timing_entries(
+            page_id,
+            snap.get("origin", ""),
+            reason,
+            snap["entries"],
+            bool(snap.get("truncated", False)),
         )
 
     def _capture_env_metadata(self, page) -> None:
