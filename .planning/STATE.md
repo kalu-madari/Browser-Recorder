@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
-current_phase: 20
-current_phase_name: Browser-Layer Capture Upgrades
-status: executing
-stopped_at: Phase 19 complete, ready to plan Phase 20
-last_updated: "2026-12-25T13:24:04.135Z"
+current_phase: 21
+current_phase_name: "`SessionController` & Hardened Local Web UI"
+status: planning
+stopped_at: Phase 20 complete, ready to plan Phase 21
+last_updated: "2026-12-25T14:03:56.743Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 19 complete, transitioned to Phase 20
-state_head: 9fe8be96b7ca866c0d3d6a8b20fb5dd521c1bc13
+last_activity_desc: Phase 20 complete, transitioned to Phase 21
+state_head: 316ba445b146c7ceb3aa6e3d4733265e10ba72a9
 progress:
   total_phases: 5
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 6
-  completed_plans: 4
-  percent: 40
+  completed_plans: 6
+  percent: 60
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 ## Current Position
 
-Phase: 20 (Browser-Layer Capture Upgrades) — READY TO EXECUTE
+Phase: 21 — `SessionController` & Hardened Local Web UI
 Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-25 — Phase 19 complete, transitioned to Phase 20
+Status: Ready to plan
+Last activity: 2026-12-25 — Phase 20 complete, transitioned to Phase 21
 
-Progress: [████░░░░░░] 40%
+Progress: [██████░░░░] 60%
 
 ## Performance Metrics
 
@@ -68,7 +68,7 @@ Progress: [████░░░░░░] 40%
 ## Session Continuity
 
 Last session: 2026-12-25T12:10:00.697Z
-Stopped at: Phase 19 complete, ready to plan Phase 20
+Stopped at: Phase 20 complete, ready to plan Phase 21
 Resume file: None
 
 ## Operator Next Steps

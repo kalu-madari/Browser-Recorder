@@ -1,8 +1,8 @@
 ---
 phase: "20"
 slug: "browser-layer-capture-upgrades"
-status: draft
-nyquist_compliant: false
+status: validated
+nyquist_compliant: true
 wave_0_complete: true
 created: "2026-12-25"
 ---
@@ -68,6 +68,6 @@ All phase behaviors have automated verification.
 - [x] Wave 0 covers all MISSING references
 - [x] No watch-mode flags
 - [x] Feedback latency < 60s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** approved 2026-12-25

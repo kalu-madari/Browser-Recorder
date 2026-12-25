@@ -31,11 +31,11 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### Browser-Layer Capture Upgrades (`CAP`)
 
-- [ ] **CAP-01**: Upgrade `CACHE_STORAGE_SNAPSHOT_JS` to capture bounded non-opaque response bodies into `cache_storage_bodies/` via `PersistenceWorker` `"stream_artifact"` (skipping opaque `no-cors` responses and enforcing configurable per-entry/total caps with `truncated` flags).
-- [ ] **CAP-02**: Upgrade `IndexedDB` capture to export bounded binary record values (`ArrayBuffer`, TypedArray, `Blob`, `File`) via a second post-cursor read pass (avoiding `TransactionInactiveError`) and chunked Base64 encoding to `PersistenceWorker` `"stream_artifact"`.
-- [ ] **CAP-03**: Add bounded `INDEXEDDB_HOOK_JS` mutation tracking (`add`, `put`, `delete`, `clear`, `objectStore` ops) flushed to `indexeddb.jsonl` with safe `onversionchange`/transaction handling and configurable caps.
-- [ ] **CAP-04**: Extend `DOM_SERIALIZER_JS` to serialize `document.adoptedStyleSheets` and runtime CSSOM rules read-only (guarding cross-origin `sheet.cssRules` `SecurityError` cleanly) without mutating the live page.
-- [ ] **CAP-05**: Expand `timing_probes.py` with buffered `PerformanceObserver` capture for `paint` (FP/FCP), `largest-contentful-paint`, `layout-shift`, `longtask`, `mark`, and `measure`, flushed before Stop/unload into `timing.jsonl`.
+- [x] **CAP-01**: Upgrade `CACHE_STORAGE_SNAPSHOT_JS` to capture bounded non-opaque response bodies into `cache_storage_bodies/` via `PersistenceWorker` `"stream_artifact"` (skipping opaque `no-cors` responses and enforcing configurable per-entry/total caps with `truncated` flags).
+- [x] **CAP-02**: Upgrade `IndexedDB` capture to export bounded binary record values (`ArrayBuffer`, TypedArray, `Blob`, `File`) via a second post-cursor read pass (avoiding `TransactionInactiveError`) and chunked Base64 encoding to `PersistenceWorker` `"stream_artifact"`.
+- [x] **CAP-03**: Add bounded `INDEXEDDB_HOOK_JS` mutation tracking (`add`, `put`, `delete`, `clear`, `objectStore` ops) flushed to `indexeddb.jsonl` with safe `onversionchange`/transaction handling and configurable caps.
+- [x] **CAP-04**: Extend `DOM_SERIALIZER_JS` to serialize `document.adoptedStyleSheets` and runtime CSSOM rules read-only (guarding cross-origin `sheet.cssRules` `SecurityError` cleanly) without mutating the live page.
+- [x] **CAP-05**: Expand `timing_probes.py` with buffered `PerformanceObserver` capture for `paint` (FP/FCP), `largest-contentful-paint`, `layout-shift`, `longtask`, `mark`, and `measure`, flushed before Stop/unload into `timing.jsonl`.
 
 ### SessionController & Hardened Local Web UI (`WUI`)
 
@@ -84,11 +84,11 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 | WRK-01 | Phase 19 | Complete |
 | WRK-02 | Phase 19 | Complete |
 | WRK-03 | Phase 19 | Complete |
-| CAP-01 | Phase 20 | Pending |
-| CAP-02 | Phase 20 | Pending |
-| CAP-03 | Phase 20 | Pending |
-| CAP-04 | Phase 20 | Pending |
-| CAP-05 | Phase 20 | Pending |
+| CAP-01 | Phase 20 | Complete |
+| CAP-02 | Phase 20 | Complete |
+| CAP-03 | Phase 20 | Complete |
+| CAP-04 | Phase 20 | Complete |
+| CAP-05 | Phase 20 | Complete |
 | WUI-01 | Phase 21 | Pending |
 | WUI-02 | Phase 21 | Pending |
 | WUI-03 | Phase 21 | Pending |

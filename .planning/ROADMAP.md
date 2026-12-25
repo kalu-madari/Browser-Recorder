@@ -41,7 +41,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 
 - [x] **Phase 18: Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix** - Dedup `indexeddb/`, `cache_storage_bodies/`, `websocket/`, and `request_bodies/` with path reconciliation; fix missing `tls_security_details`; add hop-aware CDP `extraInfo` and provenance fields keeping `SCHEMA_VERSION = 3`. (completed 2026-12-25)
 - [x] **Phase 19: Worker & Service Worker CDP Capture** - Isolate non-flattened dedicated/Service/Shared Worker CDP `Network` and `Runtime` capture in `worker_cdp.py` with zero `pending_cdp` leakage and `main_chrome_cdp` exclusion. (completed 2026-12-25)
-- [ ] **Phase 20: Browser-Layer Capture Upgrades** - Add bounded `Cache Storage` bodies, `IndexedDB` binary reads and live mutations, read-only `adoptedStyleSheets`/CSSOM serialization, and buffered Web Vitals probes.
+- [x] **Phase 20: Browser-Layer Capture Upgrades** - Add bounded `Cache Storage` bodies, `IndexedDB` binary reads and live mutations, read-only `adoptedStyleSheets`/CSSOM serialization, and buffered Web Vitals probes. (completed 2026-12-25)
 - [ ] **Phase 21: `SessionController` & Hardened Local Web UI** - Extract `SessionController` + metadata-only ring buffer and launch a hardened zero-dep Light Hybrid / VS Code Dark Modern local Web UI (default in `main.py`, `--tk` preserved).
 - [ ] **Phase 22: CLI Parity, HAR Polish, Docs Sync & Regression Suite** - Expose v4.0 flags in `record_cli.py`, refresh `config.py` docstring, sync `README.md`/`SKILL.md`, map optional HAR provenance, and verify all contract tests green on Windows.
 
@@ -117,6 +117,6 @@ Phases execute in numeric order: 18 → 19 → 20 → 21 → 22 (Phases 19 and 2
 |-------|-----------|----------------|--------|-----------|
 | 18. Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix | v4.0 | 2/2 | Complete    | 2026-12-25 |
 | 19. Worker & Service Worker CDP Capture | v4.0 | 2/2 | Complete    | 2026-12-25 |
-| 20. Browser-Layer Capture Upgrades | v4.0 | 0/0 | Not started | - |
+| 20. Browser-Layer Capture Upgrades | v4.0 | 2/2 | Complete    | 2026-12-25 |
 | 21. `SessionController` & Hardened Local Web UI | v4.0 | 0/0 | Not started | - |
 | 22. CLI Parity, HAR Polish, Docs Sync & Regression Suite | v4.0 | 0/0 | Not started | - |
