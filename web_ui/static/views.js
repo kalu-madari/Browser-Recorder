@@ -13,21 +13,36 @@ function makeEl(tag, className, text) {
 
 function methodBadgeClass(method) {
   const m = String(method || "").toUpperCase();
-  if (m === "GET" || m === "HEAD") return "badge badge-get";
-  if (m === "POST") return "badge badge-post";
-  if (m === "PUT" || m === "PATCH") return "badge badge-put";
-  if (m === "DELETE") return "badge badge-delete";
-  return "badge badge-other";
+  if (m === "GET" || m === "HEAD") return "method-pill method-get";
+  if (m === "POST") return "method-pill method-post";
+  if (m === "PUT" || m === "PATCH") return "method-pill method-put";
+  if (m === "WSS" || m === "WS") return "method-pill method-ws";
+  if (m === "DELETE") return "method-pill method-delete";
+  return "method-pill method-other";
 }
 
 function statusBadgeClass(status) {
-  if (status === null || status === undefined || status === "") return "badge status-pending";
+  if (status === null || status === undefined || status === "") return "status-pill status-pending";
   const n = Number(status);
-  if (n >= 500) return "badge status-5xx";
-  if (n >= 400) return "badge status-4xx";
-  if (n >= 300) return "badge status-3xx";
-  if (n >= 200) return "badge status-2xx";
-  return "badge status-pending";
+  if (n === 101) return "status-pill status-101";
+  if (n >= 500) return "status-pill status-5xx";
+  if (n >= 400) return "status-pill status-4xx";
+  if (n >= 300) return "status-pill status-3xx";
+  if (n >= 200) return "status-pill status-2xx";
+  return "status-pill status-pending";
+}
+
+function splitUrlParts(rawUrl) {
+  const s = String(rawUrl || "");
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+      return { host: parsed.host, path: `${parsed.pathname}${parsed.search}${parsed.hash}` || "/" };
+    }
+  } catch (_err) {
+    // Non-absolute URL fallback.
+  }
+  return { host: "", path: s };
 }
 
 function matchesFilter(txn, filterKind) {
@@ -99,10 +114,15 @@ export class NetworkTableView {
       if (txn.sequence === selectedSeq) tr.classList.add("is-selected");
       if (txn.is_error) tr.classList.add("is-error");
 
-      tr.appendChild(makeEl("td", "mono", txn.sequence));
-
       const methodTd = makeEl("td");
-      methodTd.appendChild(makeEl("span", methodBadgeClass(txn.method), txn.method || "?"));
+      const rawMethod = String(txn.method || "?").toUpperCase();
+      const displayMethod =
+        String(txn.url || "").startsWith("wss://") && rawMethod === "GET"
+          ? "WSS"
+          : String(txn.url || "").startsWith("ws://") && rawMethod === "GET"
+            ? "WS"
+            : rawMethod;
+      methodTd.appendChild(makeEl("span", methodBadgeClass(displayMethod), displayMethod));
       tr.appendChild(methodTd);
 
       const statusTd = makeEl("td", "cell-status");
@@ -110,17 +130,20 @@ export class NetworkTableView {
       statusTd.appendChild(makeEl("span", statusBadgeClass(txn.status), statusText));
       tr.appendChild(statusTd);
 
-      const urlTd = makeEl("td", "mono", txn.url || "");
+      const urlTd = makeEl("td", "mono");
       urlTd.title = txn.url || "";
+      const parts = splitUrlParts(txn.url);
+      if (parts.host) {
+        urlTd.appendChild(makeEl("span", "url-host", parts.host));
+      }
+      urlTd.appendChild(makeEl("span", "url-path", parts.path));
       tr.appendChild(urlTd);
 
-      tr.appendChild(makeEl("td", "", txn.resource_type || ""));
-
       const sizeText = txn.body_size !== null && txn.body_size !== undefined ? this.formatBytes(txn.body_size) : "—";
-      tr.appendChild(makeEl("td", "mono", sizeText));
+      tr.appendChild(makeEl("td", "mono cell-num", sizeText));
 
       const timeText = txn.duration_ms !== null && txn.duration_ms !== undefined ? `${txn.duration_ms} ms` : "—";
-      tr.appendChild(makeEl("td", "mono", timeText));
+      tr.appendChild(makeEl("td", "mono cell-num", timeText));
 
       const flagsTd = makeEl("td");
       const prov = txn.response_provenance || {};

@@ -209,6 +209,14 @@ function upsertTransaction(txn) {
   }
 }
 
+function setRailBadge(id, value) {
+  const node = el(id);
+  if (!node) return;
+  const count = Number(value || 0);
+  node.textContent = String(count);
+  node.classList.toggle("is-nonzero", count > 0);
+}
+
 function renderStats(stats) {
   if (!stats) return;
   const req = Number(stats.requests || 0);
@@ -235,10 +243,10 @@ function renderStats(stats) {
   el("kpi-chip-failed").classList.toggle("has-errors", failed > 0);
   el("kpi-chip-dedup").classList.toggle("has-savings", dedupSaved > 0 || dedupHits > 0);
 
-  el("rail-badge-network").textContent = String(req);
-  el("rail-badge-streams").textContent = String(wsSse);
-  el("rail-badge-storage").textContent = String(storageCount);
-  el("rail-badge-console").textContent = String(consoleCount);
+  setRailBadge("rail-badge-network", req);
+  setRailBadge("rail-badge-streams", wsSse);
+  setRailBadge("rail-badge-storage", storageCount);
+  setRailBadge("rail-badge-console", consoleCount);
 }
 
 function renderCounters(counters, screencastCount) {
@@ -247,7 +255,7 @@ function renderCounters(counters, screencastCount) {
     Number(counters.screenshots || 0) +
     Number(screencastCount || 0) +
     Number(counters.timing || 0);
-  el("rail-badge-media").textContent = String(mediaTotal);
+  setRailBadge("rail-badge-media", mediaTotal);
   const wsSseTotal =
     Number(counters.sse || 0) +
     Number(counters.workers || 0) +
@@ -256,7 +264,7 @@ function renderCounters(counters, screencastCount) {
   if (state.snapshot && state.snapshot.stats) {
     renderStats(state.snapshot.stats);
   } else if (wsSseTotal > 0) {
-    el("rail-badge-streams").textContent = String(wsSseTotal);
+    setRailBadge("rail-badge-streams", wsSseTotal);
   }
 }
 
@@ -329,13 +337,13 @@ function renderState() {
   const recBtn = el("btn-record");
   const recLabel = el("record-label");
   if (snap.recording) {
-    recBtn.classList.remove("btn-primary");
+    recBtn.classList.remove("btn-record-idle", "btn-primary");
     recBtn.classList.add("btn-recording");
     recBtn.disabled = !snap.can_stop;
     recLabel.textContent = "Stop";
   } else {
-    recBtn.classList.remove("btn-recording");
-    recBtn.classList.add("btn-primary");
+    recBtn.classList.remove("btn-recording", "btn-primary");
+    recBtn.classList.add("btn-record-idle");
     recBtn.disabled = !snap.can_start;
     recLabel.textContent = "Start";
   }

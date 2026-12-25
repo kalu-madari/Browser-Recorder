@@ -17,24 +17,36 @@ function shellQuote(value) {
 }
 
 function appendKvSection(container, title, entries) {
-  const block = makeEl("div", "section-block");
-  block.appendChild(makeEl("div", "section-heading", title));
+  const section = makeEl("div", "kv-section");
+  section.appendChild(makeEl("h3", "kv-section-title", title));
   if (!entries.length) {
-    block.appendChild(makeEl("div", "empty-state", "None"));
-    container.appendChild(block);
+    section.appendChild(makeEl("div", "kv-empty", "None"));
+    container.appendChild(section);
     return;
   }
-  const table = makeEl("table", "kv-table");
-  const tbody = makeEl("tbody");
+  const list = makeEl("div", "kv-list");
   for (const [key, val] of entries) {
-    const tr = makeEl("tr");
-    tr.appendChild(makeEl("th", "", key));
-    tr.appendChild(makeEl("td", "", val === null || val === undefined ? "—" : String(val)));
-    tbody.appendChild(tr);
+    const row = makeEl("div", "kv-row");
+    row.appendChild(makeEl("span", "kv-key", key));
+    row.appendChild(makeEl("span", "kv-sep", ":"));
+    row.appendChild(makeEl("span", "kv-val", val === null || val === undefined ? "—" : String(val)));
+    list.appendChild(row);
   }
-  table.appendChild(tbody);
-  block.appendChild(table);
-  container.appendChild(block);
+  section.appendChild(list);
+  container.appendChild(section);
+}
+
+function formatCompactUrl(rawUrl) {
+  const s = String(rawUrl || "");
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "ws:" || parsed.protocol === "wss:") {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}` || "/";
+    }
+  } catch (_err) {
+    // Non-absolute URL fallback.
+  }
+  return s;
 }
 
 function dictEntries(obj) {
@@ -230,19 +242,37 @@ export class RequestInspector {
     const wrap = document.createDocumentFragment();
     const header = makeEl("div", "inspector-header");
 
-    const titleRow = makeEl("div", "inspector-title-row");
-    const methodBadge = makeEl("span", "badge badge-other", t.method || "?");
-    const statusBadge = makeEl(
-      "span",
-      t.is_error ? "badge status-5xx" : "badge status-2xx",
-      t.status !== null && t.status !== undefined ? String(t.status) : (t.error ? "ERR" : "PENDING")
-    );
-    const urlEl = makeEl("span", "inspector-url", t.url || "");
-    titleRow.appendChild(methodBadge);
-    titleRow.appendChild(statusBadge);
-    titleRow.appendChild(urlEl);
+    const topRow = makeEl("div", "inspector-top-row");
+    topRow.appendChild(makeEl("h2", "inspector-heading", "Request Inspector"));
 
-    const actionsRow = makeEl("div", "inspector-actions");
+    const utilBtns = makeEl("div", "inspector-util-btns");
+    const copyUrlBtn = makeEl("button", "btn btn-ghost btn-sm", "Copy");
+    copyUrlBtn.type = "button";
+    copyUrlBtn.title = "Copy full URL";
+    copyUrlBtn.addEventListener("click", () => this._copyText(t.url || "", "URL copied"));
+    const curlBtn = makeEl("button", "btn btn-ghost btn-sm", "Copy cURL");
+    curlBtn.type = "button";
+    curlBtn.title = "Copy as cURL command";
+    curlBtn.addEventListener("click", () => this._copyCurl());
+    utilBtns.appendChild(copyUrlBtn);
+    utilBtns.appendChild(curlBtn);
+    topRow.appendChild(utilBtns);
+
+    const subtitleRow = makeEl("div", "inspector-subtitle");
+    const compactPath = formatCompactUrl(t.url);
+    const urlEl = makeEl("span", "inspector-url", `${t.method || "?"} ${compactPath}`);
+    urlEl.title = t.url || "";
+    const statusLabel =
+      t.status !== null && t.status !== undefined
+        ? `${t.status} ${t.status_text || ""}`.trim()
+        : (t.error ? "ERR" : "PENDING");
+    const statusCls = t.is_error || (t.status && Number(t.status) >= 400)
+      ? "inspector-status-badge is-err"
+      : (t.status === null || t.status === undefined ? "inspector-status-badge is-pending" : "inspector-status-badge is-ok");
+    const statusBadge = makeEl("span", statusCls, statusLabel);
+    subtitleRow.appendChild(urlEl);
+    subtitleRow.appendChild(statusBadge);
+
     const tabs = makeEl("div", "inspector-tabs");
     for (const [key, label] of [
       ["headers", "Headers"],
@@ -260,20 +290,9 @@ export class RequestInspector {
       tabs.appendChild(btn);
     }
 
-    const utilBtns = makeEl("div", "onboarding-actions");
-    const copyUrlBtn = makeEl("button", "btn btn-secondary btn-sm", "Copy");
-    copyUrlBtn.type = "button";
-    copyUrlBtn.addEventListener("click", () => this._copyText(t.url || "", "URL copied"));
-    const curlBtn = makeEl("button", "btn btn-secondary btn-sm", "Copy cURL");
-    curlBtn.type = "button";
-    curlBtn.addEventListener("click", () => this._copyCurl());
-    utilBtns.appendChild(copyUrlBtn);
-    utilBtns.appendChild(curlBtn);
-
-    actionsRow.appendChild(tabs);
-    actionsRow.appendChild(utilBtns);
-    header.appendChild(titleRow);
-    header.appendChild(actionsRow);
+    header.appendChild(topRow);
+    header.appendChild(subtitleRow);
+    header.appendChild(tabs);
     wrap.appendChild(header);
 
     const body = makeEl("div", "inspector-body");
@@ -288,31 +307,18 @@ export class RequestInspector {
   }
 
   _renderHeadersTab(container, t) {
-    const generalEntries = [
-      ["URL", t.url],
-      ["Method", t.method],
-      ["Status", t.status !== null && t.status !== undefined ? `${t.status} ${t.status_text || ""}`.trim() : "—"],
-      ["Resource Type", t.resource_type || "—"],
-      ["Content Type", t.content_type || "—"],
-      ["Body Status", t.body_status || "PENDING"],
-      ["Request Body Status", t.request_body_status || "—"],
-      ["Correlation", t.correlation_state || "UNKNOWN"],
-      ["Error", t.error || "—"],
-    ];
-    appendKvSection(container, "General", generalEntries);
-    appendKvSection(container, "Request Headers (Unredacted)", dictEntries(t.request_headers));
+    appendKvSection(container, "Request Headers", dictEntries(t.request_headers));
     if (t.extra_request_headers && Object.keys(t.extra_request_headers).length) {
-      appendKvSection(container, "Extra Wire Request Headers (Unredacted)", dictEntries(t.extra_request_headers));
+      appendKvSection(container, "Extra Wire Request Headers", dictEntries(t.extra_request_headers));
     }
-    appendKvSection(container, "Response Headers (Unredacted)", dictEntries(t.response_headers));
+    appendKvSection(container, "Response Headers", dictEntries(t.response_headers));
     if (t.extra_response_headers && Object.keys(t.extra_response_headers).length) {
-      appendKvSection(container, "Extra Wire Response Headers (Unredacted)", dictEntries(t.extra_response_headers));
+      appendKvSection(container, "Extra Wire Response Headers", dictEntries(t.extra_response_headers));
     }
 
     if (isJsonMime(t.content_type) && t.resource && t.resource.file_path) {
-      const previewSlot = makeEl("div", "section-block");
-      previewSlot.appendChild(makeEl("div", "section-heading", "JSON Response Preview"));
-      const holder = makeEl("div", "empty-state", "Loading preview...");
+      const previewSlot = makeEl("div", "json-preview-wrap");
+      const holder = makeEl("pre", "body-pre", "Loading JSON preview...");
       previewSlot.appendChild(holder);
       container.appendChild(previewSlot);
       this._fetchBody(t.sequence, "response").then((res) => {
@@ -334,6 +340,19 @@ export class RequestInspector {
         previewSlot.replaceChild(pre, holder);
       });
     }
+
+    const generalEntries = [
+      ["URL", t.url],
+      ["Method", t.method],
+      ["Status", t.status !== null && t.status !== undefined ? `${t.status} ${t.status_text || ""}`.trim() : "—"],
+      ["Resource Type", t.resource_type || "—"],
+      ["Content Type", t.content_type || "—"],
+      ["Body Status", t.body_status || "PENDING"],
+      ["Request Body Status", t.request_body_status || "—"],
+      ["Correlation", t.correlation_state || "UNKNOWN"],
+      ["Error", t.error || "—"],
+    ];
+    appendKvSection(container, "General", generalEntries);
   }
 
   async _fetchBody(seq, side) {
@@ -478,8 +497,8 @@ export class RequestInspector {
       return;
     }
 
-    const block = makeEl("div", "section-block");
-    block.appendChild(makeEl("div", "section-heading", `Timing Waterfall (${wf.total} ms)`));
+    const block = makeEl("div", "kv-section");
+    block.appendChild(makeEl("h3", "kv-section-title", `Timing Waterfall (${wf.total} ms)`));
     const rows = makeEl("div", "waterfall-rows");
     let offsetPct = 0;
 
@@ -540,9 +559,12 @@ export class RequestInspector {
       bar.title = `${seg.label}: ${seg.ms} ms`;
       track.appendChild(bar);
 
-      const item = makeEl("span");
-      item.appendChild(makeEl("span", `wf-dot ${seg.cls}`));
-      item.appendChild(document.createTextNode(`${seg.label} ${seg.ms}ms`));
+      const item = makeEl("span", "wf-legend-item");
+      const top = makeEl("span", "wf-legend-top");
+      top.appendChild(makeEl("span", `wf-dot ${seg.cls}`));
+      top.appendChild(document.createTextNode(seg.label));
+      item.appendChild(top);
+      item.appendChild(makeEl("span", "wf-legend-val", `${seg.ms}ms`));
       legend.appendChild(item);
     }
     footer.appendChild(track);
