@@ -815,5 +815,73 @@ def run_web_ui(
     controller: Optional[Any] = None,
     shutdown_event: Optional[threading.Event] = None,
 ) -> int:
-    """Placeholder wired completely in Task 3."""
-    raise NotImplementedError("run_web_ui is implemented in Task 3")
+    """Run the hardened local Web UI server until explicit shutdown or signal.
+
+    Never ties server exit to the launched ``--app=`` child process exiting,
+    because Windows Chrome/Edge may hand off the window and exit ``0`` promptly.
+    """
+    import signal
+
+    from session_controller import SessionController
+    import web_ui.launcher as launcher_mod
+
+    stop_event = shutdown_event if shutdown_event is not None else threading.Event()
+    owns_controller = controller is None
+    ctrl = controller if controller is not None else SessionController()
+    ctrl.start_pump()
+
+    server = LocalWebUIServer(
+        ("127.0.0.1", int(port)),
+        ctrl,
+        shutdown_event=stop_event,
+    )
+    bound_port = int(server.server_address[1])
+    srv_thread = threading.Thread(
+        target=server.serve_forever,
+        name="WebUIServerThread",
+        daemon=True,
+    )
+    srv_thread.start()
+
+    installed_signals: Dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+            server.sse_hub.shutdown()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                installed_signals[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                pass
+
+    launch_result = None
+    url = f"http://127.0.0.1:{bound_port}/#token={server.security.token}"
+    try:
+        if open_window:
+            launch_result = launcher_mod.launch_app_window(url)
+        else:
+            print(f"http://127.0.0.1:{bound_port}/", flush=True)
+
+        while not stop_event.is_set():
+            stop_event.wait(timeout=0.2)
+    except KeyboardInterrupt:
+        stop_event.set()
+    finally:
+        server.request_shutdown()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+        if owns_controller:
+            ctrl.shutdown(timeout=10.0)
+        elif hasattr(ctrl, "stop_pump"):
+            ctrl.stop_pump(timeout=2.0)
+        if launch_result is not None and launch_result.profile_dir:
+            launcher_mod.cleanup_ui_profile(launch_result.profile_dir)
+        for sig, prev in installed_signals.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+    return 0

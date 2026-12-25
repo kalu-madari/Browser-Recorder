@@ -71,6 +71,18 @@ def find_chrome_executable(channel: str = "chrome") -> str:
             for base in (os.environ.get("PROGRAMFILES(X86)"), os.environ.get("PROGRAMFILES"), os.environ.get("LOCALAPPDATA")):
                 if base:
                     candidates.append(os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+            try:
+                import winreg
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    try:
+                        with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe") as key:
+                            val, _ = winreg.QueryValueEx(key, None)
+                            if val:
+                                candidates.insert(0, val)
+                    except OSError:
+                        pass
+            except ImportError:
+                pass
         else:
             for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA")):
                 if base:
@@ -91,19 +103,39 @@ def find_chrome_executable(channel: str = "chrome") -> str:
             if path and os.path.isfile(path):
                 return path
     elif sys.platform == "darwin":
-        candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        ]
+        if channel == "msedge":
+            candidates = [
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                os.path.expanduser("~/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ]
+        else:
+            candidates = [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ]
         for path in candidates:
             if os.path.isfile(path):
                 return path
     else:
         import shutil
-        for name in ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium"):
+        names = (
+            ("microsoft-edge", "microsoft-edge-stable")
+            if channel == "msedge"
+            else ("google-chrome", "google-chrome-stable", "chromium-browser", "chromium")
+        )
+        for name in names:
             found = shutil.which(name)
             if found:
                 return found
+    return ""
+
+
+def find_app_window_executable() -> str:
+    """Return Chrome or Edge executable path suitable for ``--app=`` mode."""
+    for channel in ("chrome", "msedge"):
+        found = find_chrome_executable(channel)
+        if found:
+            return found
     return ""
 
 @dataclass
