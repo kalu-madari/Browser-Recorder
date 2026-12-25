@@ -385,10 +385,14 @@ def test_timing_vitals_binding_guards_and_dedup_unit(tmp_path):
     s_cdp.finalize()
     assert _read_jsonl(Path(s_cdp.capture_dir) / "timing.jsonl") == []
 
-    # Static check: main_chrome_cdp never registers record_timing_vitals
+    # Static check: main_chrome_cdp never registers record_timing_vitals or WEB_VITALS_OBSERVER_JS
+    import inspect
     bm_src = Path(bm_mod.__file__).read_text(encoding="utf-8")
     assert 'expose_binding("record_timing_vitals"' in bm_src
     assert 'WEB_VITALS_OBSERVER_JS' in bm_src
+    pure_cdp_src = inspect.getsource(bm_mod.BrowserManager._run_pure_cdp)
+    assert "WEB_VITALS_OBSERVER_JS" not in pure_cdp_src
+    assert "record_timing_vitals" not in pure_cdp_src
 
 
 @pytest.mark.integration
@@ -548,3 +552,92 @@ def test_live_web_vitals_all_six_types_and_unload_flush(tmp_path):
     assert any(e.get("entryType") == "mark" and e.get("name") == "app-mark" for e in all_entries)
     assert any(e.get("entryType") == "measure" and e.get("name") == "app-measure" for e in all_entries)
     assert any(e.get("entryType") == "longtask" and (e.get("duration") or 0) >= 50 for e in all_entries)
+
+
+@pytest.mark.unit
+def test_timing_unhashable_keys_and_byte_caps_unit(tmp_path):
+    """CR-01 & CR-02: unhashable timing keys do not crash; origin/reason/entries/batch are allowlisted and capped."""
+    cfg = AppConfig(output_dir=str(tmp_path / "sec"), enable_timing_capture=True)
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=8), browser_mode="isolated", cfg=cfg)
+    bm.running = True
+
+    class _FakePage:
+        _page_id = "page-001"
+
+    src = {"page": _FakePage()}
+
+    # Malformed unhashable entries followed by valid entry in same batch
+    bm._on_timing_vitals(
+        src,
+        {
+            "origin": "http://example.test/" + ("O" * 5000),
+            "reason": "pagehide_" + ("R" * 200),
+            "entries": [
+                {"entryType": ["bad"], "name": "x", "startTime": 0},
+                {"entryType": "mark", "name": {"nested": 1}, "startTime": [1], "duration": {}, "value": [], "hadRecentInput": {}},
+                {"entryType": "mark", "name": "huge-detail", "startTime": 2, "duration": 0, "detail": "D" * 50000},
+                {"entryType": "mark", "name": "U" * 50000, "startTime": 3, "duration": 0},
+                {"entryType": "mark", "name": "valid-trailing", "startTime": 4, "duration": 0, "spoofed_extra": "drop"},
+            ],
+        },
+    )
+
+    recorder.seal_and_flush()
+    storage.finalize()
+    rows = _read_jsonl(Path(storage.capture_dir) / "timing.jsonl")
+    assert len(rows) == 1
+    row = rows[0]
+    assert len(row["origin"]) == bm_mod._MAX_TIMING_ORIGIN_LEN
+    assert len(row["reason"]) == bm_mod._MAX_TIMING_REASON_LEN
+    assert row["truncated"] is True
+
+    entries = row["entries"]
+    names = [e.get("name") for e in entries]
+    assert "valid-trailing" in names
+    assert "huge-detail" in names
+    huge_entry = next(e for e in entries if e.get("name") == "huge-detail")
+    assert huge_entry["detail"]["__truncated"] is True
+    valid_entry = next(e for e in entries if e.get("name") == "valid-trailing")
+    assert "spoofed_extra" not in valid_entry
+    # Unsalvageably large name entry must be dropped
+    assert all(len(str(e.get("name") or "")) < 20000 for e in entries)
+
+
+@pytest.mark.integration
+def test_timing_snapshot_preserves_vitals_over_many_resources():
+    """WR-03: TIMING_SNAPSHOT_JS keeps navigation and Web Vitals ahead of resource waterfall slicing."""
+    import timing_probes as tp
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context()
+        page = context.new_page()
+        page.set_content("<!DOCTYPE html><html><body>OK</body></html>")
+        snap = page.evaluate(
+            f"""() => {{
+                performance.mark('vital-must-survive', {{ detail: {{ ok: true }} }});
+                const origGetByType = performance.getEntriesByType.bind(performance);
+                performance.getEntriesByType = (type) => {{
+                    if (type === 'resource') {{
+                        const out = [];
+                        for (let i = 0; i < 600; i++) {{
+                            out.push({{ entryType: 'resource', name: 'https://example.test/r' + i, initiatorType: 'fetch', startTime: i, duration: 1 }});
+                        }}
+                        return out;
+                    }}
+                    return origGetByType(type);
+                }};
+                const fn = {tp.TIMING_SNAPSHOT_JS};
+                return fn({{ maxEntries: 500 }});
+            }}"""
+        )
+        browser.close()
+
+    assert snap["truncated"] is True
+    assert len(snap["entries"]) == 500
+    assert any(e.get("entryType") == "navigation" for e in snap["entries"])
+    assert any(e.get("entryType") == "mark" and e.get("name") == "vital-must-survive" for e in snap["entries"])

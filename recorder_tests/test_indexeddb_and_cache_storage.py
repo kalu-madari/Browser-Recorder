@@ -826,6 +826,14 @@ def test_live_indexeddb_binary_export_and_ghost_db_guard(tmp_path):
             critical=True,
         )
         time.sleep(1.5)
+        bm._enqueue_command(
+            {
+                "action": "evaluate",
+                "js": "console.log('TEST_PAGE_ERRORS:' + JSON.stringify(window.__testPageErrors || []));",
+            },
+            critical=True,
+        )
+        time.sleep(0.5)
 
         result = finalize_capture_session(
             recorder, bm, storage, stop_browser=True, drain_timeout=5.0, join_timeout=15.0
@@ -888,6 +896,14 @@ def test_live_indexeddb_binary_export_and_ghost_db_guard(tmp_path):
         txt = str(cr.get("text", ""))
         assert "TransactionInactiveError" not in txt
         assert "RangeError" not in txt
+    err_lines = [
+        str(cr.get("text", ""))
+        for cr in console_rows
+        if str(cr.get("text", "")).startswith("TEST_PAGE_ERRORS:")
+    ]
+    assert err_lines, "Expected TEST_PAGE_ERRORS sentinel in console.jsonl"
+    page_errors = json.loads(err_lines[-1].split("TEST_PAGE_ERRORS:", 1)[1])
+    assert page_errors == [], f"Unexpected page errors: {page_errors}"
 
 
 @pytest.mark.unit
@@ -1092,3 +1108,383 @@ def test_live_indexeddb_mutation_capture_and_pure_cdp_exclusion(tmp_path):
     pure_cdp_src = inspect.getsource(bm_mod.BrowserManager._run_pure_cdp)
     assert "INDEXEDDB_HOOK_JS" not in pure_cdp_src
     assert "record_indexeddb_mutation" not in pure_cdp_src
+
+
+@pytest.mark.unit
+def test_idb_mutation_allowlist_and_byte_cap_unit(tmp_path):
+    """CR-02: untrusted record_indexeddb_mutation enforces field allowlist and serialized byte cap."""
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "c"),
+        enable_indexeddb_capture=True,
+        enable_indexeddb_mutations=True,
+        max_idb_mutations=10,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=8), cfg=cfg)
+    bm.running = True
+
+    class _FakePageObj:
+        _page_id = "page-sec"
+
+    src = {"page": _FakePageObj()}
+
+    # 1) Spoofed schema fields must be stripped
+    bm._on_indexeddb_mutation(
+        src,
+        {
+            "kind": "snapshot",
+            "operation": "put",
+            "origin": "http://127.0.0.1",
+            "database": "db",
+            "store": "st",
+            "key": "k1",
+            "value": {"token": "keep-unredacted"},
+            "truncated": False,
+            "truncation_reason": "spoofed_reason",
+            "snapshot_id": "spoofed-snap",
+            "artifact_path": "../../etc/passwd",
+            "byte_length": 999999999,
+            "extra_evil": "drop-me",
+        },
+    )
+
+    # 2) Oversized value must be replaced with truncated stub
+    bm._on_indexeddb_mutation(
+        src,
+        {
+            "operation": "put",
+            "origin": "http://127.0.0.1",
+            "database": "db",
+            "store": "st",
+            "key": "k_big_val",
+            "value": {"blob": "A" * (bm_mod._MAX_IDB_MUTATION_JSON_BYTES + 1024)},
+        },
+    )
+
+    # 3) Oversized key/origin/database/store must also stay strictly within cap
+    bm._on_indexeddb_mutation(
+        src,
+        {
+            "operation": "X" * 1000,
+            "origin": "http://evil/" + ("O" * (bm_mod._MAX_IDB_MUTATION_JSON_BYTES + 500)),
+            "database": "D" * 10000,
+            "store": "S" * 10000,
+            "key": "K" * (bm_mod._MAX_IDB_MUTATION_JSON_BYTES + 500),
+            "value": None,
+        },
+    )
+
+    recorder.seal_and_flush()
+    storage.finalize()
+
+    rows = _read_jsonl(Path(storage.capture_dir) / "indexeddb.jsonl")
+    assert len(rows) == 3
+
+    r0 = rows[0]
+    assert r0["kind"] == "mutation"
+    assert r0["value"] == {"token": "keep-unredacted"}
+    for forbidden in ("truncation_reason", "snapshot_id", "artifact_path", "byte_length", "extra_evil"):
+        assert forbidden not in r0
+
+    r1 = rows[1]
+    assert r1["value"] is None
+    assert r1["truncated"] is True
+    assert r1["truncation_reason"] == "max_mutation_payload_bytes"
+    assert len(json.dumps(r1, ensure_ascii=False).encode("utf-8")) <= bm_mod._MAX_IDB_MUTATION_JSON_BYTES
+
+    r2 = rows[2]
+    assert r2["key"] is None
+    assert r2["truncated"] is True
+    assert r2["truncation_reason"] == "max_mutation_payload_bytes"
+    assert len(json.dumps(r2, ensure_ascii=False).encode("utf-8")) <= bm_mod._MAX_IDB_MUTATION_JSON_BYTES
+
+
+@pytest.mark.unit
+def test_base64_precheck_skips_decode_before_cap(tmp_path, monkeypatch):
+    """WR-01: _capture_indexeddb and _capture_cache_storage reject oversized base64 before b64decode."""
+    import base64 as _b64
+
+    called = {"count": 0}
+    real_decode = _b64.b64decode
+
+    def _spy_decode(*args, **kwargs):
+        called["count"] += 1
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(bm_mod.base64, "b64decode", _spy_decode)
+
+    # 10 bytes encoded = 16 base64 chars; cap is 4 bytes (max_b64_len = 8)
+    oversized_b64 = _b64.b64encode(b"0123456789").decode("ascii")
+
+    class _FakeIDBPage:
+        def evaluate(self, js, opts):
+            return {
+                "origin": "http://127.0.0.1",
+                "databases": [{"name": "db", "version": 1, "object_stores": []}],
+                "truncated": False,
+                "binary_artifacts": [
+                    {
+                        "database": "db",
+                        "store": "st",
+                        "key_preview": "k",
+                        "type": "ArrayBuffer",
+                        "byte_length": 10,
+                        "data_b64": oversized_b64,
+                        "truncated": False,
+                    }
+                ],
+            }
+
+    class _FakeCSPage:
+        def evaluate(self, js, opts):
+            return {
+                "origin": "http://127.0.0.1",
+                "cache_count": 1,
+                "truncated": False,
+                "entries": [
+                    {
+                        "cache_name": "c1",
+                        "url": "http://127.0.0.1/big.bin",
+                        "method": "GET",
+                        "status": 200,
+                        "headers": {"content-type": "application/octet-stream"},
+                        "opaque": False,
+                        "body_status": "CAPTURED",
+                        "body_size": 10,
+                        "body_truncated": False,
+                        "body_b64": oversized_b64,
+                    }
+                ],
+            }
+
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "c"),
+        enable_indexeddb_capture=True,
+        enable_cache_storage_capture=True,
+        enable_cache_storage_bodies=True,
+        max_idb_binary_bytes=4,
+        max_cache_storage_body_size=4,
+        max_indexeddb_size=1024 * 1024,
+        max_cache_storage_bytes=1024 * 1024,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=8), cfg=cfg)
+    bm.running = True
+
+    bm._capture_indexeddb(_FakeIDBPage(), "page-001", "manual")
+    bm._capture_cache_storage(_FakeCSPage(), "page-001", "manual")
+    recorder.seal_and_flush()
+    storage.finalize()
+
+    assert called["count"] == 0, f"b64decode should not be called for oversized payloads (called {called['count']}x)"
+
+    idb_rows = _read_jsonl(Path(storage.capture_dir) / "indexeddb.jsonl")
+    bin_rows = [r for r in idb_rows if r.get("kind") == "binary_artifact"]
+    assert len(bin_rows) == 1
+    assert bin_rows[0]["truncated"] is True
+    assert bin_rows[0]["truncation_reason"] == "max_idb_binary_bytes"
+
+    cs_rows = _read_jsonl(Path(storage.capture_dir) / "cache_storage.jsonl")
+    body_rows = [r for r in cs_rows if r.get("kind") == "body"]
+    assert len(body_rows) == 1
+    assert body_rows[0]["truncated"] is True
+    assert body_rows[0]["truncation_reason"] == "max_cache_storage_body_size"
+
+
+@pytest.mark.integration
+def test_idb_hook_budget_keyrange_cursor_error_and_cache_stream_remaining():
+    """CR-02 (JS budget), WR-04 (readStore catch), WR-05 (remainingTotal cancel), WR-07 (IDBKeyRange)."""
+    import storage_probes as sp
+    from playwright.sync_api import sync_playwright
+
+    server, port = _start_server()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
+
+            # 1) CR-02 JS budget + WR-07 IDBKeyRange via INDEXEDDB_HOOK_JS
+            page.evaluate(sp.INDEXEDDB_HOOK_JS)
+            hook_events = page.evaluate(
+                """() => {
+                    const captured = [];
+                    window.record_indexeddb_mutation = async (payload) => { captured.push(payload); };
+                    return new Promise((resolve, reject) => {
+                        const req = indexedDB.open('review_fix_db', 1);
+                        req.onupgradeneeded = (ev) => {
+                            ev.target.result.createObjectStore('s', { keyPath: 'id' });
+                        };
+                        req.onsuccess = (ev) => {
+                            const db = ev.target.result;
+                            const tx = db.transaction('s', 'readwrite');
+                            const st = tx.objectStore('s');
+                            const big = { id: 'big1' };
+                            const chunk = 'A'.repeat(65536);
+                            for (let i = 0; i < 200; i++) big['k' + i] = chunk;
+                            st.put(big);
+                            st.delete(IDBKeyRange.bound(1, 10, false, true));
+                            tx.oncomplete = () => {
+                                db.close();
+                                resolve(captured.map((e) => ({
+                                    op: e.operation,
+                                    truncated: e.truncated,
+                                    jsonLen: JSON.stringify(e).length,
+                                    key: e.key,
+                                    keyCount: (e.value && typeof e.value === 'object') ? Object.keys(e.value).length : 0,
+                                })));
+                            };
+                            tx.onerror = () => { db.close(); resolve([]); };
+                        };
+                        req.onerror = () => reject(req.error);
+                    });
+                }"""
+            )
+
+            put_ev = next(e for e in hook_events if e["op"] == "put")
+            assert put_ev["truncated"] is True
+            assert put_ev["keyCount"] <= 100
+            assert put_ev["jsonLen"] < 256 * 1024
+
+            del_ev = next(e for e in hook_events if e["op"] == "delete")
+            assert del_ev["key"] == {
+                "__type": "IDBKeyRange",
+                "lower": 1,
+                "upper": 10,
+                "lowerOpen": False,
+                "upperOpen": True,
+            }
+
+            # 2) WR-04: readStore() resolves cleanly (does not hang) if cursor.continue() throws synchronously
+            cursor_res = page.evaluate(
+                f"""async () => {{
+                    const origOpen = indexedDB.open.bind(indexedDB);
+                    await new Promise((resolve, reject) => {{
+                        const r = origOpen('cursor_err_db', 1);
+                        r.onupgradeneeded = (ev) => {{
+                            const s = ev.target.result.createObjectStore('s', {{ keyPath: 'id' }});
+                            s.put({{ id: 1, v: 'a' }});
+                            s.put({{ id: 2, v: 'b' }});
+                        }};
+                        r.onsuccess = (ev) => {{ ev.target.result.close(); resolve(); }};
+                        r.onerror = () => reject(r.error);
+                    }});
+                    const origContinue = IDBCursor.prototype.continue;
+                    IDBCursor.prototype.continue = function() {{
+                        throw new Error('simulated cursor failure');
+                    }};
+                    try {{
+                        const fn = {sp.INDEXEDDB_SNAPSHOT_JS};
+                        return await fn({{ maxRecordsPerStore: 100, maxBinaryBytes: 1024, remainingTotalBytes: 4096 }});
+                    }} finally {{
+                        IDBCursor.prototype.continue = origContinue;
+                    }}
+                }}"""
+            )
+            assert isinstance(cursor_res, dict) and cursor_res.get("databases")
+
+            # 3) WR-05: readBoundedResponseBody() cancels stream early when total > remainingTotal
+            stream_res = page.evaluate(
+                f"""async () => {{
+                    let pulls = 0;
+                    let cancelled = false;
+                    const fakeResp = {{
+                        type: 'basic',
+                        status: 200,
+                        statusText: 'OK',
+                        headers: new Headers({{ 'content-type': 'application/octet-stream' }}),
+                        clone() {{
+                            return {{
+                                body: new ReadableStream({{
+                                    pull(controller) {{
+                                        pulls += 1;
+                                        controller.enqueue(new Uint8Array(64));
+                                        if (pulls >= 50) controller.close();
+                                    }},
+                                    cancel() {{
+                                        cancelled = true;
+                                    }}
+                                }})
+                            }};
+                        }}
+                    }};
+                    const fakeCache = {{
+                        keys: async () => [new Request('https://example.test/stream.bin')],
+                        match: async () => fakeResp,
+                    }};
+                    const origCaches = window.caches;
+                    Object.defineProperty(window, 'caches', {{
+                        configurable: true,
+                        value: {{
+                            keys: async () => ['c1'],
+                            open: async () => fakeCache,
+                        }}
+                    }});
+                    try {{
+                        const fn = {sp.CACHE_STORAGE_SNAPSHOT_JS};
+                        const snap = await fn({{
+                            maxCaches: 5,
+                            maxEntriesPerCache: 5,
+                            captureBodies: true,
+                            maxBodyBytes: 2 * 1024 * 1024,
+                            remainingTotalBytes: 10,
+                        }});
+                        return {{ snap: snap, pulls: pulls, cancelled: cancelled }};
+                    }} finally {{
+                        Object.defineProperty(window, 'caches', {{ configurable: true, value: origCaches }});
+                    }}
+                }}"""
+            )
+            entry = stream_res["snap"]["entries"][0]
+            assert entry["body_truncated"] is True
+            assert entry["truncation_reason"] == "max_cache_storage_bytes"
+            assert stream_res["cancelled"] is True
+            assert stream_res["pulls"] < 10, f"Stream buffered too many chunks: {stream_res['pulls']}"
+
+            # Also verify a real cloned ReadableStream Response never deadlocks on reader.cancel()
+            real_tee_res = page.evaluate(
+                f"""async () => {{
+                    const realResp = new Response(new ReadableStream({{
+                        pull(controller) {{
+                            controller.enqueue(new Uint8Array(64));
+                        }}
+                    }}), {{ headers: {{ 'content-type': 'application/octet-stream' }} }});
+                    const fakeCache = {{
+                        keys: async () => [new Request('https://example.test/tee.bin')],
+                        match: async () => realResp,
+                    }};
+                    const origCaches = window.caches;
+                    Object.defineProperty(window, 'caches', {{
+                        configurable: true,
+                        value: {{
+                            keys: async () => ['c1'],
+                            open: async () => fakeCache,
+                        }}
+                    }});
+                    try {{
+                        const fn = {sp.CACHE_STORAGE_SNAPSHOT_JS};
+                        const snap = await fn({{
+                            maxCaches: 5,
+                            maxEntriesPerCache: 5,
+                            captureBodies: true,
+                            maxBodyBytes: 2 * 1024 * 1024,
+                            remainingTotalBytes: 10,
+                        }});
+                        return snap.entries[0];
+                    }} finally {{
+                        Object.defineProperty(window, 'caches', {{ configurable: true, value: origCaches }});
+                    }}
+                }}"""
+            )
+            assert real_tee_res["body_truncated"] is True
+            assert real_tee_res["truncation_reason"] == "max_cache_storage_bytes"
+
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -528,3 +528,60 @@ def test_cssom_style_breakout_escape_cap_and_no_dom_mutation(tmp_path):
     assert "</style><!-- recorder:cssom-truncated -->" in serialized
     # Trailing sheets beyond 2 MiB total cap must be skipped (t4_0 must not appear)
     assert ".t4_0" not in serialized
+
+
+@pytest.mark.integration
+def test_static_style_not_duplicated_and_adopted_budget_reserved():
+    """WR-02: unchanged static <style> does not duplicate as data-recorder-cssom or starve adoptedStyleSheets."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context()
+        page = context.new_page()
+        page.set_content(
+            """<!DOCTYPE html>
+            <html>
+            <head>
+              <title>WR02</title>
+              <style id="unchanged">
+                /* comment stripped by CSSOM */
+                .card { color: #fff; margin: 0 0 0 0 }
+              </style>
+              <style id="mutated">.base { color: #000; }</style>
+            </head>
+            <body><div class="card">hi</div></body>
+            </html>"""
+        )
+        page.evaluate(
+            """() => {
+                // Mutate only the second inline style
+                document.getElementById('mutated').sheet.insertRule('.added-at-runtime { color: #f00; }', 1);
+
+                // Create 3 genuinely mutated inline styles exceeding 1 MiB combined
+                const pad = 'x'.repeat(1000);
+                for (let s = 0; s < 3; s++) {
+                    const st = document.createElement('style');
+                    st.textContent = `.orig_${s} { color: #111; }`;
+                    document.head.appendChild(st);
+                    for (let i = 0; i < 420; i++) {
+                        st.sheet.insertRule(`.inl_${s}_${i} { --p: "${pad}"; }`, i + 1);
+                    }
+                }
+
+                // Adopted sheet must still be serialized using the reserved budget
+                const adopted = new CSSStyleSheet();
+                adopted.replaceSync('.must-survive-adopted { color: rgb(9, 8, 7); }');
+                document.adoptedStyleSheets = [adopted];
+            }"""
+        )
+        serialized = page.evaluate(bm_mod.DOM_SERIALIZER_JS)
+        browser.close()
+
+    # Unchanged #unchanged style must NOT emit a duplicate CSSOM style block
+    assert serialized.count('rgb(255, 255, 255)') == 0, f"Unchanged static style was duplicated via CSSOM"
+    # Mutated #mutated style MUST emit its runtime rule
+    assert ".added-at-runtime" in serialized
+    # Adopted stylesheet MUST survive even though inline styles exhausted the inline budget
+    assert ".must-survive-adopted" in serialized
+    assert 'data-recorder-adopted="true"' in serialized

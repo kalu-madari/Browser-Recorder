@@ -33,6 +33,82 @@ _WORKER_TARGET_TYPES = ("worker", "service_worker", "shared_worker")
 _MAX_TIMING_ENTRIES = 500
 _VALID_SCREENSHOT_MODES = ("off", "navigation", "interaction", "interval")
 
+_ALLOWED_IDB_MUTATION_FIELDS = (
+    "operation",
+    "origin",
+    "database",
+    "store",
+    "key",
+    "value",
+    "truncated",
+)
+_MAX_IDB_MUTATION_JSON_BYTES = 256 * 1024
+_IDB_MUTATION_ENVELOPE_HEADROOM = 512
+
+_ALLOWED_TIMING_ENTRY_FIELDS = (
+    "entryType",
+    "name",
+    "initiatorType",
+    "startTime",
+    "duration",
+    "dns_ms",
+    "tcp_ms",
+    "tls_ms",
+    "ttfb_ms",
+    "download_ms",
+    "total_ms",
+    "transferSize",
+    "encodedBodySize",
+    "decodedBodySize",
+    "nextHopProtocol",
+    "dom_content_loaded_ms",
+    "load_ms",
+    "renderTime",
+    "loadTime",
+    "size",
+    "id",
+    "url",
+    "element_tag",
+    "value",
+    "hadRecentInput",
+    "lastInputTime",
+    "detail",
+)
+_MAX_TIMING_ORIGIN_LEN = 2048
+_MAX_TIMING_REASON_LEN = 64
+_MAX_TIMING_ENTRY_JSON_BYTES = 16 * 1024
+_MAX_TIMING_BATCH_JSON_BYTES = 512 * 1024
+
+
+def _hashable_timing_scalar(val):
+    return val if (val is None or isinstance(val, (str, int, float, bool))) else None
+
+
+def _clamp_binding_str(val, max_len: int, default: str = "") -> str:
+    if not isinstance(val, str):
+        return default
+    return val[:max_len] if val else default
+
+
+def _json_utf8_len(obj) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"))
+
+
+def _sanitize_idb_mutation_payload(payload: dict) -> dict:
+    clean = {k: payload[k] for k in _ALLOWED_IDB_MUTATION_FIELDS if k in payload}
+    clean["truncated"] = bool(clean.get("truncated", False))
+    limit = _MAX_IDB_MUTATION_JSON_BYTES - _IDB_MUTATION_ENVELOPE_HEADROOM
+    if _json_utf8_len(clean) > limit:
+        clean["value"] = None
+        clean["truncated"] = True
+        clean["truncation_reason"] = "max_mutation_payload_bytes"
+        if _json_utf8_len(clean) > limit:
+            clean["key"] = None
+            for field, cap in (("operation", 64), ("origin", _MAX_TIMING_ORIGIN_LEN), ("database", 256), ("store", 256)):
+                if field in clean:
+                    clean[field] = _clamp_binding_str(clean[field], cap)
+    return clean
+
 try:
     from playwright_stealth import Stealth
 except ImportError:
@@ -307,6 +383,7 @@ DOM_SERIALIZER_JS = """(() => {
     ]);
     const MAX_CSSOM_SHEET_BYTES = 512 * 1024;
     const MAX_CSSOM_TOTAL_BYTES = 2 * 1024 * 1024;
+    const MAX_CSSOM_INLINE_BYTES = Math.floor(MAX_CSSOM_TOTAL_BYTES / 2);
 
     function escapeText(s) {
         return String(s)
@@ -336,9 +413,38 @@ DOM_SERIALIZER_JS = """(() => {
         return String(css).replace(/<\\/style/gi, '<\\\\/style');
     }
 
-    function serializeSheetRules(sheet, state) {
+    function styleSheetMatchesStatic(sheetObj, staticText) {
+        if (typeof CSSStyleSheet !== 'function') return null;
+        if (/@import\\b/i.test(staticText)) return null;
+        let liveRules;
+        try {
+            liveRules = sheetObj.cssRules;
+        } catch (e) {
+            return null;
+        }
+        if (!liveRules) return null;
+        try {
+            const baseline = new CSSStyleSheet();
+            if (typeof baseline.replaceSync !== 'function') return null;
+            baseline.replaceSync(staticText);
+            const baseRules = baseline.cssRules;
+            if (!baseRules) return null;
+            if (liveRules.length !== baseRules.length) return false;
+            for (let i = 0; i < liveRules.length; i++) {
+                if (liveRules[i].cssText !== baseRules[i].cssText) return false;
+            }
+            return true;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function serializeSheetRules(sheet, state, isInline) {
         if (!sheet) return { css: '', inaccessible: false, truncated: false };
-        if (state && state.remaining <= 0) {
+        const effRemaining = state
+            ? (isInline ? Math.min(state.remaining, state.inlineRemaining) : state.remaining)
+            : MAX_CSSOM_TOTAL_BYTES;
+        if (state && effRemaining <= 0) {
             state.truncated = true;
             return { css: '', inaccessible: false, truncated: true };
         }
@@ -351,8 +457,7 @@ DOM_SERIALIZER_JS = """(() => {
         if (!rules || rules.length === 0) {
             return { css: '', inaccessible: false, truncated: false };
         }
-        const remaining = state ? state.remaining : MAX_CSSOM_TOTAL_BYTES;
-        const limit = Math.min(MAX_CSSOM_SHEET_BYTES, remaining);
+        const limit = Math.min(MAX_CSSOM_SHEET_BYTES, effRemaining);
         let out = '';
         let truncated = false;
         for (let i = 0; i < rules.length; i++) {
@@ -366,7 +471,10 @@ DOM_SERIALIZER_JS = """(() => {
                 truncated = true;
                 if (state) {
                     state.truncated = true;
-                    state.remaining = (limit === remaining) ? 0 : Math.max(0, state.remaining - out.length);
+                    if (isInline) {
+                        state.inlineRemaining = (limit === state.inlineRemaining) ? 0 : Math.max(0, state.inlineRemaining - out.length);
+                    }
+                    state.remaining = (limit === state.remaining) ? 0 : Math.max(0, state.remaining - out.length);
                 }
                 break;
             }
@@ -374,6 +482,9 @@ DOM_SERIALIZER_JS = """(() => {
         }
         if (!truncated && state) {
             state.remaining = Math.max(0, state.remaining - out.length);
+            if (isInline) {
+                state.inlineRemaining = Math.max(0, state.inlineRemaining - out.length);
+            }
         }
         return { css: escapeStyleText(out), inaccessible: false, truncated: truncated };
     }
@@ -387,7 +498,7 @@ DOM_SERIALIZER_JS = """(() => {
                 html += '<!-- recorder:cssom-truncated -->';
                 break;
             }
-            const res = serializeSheetRules(sheets[i], state);
+            const res = serializeSheetRules(sheets[i], state, false);
             if (res.inaccessible) {
                 html += '<!-- recorder:cssom-inaccessible -->';
                 continue;
@@ -482,7 +593,8 @@ DOM_SERIALIZER_JS = """(() => {
             if (!staticText.trim()) {
                 if (sheetObj) {
                     const prevRemaining = state ? state.remaining : 0;
-                    const res = serializeSheetRules(sheetObj, state);
+                    const prevInline = state ? state.inlineRemaining : 0;
+                    const res = serializeSheetRules(sheetObj, state, true);
                     if (!res.inaccessible && (res.css || res.truncated)) {
                         if (res.css) {
                             html = html.slice(0, -1) + ' data-recorder-cssom="true">' + res.css + '</style>';
@@ -496,6 +608,7 @@ DOM_SERIALIZER_JS = """(() => {
                     }
                     if (state && res.inaccessible) {
                         state.remaining = prevRemaining;
+                        state.inlineRemaining = prevInline;
                     }
                 }
                 html += staticText + '</style>';
@@ -503,20 +616,35 @@ DOM_SERIALIZER_JS = """(() => {
             }
             html += staticText + '</style>';
             if (sheetObj) {
+                const matchesStatic = styleSheetMatchesStatic(sheetObj, staticText);
+                if (matchesStatic === true) {
+                    return html;
+                }
                 const prevRemaining = state ? state.remaining : 0;
-                const res = serializeSheetRules(sheetObj, state);
+                const prevInline = state ? state.inlineRemaining : 0;
+                const res = serializeSheetRules(sheetObj, state, true);
                 if (!res.inaccessible) {
-                    const normStatic = staticText.replace(/\\s+/g, '');
-                    const normLive = res.css ? res.css.replace(/\\s+/g, '') : '';
-                    if (res.css && normLive !== normStatic) {
-                        html += '<style data-recorder-cssom="true">' + res.css + '</style>';
+                    if (matchesStatic === false) {
+                        if (res.css) {
+                            html += '<style data-recorder-cssom="true">' + res.css + '</style>';
+                        }
                         if (res.truncated) {
                             html += '<!-- recorder:cssom-truncated -->';
                         }
-                    } else if (res.truncated) {
-                        html += '<!-- recorder:cssom-truncated -->';
-                    } else if (state) {
-                        state.remaining = prevRemaining;
+                    } else {
+                        const normStatic = staticText.replace(/\\s+/g, '');
+                        const normLive = res.css ? res.css.replace(/\\s+/g, '') : '';
+                        if (res.css && normLive !== normStatic) {
+                            html += '<style data-recorder-cssom="true">' + res.css + '</style>';
+                            if (res.truncated) {
+                                html += '<!-- recorder:cssom-truncated -->';
+                            }
+                        } else if (res.truncated) {
+                            html += '<!-- recorder:cssom-truncated -->';
+                        } else if (state) {
+                            state.remaining = prevRemaining;
+                            state.inlineRemaining = prevInline;
+                        }
                     }
                 }
             }
@@ -572,6 +700,7 @@ DOM_SERIALIZER_JS = """(() => {
         if (!document.documentElement) return '';
         const state = {
             remaining: MAX_CSSOM_TOTAL_BYTES,
+            inlineRemaining: MAX_CSSOM_INLINE_BYTES,
             truncated: false,
             headAdoptedEmitted: false
         };
@@ -831,34 +960,41 @@ class BrowserManager(threading.Thread):
             return False
 
     def _sync_storage_session_refs(self, storage) -> None:
-        if storage is not self._cookie_storage_ref:
-            self._cookie_storage_ref = storage
-            self._last_cookie_state = {}
-        if storage is not self._idb_storage_ref:
-            self._idb_storage_ref = storage
-            self._idb_bytes_written = 0
-            self._idb_mutation_counter = 0
-            self._idb_mutation_truncated_logged = False
-        if storage is not self._cache_storage_storage_ref:
-            self._cache_storage_storage_ref = storage
-            self._cache_storage_bytes_written = 0
-        if storage is not self._ss_storage_ref:
-            self._ss_storage_ref = storage
-            self._ss_counter = 0
-            self._ss_bytes_written = 0
-            self._ss_truncated_logged = False
-        if storage is not self._screencast_storage_ref:
-            with self._screencast_lock:
-                self._screencast_storage_ref = storage
-                self._screencast_counter = 0
-                self._screencast_bytes_written = 0
-                self._screencast_truncated_logged = False
-                self._screencast_capped = False
-                self._screencast_active_pages.clear()
-        if storage is not self._env_storage_ref:
-            self._env_storage_ref = storage
-            self._env_captured = False
-            self._seen_timing_keys.clear()
+        with self.recorder.lock:
+            if storage is not self._cookie_storage_ref:
+                if self._cookie_storage_ref is not None:
+                    self._last_cookie_state = {}
+                self._cookie_storage_ref = storage
+            if storage is not self._idb_storage_ref:
+                if self._idb_storage_ref is not None:
+                    self._idb_bytes_written = 0
+                    self._idb_mutation_counter = 0
+                    self._idb_mutation_truncated_logged = False
+                self._idb_storage_ref = storage
+            if storage is not self._cache_storage_storage_ref:
+                if self._cache_storage_storage_ref is not None:
+                    self._cache_storage_bytes_written = 0
+                self._cache_storage_storage_ref = storage
+            if storage is not self._ss_storage_ref:
+                if self._ss_storage_ref is not None:
+                    self._ss_counter = 0
+                    self._ss_bytes_written = 0
+                    self._ss_truncated_logged = False
+                self._ss_storage_ref = storage
+            if storage is not self._screencast_storage_ref:
+                with self._screencast_lock:
+                    if self._screencast_storage_ref is not None:
+                        self._screencast_counter = 0
+                        self._screencast_bytes_written = 0
+                        self._screencast_truncated_logged = False
+                        self._screencast_capped = False
+                        self._screencast_active_pages.clear()
+                    self._screencast_storage_ref = storage
+            if storage is not self._env_storage_ref:
+                if self._env_storage_ref is not None:
+                    self._env_captured = False
+                    self._seen_timing_keys.clear()
+                self._env_storage_ref = storage
 
     def _poll_live_cookies(self, pre_fetched: Optional[list] = None) -> None:
         """Diff context cookies against previous snapshot and emit added/updated/deleted rows."""
@@ -2621,22 +2757,23 @@ class BrowserManager(threading.Thread):
         if not isinstance(payload, dict):
             return
         storage = getattr(self.recorder, "storage", None)
-        if storage is not None:
-            self._sync_storage_session_refs(storage)
         page = source.get("page") if isinstance(source, dict) else None
         page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
-        import datetime
         ts = datetime.datetime.now().isoformat()
+        clean_payload = _sanitize_idb_mutation_payload(payload)
+        safe_origin = _clamp_binding_str(payload.get("origin"), _MAX_TIMING_ORIGIN_LEN)
         emit_record = None
         with self.recorder.lock:
-            max_mut = int(getattr(self.cfg, "max_idb_mutations", 1000))
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
+            max_mut = max(0, int(getattr(self.cfg, "max_idb_mutations", 1000)))
             if self._idb_mutation_counter >= max_mut:
                 if not self._idb_mutation_truncated_logged:
                     self._idb_mutation_truncated_logged = True
                     emit_record = {
                         "kind": "mutation",
                         "page_id": page_id,
-                        "origin": payload.get("origin", ""),
+                        "origin": safe_origin,
                         "timestamp": ts,
                         "truncated": True,
                         "truncation_reason": "max_idb_mutations",
@@ -2644,7 +2781,7 @@ class BrowserManager(threading.Thread):
             else:
                 self._idb_mutation_counter += 1
                 self._idb_counter += 1
-                emit_record = dict(payload)
+                emit_record = dict(clean_payload)
                 emit_record["kind"] = "mutation"
                 emit_record["event_id"] = f"idbm-{self._idb_mutation_counter:06d}"
                 emit_record["page_id"] = page_id
@@ -2658,11 +2795,12 @@ class BrowserManager(threading.Thread):
         if not self.running or not self.recorder.can_admit_new():
             return
         storage = getattr(self.recorder, "storage", None)
-        if storage is not None:
-            self._sync_storage_session_refs(storage)
-        max_bin = int(getattr(self.cfg, "max_idb_binary_bytes", 2 * 1024 * 1024))
-        max_total = int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024))
-        remaining_total = max(0, max_total - self._idb_bytes_written)
+        max_bin = max(0, int(getattr(self.cfg, "max_idb_binary_bytes", 2 * 1024 * 1024)))
+        max_total = max(0, int(getattr(self.cfg, "max_indexeddb_size", 25 * 1024 * 1024)))
+        with self.recorder.lock:
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
+            remaining_total = max(0, max_total - self._idb_bytes_written)
         try:
             snap = page.evaluate(
                 INDEXEDDB_SNAPSHOT_JS,
@@ -2679,15 +2817,11 @@ class BrowserManager(threading.Thread):
             return
         if not self.recorder.can_admit_new():
             return
-        import datetime
         snap_clean = dict(snap)
         binary_artifacts = snap_clean.pop("binary_artifacts", None)
         if not isinstance(binary_artifacts, list):
             binary_artifacts = []
         raw_bytes = json.dumps(snap_clean, ensure_ascii=False, default=str).encode("utf-8")
-        with self.recorder.lock:
-            self._idb_counter += 1
-            idb_id = f"idb-{self._idb_counter:06d}"
         db_summaries = [
             {
                 "name": db.get("name"),
@@ -2698,6 +2832,14 @@ class BrowserManager(threading.Thread):
             for db in snap_clean.get("databases", [])
         ]
         origin = snap_clean.get("origin", "")
+        with self.recorder.lock:
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
+            self._idb_counter += 1
+            idb_id = f"idb-{self._idb_counter:06d}"
+            over_total = (self._idb_bytes_written + len(raw_bytes)) > max_total
+            if not over_total:
+                self._idb_bytes_written += len(raw_bytes)
         record = {
             "snapshot_id": idb_id,
             "page_id": page_id,
@@ -2707,16 +2849,13 @@ class BrowserManager(threading.Thread):
             "database_count": len(db_summaries),
             "databases": db_summaries,
             "size": len(raw_bytes),
-            "truncated": bool(snap_clean.get("truncated", False)),
-            "truncation_reason": None,
+            "truncated": bool(snap_clean.get("truncated", False)) or over_total,
+            "truncation_reason": "max_indexeddb_size" if over_total else None,
             "artifact_path": None,
         }
-        if (self._idb_bytes_written + len(raw_bytes)) > max_total:
-            record["truncated"] = True
-            record["truncation_reason"] = "max_indexeddb_size"
+        if over_total:
             self._submit_stream_event("indexeddb", "indexeddb.jsonl", record, required=False)
             return
-        self._idb_bytes_written += len(raw_bytes)
         artifact_name = f"{idb_id}.json"
         self.recorder.submit_storage_task(
             WriteTask(
@@ -2735,6 +2874,7 @@ class BrowserManager(threading.Thread):
             )
         )
 
+        max_b64_len = ((max_bin + 2) // 3) * 4
         for idx, item in enumerate(binary_artifacts):
             if not isinstance(item, dict):
                 continue
@@ -2765,6 +2905,11 @@ class BrowserManager(threading.Thread):
             if not isinstance(b64_data, str):
                 logger.debug("Non-string indexeddb data_b64 for %s", page_id)
                 continue
+            if len(b64_data) > max_b64_len:
+                bin_rec["truncated"] = True
+                bin_rec["truncation_reason"] = "max_idb_binary_bytes"
+                self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
+                continue
             try:
                 raw_bin = base64.b64decode(b64_data, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -2777,12 +2922,15 @@ class BrowserManager(threading.Thread):
                 bin_rec["truncation_reason"] = "max_idb_binary_bytes"
                 self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
                 continue
-            if (self._idb_bytes_written + bin_len) > max_total:
+            with self.recorder.lock:
+                over_bin_total = (self._idb_bytes_written + bin_len) > max_total
+                if not over_bin_total:
+                    self._idb_bytes_written += bin_len
+            if over_bin_total:
                 bin_rec["truncated"] = True
                 bin_rec["truncation_reason"] = "max_indexeddb_size"
                 self._submit_stream_event("indexeddb", "indexeddb.jsonl", bin_rec, required=False)
                 continue
-            self._idb_bytes_written += bin_len
             bin_name = f"{idb_id}_bin_{idx:04d}.bin"
             self.recorder.submit_storage_task(
                 WriteTask(
@@ -2807,13 +2955,13 @@ class BrowserManager(threading.Thread):
         if not self.running or not self.recorder.can_admit_new():
             return
         storage = getattr(self.recorder, "storage", None)
-        if storage is not None and storage is not self._cache_storage_storage_ref:
-            self._cache_storage_storage_ref = storage
-            self._cache_storage_bytes_written = 0
         capture_bodies = bool(getattr(self.cfg, "enable_cache_storage_bodies", True))
-        max_entry = int(getattr(self.cfg, "max_cache_storage_body_size", 2 * 1024 * 1024))
-        max_total = int(getattr(self.cfg, "max_cache_storage_bytes", 25 * 1024 * 1024))
-        remaining_total = max(0, max_total - self._cache_storage_bytes_written)
+        max_entry = max(0, int(getattr(self.cfg, "max_cache_storage_body_size", 2 * 1024 * 1024)))
+        max_total = max(0, int(getattr(self.cfg, "max_cache_storage_bytes", 25 * 1024 * 1024)))
+        with self.recorder.lock:
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
+            remaining_total = max(0, max_total - self._cache_storage_bytes_written)
         try:
             snap = page.evaluate(
                 CACHE_STORAGE_SNAPSHOT_JS,
@@ -2832,8 +2980,9 @@ class BrowserManager(threading.Thread):
             return
         if not self.recorder.can_admit_new():
             return
-        import datetime
         with self.recorder.lock:
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
             self._cache_storage_counter += 1
             eid = f"cs-{self._cache_storage_counter:06d}"
 
@@ -2866,6 +3015,7 @@ class BrowserManager(threading.Thread):
             return
 
         origin = snap.get("origin", "")
+        max_b64_len = ((max_entry + 2) // 3) * 4
         for idx, entry, b64_data in pending_bodies:
             url = entry.get("url") or ""
             headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
@@ -2911,6 +3061,12 @@ class BrowserManager(threading.Thread):
                 logger.debug("Non-string cache_storage body_b64 for %s (%s)", page_id, url)
                 continue
 
+            if len(b64_data) > max_b64_len:
+                body_rec["truncated"] = True
+                body_rec["truncation_reason"] = "max_cache_storage_body_size"
+                self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
+                continue
+
             try:
                 raw_bytes = base64.b64decode(b64_data, validate=True)
             except (binascii.Error, ValueError) as exc:
@@ -2925,13 +3081,16 @@ class BrowserManager(threading.Thread):
                 self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
                 continue
 
-            if (self._cache_storage_bytes_written + body_len) > max_total:
+            with self.recorder.lock:
+                over_cs_total = (self._cache_storage_bytes_written + body_len) > max_total
+                if not over_cs_total:
+                    self._cache_storage_bytes_written += body_len
+            if over_cs_total:
                 body_rec["truncated"] = True
                 body_rec["truncation_reason"] = "max_cache_storage_bytes"
                 self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
                 continue
 
-            self._cache_storage_bytes_written += body_len
             ext = _sanitize_extension(determine_extension(url, content_type, "")) or ".bin"
             artifact_name = f"{eid}_{idx:04d}{ext}"
             self.recorder.submit_storage_task(
@@ -3241,26 +3400,54 @@ class BrowserManager(threading.Thread):
     ) -> int:
         if not isinstance(entries, list) or not entries:
             return 0
-        seen = self._seen_timing_keys.setdefault(page_id, set())
-        new_entries = []
+        safe_origin = _clamp_binding_str(origin, _MAX_TIMING_ORIGIN_LEN)
+        safe_reason = _clamp_binding_str(reason, _MAX_TIMING_REASON_LEN, default="unknown")
+        is_truncated = bool(truncated)
+        candidates = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            key = (
-                entry.get("entryType"),
-                entry.get("name"),
-                entry.get("startTime"),
-                entry.get("duration"),
-                entry.get("value"),
-                entry.get("hadRecentInput"),
-            )
-            if key in seen:
+            et = entry.get("entryType")
+            if not isinstance(et, str):
                 continue
-            seen.add(key)
-            new_entries.append(entry)
-        if not new_entries:
+            clean = {k: entry[k] for k in _ALLOWED_TIMING_ENTRY_FIELDS if k in entry}
+            entry_bytes = _json_utf8_len(clean)
+            if entry_bytes > _MAX_TIMING_ENTRY_JSON_BYTES:
+                is_truncated = True
+                if "detail" in clean:
+                    clean["detail"] = {"__truncated": True, "reason": "max_timing_entry_bytes"}
+                    entry_bytes = _json_utf8_len(clean)
+                if entry_bytes > _MAX_TIMING_ENTRY_JSON_BYTES:
+                    continue
+            key = (
+                et,
+                _hashable_timing_scalar(clean.get("name")),
+                _hashable_timing_scalar(clean.get("startTime")),
+                _hashable_timing_scalar(clean.get("duration")),
+                _hashable_timing_scalar(clean.get("value")),
+                _hashable_timing_scalar(clean.get("hadRecentInput")),
+            )
+            candidates.append((key, clean, entry_bytes))
+        if not candidates:
             return 0
+        storage = getattr(self.recorder, "storage", None)
+        new_entries = []
+        batch_bytes = 0
         with self.recorder.lock:
+            if storage is not None:
+                self._sync_storage_session_refs(storage)
+            seen = self._seen_timing_keys.setdefault(page_id, set())
+            for key, clean, entry_bytes in candidates:
+                if key in seen:
+                    continue
+                if batch_bytes + entry_bytes > _MAX_TIMING_BATCH_JSON_BYTES:
+                    is_truncated = True
+                    break
+                seen.add(key)
+                new_entries.append(clean)
+                batch_bytes += entry_bytes
+            if not new_entries:
+                return 0
             self._timing_counter += 1
             tid = f"tm-{self._timing_counter:06d}"
         self._submit_stream_event(
@@ -3269,12 +3456,12 @@ class BrowserManager(threading.Thread):
             {
                 "snapshot_id": tid,
                 "page_id": page_id,
-                "origin": str(origin or ""),
-                "reason": str(reason or "unknown"),
+                "origin": safe_origin,
+                "reason": safe_reason,
                 "timestamp": datetime.datetime.now().isoformat(),
                 "entry_count": len(new_entries),
                 "entries": new_entries,
-                "truncated": bool(truncated),
+                "truncated": is_truncated,
             },
             required=False,
         )
@@ -3292,9 +3479,6 @@ class BrowserManager(threading.Thread):
         raw_entries = payload.get("entries")
         if not isinstance(raw_entries, list) or not raw_entries:
             return
-        storage = getattr(self.recorder, "storage", None)
-        if storage is not None:
-            self._sync_storage_session_refs(storage)
         page = source.get("page") if isinstance(source, dict) else None
         page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
         truncated = bool(payload.get("truncated", False))
@@ -3304,8 +3488,8 @@ class BrowserManager(threading.Thread):
             truncated = True
         self._submit_timing_entries(
             page_id,
-            payload.get("origin", ""),
-            payload.get("reason", "unload"),
+            _clamp_binding_str(payload.get("origin"), _MAX_TIMING_ORIGIN_LEN),
+            _clamp_binding_str(payload.get("reason"), _MAX_TIMING_REASON_LEN, default="unload"),
             entries,
             truncated,
         )

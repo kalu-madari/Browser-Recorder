@@ -299,20 +299,22 @@ TIMING_SNAPSHOT_JS = """(opts) => {
         };
     }
 
-    const mapped = [];
+    const navEntries = [];
     try {
-        for (const e of performance.getEntriesByType('navigation')) mapped.push(mapEntry(e));
+        for (const e of performance.getEntriesByType('navigation')) navEntries.push(mapEntry(e));
     } catch (e) {}
+    const resourceEntries = [];
     try {
-        for (const e of performance.getEntriesByType('resource')) mapped.push(mapEntry(e));
+        for (const e of performance.getEntriesByType('resource')) resourceEntries.push(mapEntry(e));
     } catch (e) {}
 
+    const vitalEntries = [];
     let truncated = false;
     if (typeof window.__recorder_getWebVitals === 'function') {
         try {
             const vitals = window.__recorder_getWebVitals();
             if (vitals && Array.isArray(vitals.entries)) {
-                for (const ve of vitals.entries) mapped.push(ve);
+                for (const ve of vitals.entries) vitalEntries.push(ve);
                 if (vitals.truncated) truncated = true;
             }
         } catch (e) {}
@@ -320,16 +322,25 @@ TIMING_SNAPSHOT_JS = """(opts) => {
         for (const vt of VITAL_TYPES) {
             try {
                 for (const e of performance.getEntriesByType(vt)) {
-                    mapped.push(mapVitalFallback(e));
+                    vitalEntries.push(mapVitalFallback(e));
                 }
             } catch (e) {}
         }
     }
 
-    let slice = mapped;
-    if (mapped.length > maxEntries) {
-        truncated = true;
-        slice = mapped.slice(0, maxEntries);
+    const priority = navEntries.concat(vitalEntries);
+    let slice;
+    if (priority.length >= maxEntries) {
+        truncated = truncated || priority.length > maxEntries || resourceEntries.length > 0;
+        slice = priority.slice(0, maxEntries);
+    } else {
+        const resBudget = maxEntries - priority.length;
+        if (resourceEntries.length > resBudget) {
+            truncated = true;
+            slice = priority.concat(resourceEntries.slice(0, resBudget));
+        } else {
+            slice = priority.concat(resourceEntries);
+        }
     }
     return { origin: origin, entries: slice, truncated: truncated };
 }"""

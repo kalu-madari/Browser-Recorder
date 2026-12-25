@@ -455,27 +455,31 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
             }
             // Synchronous cursor handler: ZERO awaits before cursor.continue().
             req.onsuccess = (ev) => {
-                const cursor = ev.target.result;
-                if (!cursor) {
-                    resolve({ records: records, truncated: truncated });
-                    return;
+                try {
+                    const cursor = ev.target.result;
+                    if (!cursor) {
+                        resolve({ records: records, truncated: truncated });
+                        return;
+                    }
+                    if (records.length >= limit) {
+                        truncated = true;
+                        resolve({ records: records, truncated: true });
+                        return;
+                    }
+                    const keySafe = safeVal(cursor.key, new WeakSet(), 0, null);
+                    const ctx = {
+                        database: dbName,
+                        store: storeName,
+                        key_preview: makeKeyPreview(keySafe)
+                    };
+                    records.push({
+                        key: keySafe,
+                        value: safeVal(cursor.value, new WeakSet(), 0, ctx)
+                    });
+                    cursor.continue();
+                } catch (e) {
+                    resolve({ records: records, truncated: truncated, error: String(e) });
                 }
-                if (records.length >= limit) {
-                    truncated = true;
-                    resolve({ records: records, truncated: true });
-                    return;
-                }
-                const keySafe = safeVal(cursor.key, new WeakSet(), 0, null);
-                const ctx = {
-                    database: dbName,
-                    store: storeName,
-                    key_preview: makeKeyPreview(keySafe)
-                };
-                records.push({
-                    key: keySafe,
-                    value: safeVal(cursor.value, new WeakSet(), 0, ctx)
-                });
-                cursor.continue();
             };
             req.onerror = () => resolve({ records: records, truncated: truncated });
         });
@@ -645,6 +649,9 @@ INDEXEDDB_HOOK_JS = """(() => {
 
     const MAX_DEPTH = 12;
     const MAX_STR_LEN = 65536;
+    const MAX_KEYS = 100;
+    const MAX_NODES = 1000;
+    const MAX_TOTAL_CHARS = 196608;
 
     function getOrigin() {
         try {
@@ -663,14 +670,28 @@ INDEXEDDB_HOOK_JS = """(() => {
     }
 
     function safeVal(v, seen, depth, state) {
+        state.nodes = (state.nodes || 0) + 1;
+        if (state.nodes > MAX_NODES) {
+            state.truncated = true;
+            return '[MaxNodes]';
+        }
         if (v === null || v === undefined) return v;
         const t = typeof v;
         if (t === 'string') {
-            if (v.length > MAX_STR_LEN) {
+            let s = v;
+            if (s.length > MAX_STR_LEN) {
                 state.truncated = true;
-                return v.slice(0, MAX_STR_LEN);
+                s = s.slice(0, MAX_STR_LEN);
             }
-            return v;
+            const used = state.chars || 0;
+            if (used + s.length > MAX_TOTAL_CHARS) {
+                state.truncated = true;
+                const rem = Math.max(0, MAX_TOTAL_CHARS - used);
+                state.chars = used + rem;
+                return s.slice(0, rem);
+            }
+            state.chars = used + s.length;
+            return s;
         }
         if (t === 'number' || t === 'boolean') return v;
         if (t === 'bigint') return { __type: 'BigInt', value: v.toString() };
@@ -681,6 +702,15 @@ INDEXEDDB_HOOK_JS = """(() => {
         }
         if (v instanceof Date) return v.toISOString();
         if (v instanceof RegExp) return String(v);
+        if (typeof IDBKeyRange !== 'undefined' && v instanceof IDBKeyRange) {
+            return {
+                __type: 'IDBKeyRange',
+                lower: safeVal(v.lower, seen, depth + 1, state),
+                upper: safeVal(v.upper, seen, depth + 1, state),
+                lowerOpen: Boolean(v.lowerOpen),
+                upperOpen: Boolean(v.upperOpen)
+            };
+        }
         if (typeof ArrayBuffer !== 'undefined' && v instanceof ArrayBuffer) {
             return { __type: 'ArrayBuffer', byteLength: v.byteLength };
         }
@@ -699,11 +729,29 @@ INDEXEDDB_HOOK_JS = """(() => {
         if (seen.has(v)) return '[Circular]';
         seen.add(v);
         if (Array.isArray(v)) {
-            return v.map((item) => safeVal(item, seen, depth + 1, state));
+            const outArr = [];
+            const arrLen = Math.min(v.length, MAX_KEYS);
+            if (v.length > MAX_KEYS) state.truncated = true;
+            for (let i = 0; i < arrLen; i++) {
+                if (state.nodes >= MAX_NODES) {
+                    state.truncated = true;
+                    break;
+                }
+                outArr.push(safeVal(v[i], seen, depth + 1, state));
+            }
+            return outArr;
         }
         const out = {};
         try {
-            for (const k of Object.keys(v)) {
+            const keys = Object.keys(v);
+            const keyLen = Math.min(keys.length, MAX_KEYS);
+            if (keys.length > MAX_KEYS) state.truncated = true;
+            for (let i = 0; i < keyLen; i++) {
+                if (state.nodes >= MAX_NODES) {
+                    state.truncated = true;
+                    break;
+                }
+                const k = keys[i];
                 out[k] = safeVal(v[k], seen, depth + 1, state);
             }
         } catch (e) {
@@ -727,7 +775,7 @@ INDEXEDDB_HOOK_JS = """(() => {
                 } catch (e) {}
                 // Invoke original synchronously FIRST; never swallow exceptions.
                 const res = orig.apply(this, arguments);
-                const state = { truncated: false };
+                const state = { truncated: false, nodes: 0, chars: 0 };
                 let key = null;
                 let value = null;
                 try {
@@ -766,7 +814,7 @@ INDEXEDDB_HOOK_JS = """(() => {
                 } catch (e) {}
                 // Invoke original synchronously FIRST; never swallow exceptions.
                 const res = orig.apply(this, arguments);
-                const state = { truncated: false };
+                const state = { truncated: false, nodes: 0, chars: 0 };
                 let storeName = '';
                 let options = null;
                 try {
@@ -857,15 +905,17 @@ CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
                     const value = part.value;
                     if (!value) continue;
                     total += value.byteLength;
-                    if (total > maxBytes) {
-                        try { await reader.cancel(); } catch (e) {}
+                    const effectiveLimit = Math.min(maxBytes, remainingTotal);
+                    if (total > effectiveLimit) {
+                        try { reader.cancel().catch(() => {}); } catch (e) {}
+                        const reason = (total > maxBytes) ? 'max_cache_storage_body_size' : 'max_cache_storage_bytes';
                         return {
                             opaque: false,
                             body_status: 'TRUNCATED',
                             body_b64: null,
                             body_size: total,
                             body_truncated: true,
-                            truncation_reason: 'max_cache_storage_body_size'
+                            truncation_reason: reason
                         };
                     }
                     chunks.push(value);
