@@ -416,6 +416,158 @@ INDEXEDDB_SNAPSHOT_JS = """async (opts) => {
 CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
     const maxCaches = (opts && opts.maxCaches) ? opts.maxCaches : 50;
     const maxEntries = (opts && opts.maxEntriesPerCache) ? opts.maxEntriesPerCache : 500;
+    const captureBodies = Boolean(opts && opts.captureBodies);
+    const maxBodyBytes = (opts && typeof opts.maxBodyBytes === 'number') ? opts.maxBodyBytes : (2 * 1024 * 1024);
+    const initialRemaining = (opts && typeof opts.remainingTotalBytes === 'number') ? opts.remainingTotalBytes : (25 * 1024 * 1024);
+    let remainingTotal = Math.max(0, initialRemaining);
+
+    function uint8ToBase64(bytes) {
+        const CHUNK = 0x4000;
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+        return btoa(bin);
+    }
+
+    async function readBoundedResponseBody(resp, maxBytes) {
+        if (!resp || resp.type === 'opaque' || resp.type === 'opaqueredirect') {
+            return {
+                opaque: true,
+                body_status: 'UNAVAILABLE',
+                body_b64: null,
+                body_size: 0,
+                body_truncated: false,
+                truncation_reason: 'opaque'
+            };
+        }
+        const clHeader = resp.headers ? resp.headers.get('content-length') : null;
+        const cl = (clHeader !== null && clHeader !== '') ? parseInt(clHeader, 10) : NaN;
+        if (!Number.isNaN(cl) && cl > maxBytes) {
+            return {
+                opaque: false,
+                body_status: 'TRUNCATED',
+                body_b64: null,
+                body_size: cl,
+                body_truncated: true,
+                truncation_reason: 'max_cache_storage_body_size'
+            };
+        }
+        let clone;
+        try {
+            clone = resp.clone();
+        } catch (e) {
+            return {
+                opaque: false,
+                body_status: 'READ_ERROR',
+                body_b64: null,
+                body_size: 0,
+                body_truncated: false,
+                truncation_reason: 'read_error'
+            };
+        }
+        if (clone.body && typeof clone.body.getReader === 'function') {
+            const reader = clone.body.getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+                while (true) {
+                    const part = await reader.read();
+                    if (part.done) break;
+                    const value = part.value;
+                    if (!value) continue;
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        try { await reader.cancel(); } catch (e) {}
+                        return {
+                            opaque: false,
+                            body_status: 'TRUNCATED',
+                            body_b64: null,
+                            body_size: total,
+                            body_truncated: true,
+                            truncation_reason: 'max_cache_storage_body_size'
+                        };
+                    }
+                    chunks.push(value);
+                }
+            } catch (e) {
+                return {
+                    opaque: false,
+                    body_status: 'READ_ERROR',
+                    body_b64: null,
+                    body_size: total,
+                    body_truncated: false,
+                    truncation_reason: 'read_error'
+                };
+            }
+            const merged = new Uint8Array(total);
+            let offset = 0;
+            for (const c of chunks) {
+                merged.set(c, offset);
+                offset += c.byteLength;
+            }
+            if (total > remainingTotal) {
+                return {
+                    opaque: false,
+                    body_status: 'TRUNCATED',
+                    body_b64: null,
+                    body_size: total,
+                    body_truncated: true,
+                    truncation_reason: 'max_cache_storage_bytes'
+                };
+            }
+            remainingTotal -= total;
+            return {
+                opaque: false,
+                body_status: 'CAPTURED',
+                body_b64: uint8ToBase64(merged),
+                body_size: total,
+                body_truncated: false,
+                truncation_reason: null
+            };
+        }
+        try {
+            const buf = new Uint8Array(await clone.arrayBuffer());
+            if (buf.byteLength > maxBytes) {
+                return {
+                    opaque: false,
+                    body_status: 'TRUNCATED',
+                    body_b64: null,
+                    body_size: buf.byteLength,
+                    body_truncated: true,
+                    truncation_reason: 'max_cache_storage_body_size'
+                };
+            }
+            if (buf.byteLength > remainingTotal) {
+                return {
+                    opaque: false,
+                    body_status: 'TRUNCATED',
+                    body_b64: null,
+                    body_size: buf.byteLength,
+                    body_truncated: true,
+                    truncation_reason: 'max_cache_storage_bytes'
+                };
+            }
+            remainingTotal -= buf.byteLength;
+            return {
+                opaque: false,
+                body_status: 'CAPTURED',
+                body_b64: uint8ToBase64(buf),
+                body_size: buf.byteLength,
+                body_truncated: false,
+                truncation_reason: null
+            };
+        } catch (e) {
+            return {
+                opaque: false,
+                body_status: 'READ_ERROR',
+                body_b64: null,
+                body_size: 0,
+                body_truncated: false,
+                truncation_reason: 'read_error'
+            };
+        }
+    }
 
     let origin = '';
     try { origin = String(window.location ? window.location.origin : ''); } catch (e) {}
@@ -451,6 +603,14 @@ CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
                 let statusText = '';
                 const headers = {};
                 let contentLength = null;
+                let bodyInfo = {
+                    opaque: false,
+                    body_status: captureBodies ? 'UNAVAILABLE' : 'DISABLED',
+                    body_b64: null,
+                    body_size: 0,
+                    body_truncated: false,
+                    truncation_reason: null
+                };
                 try {
                     const resp = await cache.match(req);
                     if (resp) {
@@ -466,8 +626,48 @@ CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
                             const parsed = parseInt(cl, 10);
                             if (!Number.isNaN(parsed)) contentLength = parsed;
                         }
+                        const isOpaque = Boolean(resp.type === 'opaque' || resp.type === 'opaqueredirect');
+                        if (isOpaque) {
+                            bodyInfo = {
+                                opaque: true,
+                                body_status: 'UNAVAILABLE',
+                                body_b64: null,
+                                body_size: 0,
+                                body_truncated: false,
+                                truncation_reason: 'opaque'
+                            };
+                        } else if (!captureBodies) {
+                            bodyInfo = {
+                                opaque: false,
+                                body_status: 'DISABLED',
+                                body_b64: null,
+                                body_size: 0,
+                                body_truncated: false,
+                                truncation_reason: null
+                            };
+                        } else if (remainingTotal <= 0) {
+                            bodyInfo = {
+                                opaque: false,
+                                body_status: 'TRUNCATED',
+                                body_b64: null,
+                                body_size: contentLength !== null ? contentLength : 0,
+                                body_truncated: true,
+                                truncation_reason: 'max_cache_storage_bytes'
+                            };
+                        } else {
+                            bodyInfo = await readBoundedResponseBody(resp, maxBodyBytes);
+                        }
                     }
-                } catch (e) {}
+                } catch (e) {
+                    bodyInfo = {
+                        opaque: false,
+                        body_status: 'READ_ERROR',
+                        body_b64: null,
+                        body_size: 0,
+                        body_truncated: false,
+                        truncation_reason: 'read_error'
+                    };
+                }
                 entries.push({
                     cache_name: cacheName,
                     url: req.url,
@@ -475,7 +675,13 @@ CACHE_STORAGE_SNAPSHOT_JS = """async (opts) => {
                     status: status,
                     status_text: statusText,
                     headers: headers,
-                    content_length: contentLength
+                    content_length: contentLength,
+                    opaque: bodyInfo.opaque,
+                    body_status: bodyInfo.body_status,
+                    body_b64: bodyInfo.body_b64,
+                    body_size: bodyInfo.body_size,
+                    body_truncated: bodyInfo.body_truncated,
+                    truncation_reason: bodyInfo.truncation_reason
                 });
             }
         } catch (e) {}

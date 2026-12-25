@@ -153,9 +153,15 @@ class AppConfig:
     dialog_policy: str = "auto"  # auto | observe_cdp | auto_safe | accept | dismiss
     enable_web_storage_capture: bool = True
     enable_indexeddb_capture: bool = True
+    enable_indexeddb_mutations: bool = True
     enable_cache_storage_capture: bool = True
+    enable_cache_storage_bodies: bool = True
     enable_live_cookies: bool = True
     max_indexeddb_size: int = 25 * 1024 * 1024  # 25 MB
+    max_idb_binary_bytes: int = 2 * 1024 * 1024  # 2 MB
+    max_idb_mutations: int = 1000
+    max_cache_storage_body_size: int = 2 * 1024 * 1024  # 2 MB
+    max_cache_storage_bytes: int = 25 * 1024 * 1024  # 25 MB
     enable_sse_capture: bool = True
     enable_worker_capture: bool = True
     enable_messaging_capture: bool = True

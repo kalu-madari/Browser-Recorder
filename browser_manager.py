@@ -15,7 +15,7 @@ import queue
 from typing import Dict, List, Optional
 from network_recorder import NetworkRecorder
 from persistence_worker import SubmitResult, WriteTask
-from resource_classifier import sanitize_filename_component
+from resource_classifier import _sanitize_extension, determine_extension, sanitize_filename_component
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 from storage_probes import (
     CACHE_STORAGE_SNAPSHOT_JS,
@@ -477,6 +477,8 @@ class BrowserManager(threading.Thread):
         self._dialog_counter = 0
         self._storage_event_counter = 0
         self._cache_storage_counter = 0
+        self._cache_storage_bytes_written = 0
+        self._cache_storage_storage_ref = None
         self._idb_counter = 0
         self._idb_bytes_written = 0
         self._idb_storage_ref = None
@@ -661,6 +663,9 @@ class BrowserManager(threading.Thread):
         if storage is not self._idb_storage_ref:
             self._idb_storage_ref = storage
             self._idb_bytes_written = 0
+        if storage is not self._cache_storage_storage_ref:
+            self._cache_storage_storage_ref = storage
+            self._cache_storage_bytes_written = 0
         if storage is not self._ss_storage_ref:
             self._ss_storage_ref = storage
             self._ss_counter = 0
@@ -2487,8 +2492,25 @@ class BrowserManager(threading.Thread):
             return
         if not self.running or not self.recorder.can_admit_new():
             return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None and storage is not self._cache_storage_storage_ref:
+            self._cache_storage_storage_ref = storage
+            self._cache_storage_bytes_written = 0
+        capture_bodies = bool(getattr(self.cfg, "enable_cache_storage_bodies", True))
+        max_entry = int(getattr(self.cfg, "max_cache_storage_body_size", 2 * 1024 * 1024))
+        max_total = int(getattr(self.cfg, "max_cache_storage_bytes", 25 * 1024 * 1024))
+        remaining_total = max(0, max_total - self._cache_storage_bytes_written)
         try:
-            snap = page.evaluate(CACHE_STORAGE_SNAPSHOT_JS, {"maxCaches": 50, "maxEntriesPerCache": 500})
+            snap = page.evaluate(
+                CACHE_STORAGE_SNAPSHOT_JS,
+                {
+                    "maxCaches": 50,
+                    "maxEntriesPerCache": 500,
+                    "captureBodies": capture_bodies,
+                    "maxBodyBytes": max_entry,
+                    "remainingTotalBytes": remaining_total,
+                },
+            )
         except Exception as exc:
             logger.debug("cache_storage snapshot failed for %s: %s", page_id, exc)
             return
@@ -2500,6 +2522,18 @@ class BrowserManager(threading.Thread):
         with self.recorder.lock:
             self._cache_storage_counter += 1
             eid = f"cs-{self._cache_storage_counter:06d}"
+
+        clean_entries = []
+        pending_bodies = []
+        for idx, raw_entry in enumerate(snap["entries"]):
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = dict(raw_entry)
+            b64_data = entry.pop("body_b64", None)
+            clean_entries.append(entry)
+            if capture_bodies and not entry.get("opaque"):
+                pending_bodies.append((idx, entry, b64_data))
+
         record = {
             "snapshot_id": eid,
             "page_id": page_id,
@@ -2507,11 +2541,101 @@ class BrowserManager(threading.Thread):
             "reason": reason,
             "timestamp": datetime.datetime.now().isoformat(),
             "cache_count": snap.get("cache_count", 0),
-            "entry_count": len(snap["entries"]),
-            "entries": snap["entries"],
+            "entry_count": len(clean_entries),
+            "entries": clean_entries,
             "truncated": bool(snap.get("truncated", False)),
         }
+        # Emit summary row FIRST so existing consumers see cs_rows[0]["entries"][0].
         self._submit_stream_event("cache_storage", "cache_storage.jsonl", record, required=False)
+
+        if not capture_bodies:
+            return
+
+        origin = snap.get("origin", "")
+        for idx, entry, b64_data in pending_bodies:
+            url = entry.get("url") or ""
+            headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
+            content_type = ""
+            for hk, hv in headers.items():
+                if isinstance(hk, str) and hk.lower() == "content-type":
+                    content_type = str(hv or "")
+                    break
+            entry_truncated = bool(entry.get("body_truncated", False))
+            trunc_reason = entry.get("truncation_reason")
+            body_status = entry.get("body_status")
+            entry_size = entry.get("body_size")
+            if not isinstance(entry_size, int):
+                entry_size = entry.get("content_length") if isinstance(entry.get("content_length"), int) else 0
+
+            body_rec = {
+                "kind": "body",
+                "snapshot_id": eid,
+                "page_id": page_id,
+                "origin": origin,
+                "cache_name": entry.get("cache_name", ""),
+                "url": url,
+                "method": entry.get("method", "GET"),
+                "status": entry.get("status"),
+                "content_type": content_type,
+                "size": entry_size,
+                "opaque": False,
+                "truncated": False,
+                "truncation_reason": None,
+                "body_path": None,
+            }
+
+            if entry_truncated or (not b64_data and (trunc_reason or body_status == "READ_ERROR")):
+                body_rec["truncated"] = entry_truncated
+                body_rec["truncation_reason"] = trunc_reason
+                self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
+                continue
+
+            if not b64_data:
+                continue
+
+            if not isinstance(b64_data, str):
+                logger.debug("Non-string cache_storage body_b64 for %s (%s)", page_id, url)
+                continue
+
+            try:
+                raw_bytes = base64.b64decode(b64_data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                logger.debug("Invalid base64 cache_storage body for %s (%s): %s", page_id, url, exc)
+                continue
+
+            body_len = len(raw_bytes)
+            body_rec["size"] = body_len
+            if body_len > max_entry:
+                body_rec["truncated"] = True
+                body_rec["truncation_reason"] = "max_cache_storage_body_size"
+                self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
+                continue
+
+            if (self._cache_storage_bytes_written + body_len) > max_total:
+                body_rec["truncated"] = True
+                body_rec["truncation_reason"] = "max_cache_storage_bytes"
+                self._submit_stream_event("cache_storage", "cache_storage.jsonl", body_rec, required=False)
+                continue
+
+            self._cache_storage_bytes_written += body_len
+            ext = _sanitize_extension(determine_extension(url, content_type, "")) or ".bin"
+            artifact_name = f"{eid}_{idx:04d}{ext}"
+            self.recorder.submit_storage_task(
+                WriteTask(
+                    kind="stream_artifact",
+                    payload=(
+                        "cache_storage",
+                        "cache_storage_bodies",
+                        artifact_name,
+                        raw_bytes,
+                        "cache_storage.jsonl",
+                        body_rec,
+                        "body_path",
+                    ),
+                    estimated_bytes=body_len + 256,
+                    required=False,
+                )
+            )
 
     def _capture_screenshot(self, page, page_id: str, reason: str) -> None:
         if not self.running or not self.recorder.can_admit_new():
