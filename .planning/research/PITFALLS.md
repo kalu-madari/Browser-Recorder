@@ -1,324 +1,413 @@
-# Domain Pitfalls: Browser Recorder Remediation
+# Pitfalls Research: Browser Recorder v4.0
 
-**Domain:** Playwright Sync API + CDP dual-source recording, concurrent session storage, strict offline replay, and Windows filesystem/GUI remediation  
-**Researched:** 2026-12-22  
-**Environment Verified:** Windows (`win32`), Python `3.12.10`, Playwright `1.65.2` (note: `BrowserContext.route_web_socket` and `Page.route_web_socket` verified present; `Download.path() -> pathlib.Path`, `Download.save_as(path) -> None`)  
-**Scope Note:** Focused exclusively on Browser Recorder (`browser_manager.py`, `network_recorder.py`, `storage.py`, `resource_classifier.py`, `gui.py`, `record_cli.py`, `replay/`, root tests). `gemini_code/` / `gcode` / `pyproject.toml` / `tests/` are strictly out of scope.
+**Domain:** Local Web UI (stdlib HTTP/SSE), Flattened CDP Worker/Service Worker Capture, `extraInfo`/Provenance, Cache Storage/IndexedDB/CSSOM/Web Vitals, and Extended Deduplication (Windows Python 3.12 + Playwright 1.65.2)
+**Researched:** 2026-12-25
+**Confidence:** HIGH (grounded directly in installed Playwright `1.65.2` `coreBundle.js`, repository source files, existing test suites, and CDP specification)
 
 ---
 
 ## Critical Pitfalls
 
-Mistakes that cause crashes, silent data loss, security bypasses, or false `PASS` verdicts during remediation.
+### Pitfall 1: Playwright `1.65.2` `CDPSession` Silently Drops Flattened Worker/Service Worker Events
 
-### Pitfall 1: Playwright Sync API Greenlet / Thread Affinity Violations (`R6`, `S8`, `S2`)
+**What goes wrong:**
+Enabling `Network.enable` / `Runtime.enable` on a worker or Service Worker via `page` `CDPSession` + `Target.setAutoAttach({"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})` **cannot receive worker CDP events or send commands to worker `sessionId`s** in Playwright Python `1.65.2`.
 
-- **Confidence:** HIGH (verified against Playwright architecture and `browser_manager.py` threading model)
-- **What goes wrong:** Moving `response.body()`, `download.path()`, `download.save_as()`, `context.cookies()`, `page.close()`, or `recorder.stop_recording()` flush logic onto a background worker thread or the Tkinter main thread triggers `greenlet.error: cannot switch to a different thread` or deadlocks the Playwright event loop.
-- **Why it happens:** Playwright's Sync API wraps an internal asyncio event loop using thread-local `greenlet` fibers. Every Playwright object (`Browser`, `BrowserContext`, `Page`, `Request`, `Response`, `Download`, `CDPSession`) belongs exclusively to the thread that called `sync_playwright().start()` (`BrowserManager.run()` in `browser_manager.py:445-534`). Calling **any** Playwright method from another thread—even a "read-only" getter like `response.body()`, `request.post_data_buffer`, or `response.headers`—switches greenlets across OS threads and crashes or corrupts state.
-- **Codebase specifics:**
-  - `gui.py:209-214`: `AppGUI.stop_recording()` invokes `self.recorder.stop_recording()` directly on the **Tkinter UI thread**, blocking the UI for up to 5 seconds (`network_recorder.py:288`) and racing with `BrowserManager.run()`'s `finally:` block (`browser_manager.py:514-534`), which collects `self.context.cookies()` into `storage.final_cookies`.
-  - `gui.py:217-225`: `AppGUI.new_session()` joins the old `BrowserManager` thread for only `3s` even though `stop_recording()` can wait `5s`, allowing two browser threads to overlap on the same `user_data_dir` or Chrome CDP port.
-  - `network_recorder.py:631`: `response.body()` runs on the Playwright callback thread alongside `self.storage.save_resource()` (SHA-256 hashing + disk write).
-- **Consequences:** Random `greenlet.error` crashes under load, frozen Tkinter window on Stop, empty `"context_cookies": []` in `session.json`, or corrupted Chromium profile locks during `new_session()`.
-- **Prevention:**
-  1. **Strict thread-ownership boundary:** Only `BrowserManager.run()` may invoke Playwright APIs (`response.body()`, `request.post_data_buffer`, `download.save_as()`, `context.cookies()`, `cdp.send(...)`).
-  2. **Split "read bytes" from "persist bytes" (`R6`, `S2`):** Read `body` bytes (or stream to a temp file via bounded CDP chunks) on the Playwright thread *outside* `self.recorder.lock`, then hand an immutable Python payload (`bytes` or temp-file path + metadata dict—**never** the `Response`/`Request` object) to a bounded persistence worker queue (`queue.Queue(maxsize=...)`).
-  3. **Make `Stop` asynchronous via command queue + state machine (`R1`, `S8`):** When the user clicks Stop in Tkinter, **do not** block the UI thread or call `storage.finalize()` directly from `gui.py`. Enqueue a `STOP_RECORDING` command / transition `IDLE -> RECORDING -> DRAINING`, let `BrowserManager.run()` drain in-flight body reads and optionally capture `context.cookies()` on the Playwright thread, wait for the persistence worker to flush, **then** finalize storage once and post a `STOPPED` event back to the Tkinter queue.
-  4. **Never pass Playwright objects to `StorageManager` or worker queues.** Extract plain dataclasses/primitives first.
-  5. **Gate `new_session()` on confirmed completion** (not a shorter timeout than drain). Disable the Launch/New Session button until `BrowserManager` actually exits or signals `CLOSED`.
-- **Detection / Warning signs:**
-  - `greenlet.error: cannot switch to a different thread`
-  - `tkinter` "Not Responding" during Stop
-  - `session.json` containing `"context_cookies": []` when Stop is clicked before closing Chrome
-  - Two concurrent `BrowserManager` instances touching `user_data/`
+**Why it happens (verified in installed Playwright `1.65.2`):**
+1. Python's `CDPSession.send` signature is strictly:
+   `(self, method: str, params: Optional[Dict] = None, *, timeout: ... = None) -> Dict`
+   — there is **no `session_id` parameter** (passing `session_id=...` raises `TypeError`).
+2. In Playwright's driver (`driver/package/lib/coreBundle.js`), `CDPSessionDispatcher.send` forwards only `{ method, params }` without `sessionId`, and `CDPSessionDispatcher` event emission strips `sessionId`, forwarding only `{ method, params }`.
+3. `CRSession.send` hardcodes `this._connection._rawSend(this._sessionId, method, params)` — scoped strictly to the page's own `_sessionId`.
+4. `CRConnection._onMessage` dispatches strictly via `this._sessions.get(message.sessionId || "")`. Because Playwright's user-facing `CDPSession` exposes no `createChildSession(sessionId)` API, any worker event arriving with the child `worker_session_id` is **silently dropped** on the user's `CDPSession`.
+5. `browser_manager.py:2143` currently calls `Target.setAutoAttach` with `flatten: True` on the page `CDPSession`, which only surfaces `Target.attachedToTarget` / `Target.detachedFromTarget` lifecycle metadata on the parent session — it does **not** let you send `Network.enable` to the worker!
 
----
+**How to avoid:**
+- **Do NOT** assume online snippets showing `client.send("Network.enable", {}, session_id=session_id)` work in Playwright Python — they do not.
+- Choose one of two honest designs before writing code:
+  1. **Preferred for real worker/SW `Network` + `Runtime` capture:** Route worker/SW attachment through a direct browser-level CDP WebSocket client (mirroring `pure_cdp_client.py`, which already handles top-level `sessionId` multiplexing!). **Dependency constraint:** `test_phase5_repo_gates.py:72` locks `requirements.lock` to `playwright==1.65.2` and `greenlet==3.5.6`, and `websockets==15.0.1` is dev-only in `requirements-dev.txt`. Either build a tiny stdlib RFC-6455 WebSocket client for loopback CDP (zero new deps) OR explicitly update the repo gate decision to move `websockets` to runtime.
+  2. **Playwright-only fallback:** Honestly scope worker network/console capture to Playwright's `page.on("worker")` / `context.service_workers` (`Worker.evaluate` / `worker.on("console")` if available) and keep `capabilities["workers"]` truthfully labeled (e.g., `"lifecycle_only"` vs `"cdp_network_runtime"`) instead of claiming CDP worker network capture works.
+- Note on `main_chrome_cdp`: **Never** send `Runtime.enable` or `Log.enable` in `main_chrome_cdp` mode (enforced by `test_pure_cdp_mode.py:27`). Gate any worker `Runtime.enable` strictly behind `browser_mode != "main_chrome_cdp"`.
 
-### Pitfall 2: CDP `Network.getResponseBody` / `response.body()` Eviction, Streaming, and `DRAINING` / `page.close()` Races (`R1`, `R3`, `R4`, `R11`)
+**Warning signs:**
+- `Target.attachedToTarget` logs worker URLs, yet zero worker `Network.requestWillBeSent` events ever arrive.
+- `TypeError: CDPSession.send() got an unexpected keyword argument 'session_id'`.
+- Attempting `Target.sendMessageToTarget` with `flatten: True` throws a CDP protocol error (`"Message routing requires a non-flattened session"`).
 
-- **Confidence:** HIGH (codebase verified + MEDIUM for Chromium cache eviction details via web search)
-- **What goes wrong:** Attempting to read response bodies during `handle_request_finished`, `DRAINING`, or after `page.close()` / navigation frequently fails with `No resource with given identifier found`, `No data found for resource with given identifier`, or silently produces `"Body unavailable"` on valid empty responses.
-- **Why it happens:**
-  1. **Chromium evicts response bodies aggressively:** On navigation, redirect, tab reload, or `page.close()`, Chromium frees network buffers immediately. Waiting until `DRAINING` or `stop_recording()` to fetch `response.body()` for earlier requests guarantees high miss rates.
-  2. **Streaming / SSE (`text/event-stream`) and chunked responses:** Chromium does not buffer a monolithic body for ongoing streams; `Network.getResponseBody` / `response.body()` fails or hangs on open streams.
-  3. **Path-2 correlation skips body read (`R3`):** In `network_recorder.py:669-790`, when `handle_response` fails to match the fingerprint (e.g., Playwright `response` fired before CDP `responseReceived`), `handle_response` returns early at line `626` **without reading `response.body()`**. Later, `handle_request_finished` correlates on Path 2 (`CDP_CORRELATED`), and line `787` explicitly checks `if txn.correlation_state == "PLAYWRIGHT_ONLY"`, **skipping body retrieval for every Path-2 correlated transaction**.
-  4. **Empty body conflated with failed body read (`R4`):** In `network_recorder.py:632, 792, 804`, `if body:` treats `b""` (a valid `200 OK` empty body, `HEAD` response, or `204`/`304`) identically to an exception, causing line `804-810` to stamp `txn.error = "Body unavailable"`. Note also: `HEAD` responses (`method == "HEAD"`) are missing from the status exclusion tuple at line `808`.
-  5. **Late callback writes during `DRAINING` / `SEALED` (`R1`):** `handle_response`, `handle_request_finished`, `handle_request_failed`, `attach_cdp_response`, and `attach_cdp_loading_finished` lack `if not self.recording:` / state-machine gating (`network_recorder.py:430-484, 551-971`). Conversely, blindly dropping *all* callbacks the instant `Stop` is clicked breaks in-flight transactions that started during `RECORDING`!
-- **Consequences:** Missing bodies on Path-2 transactions, false `"Body unavailable"` errors on empty `200`/`HEAD` responses, post-`SEALED` writes into a finalized `manifest.jsonl`, or deadlocks waiting for streaming responses during `DRAINING`.
-- **Prevention:**
-  1. **Model `DRAINING` accurately (`R1`):**
-     - `RECORDING`: accept new requests AND complete in-flight requests.
-     - `DRAINING`: **reject new requests** (`requestWillBeSent`, Playwright `request`, new DOM/interaction/mutation/download events), **still accept completion/body events** *only* for request IDs already admitted while `RECORDING`. Never blindly gate `handle_response` / `handle_request_finished` with `if not self.recording: return` if you want in-flight draining to succeed—gate by `(state == RECORDING) or (state == DRAINING and is_tracked_inflight(id))`.
-     - `SEALED`: reject everything; zero writes to manifest/storage.
-  2. **Unified response-body finalization helper (`R3`):** Call a single helper for *any* completed transaction that has a response (`status` present), expects a body (not `HEAD`, `204`, `304`, or redirect without body), and has `txn.resource is None`—covering Path 1, Path 2, Path 3, and delayed CDP-only reconciliation (`R11`).
-  3. **Track `body_fetch_status` independently of `len(body)` (`R4`):** Distinguish `FETCHED_BYTES` (`len > 0`), `FETCHED_EMPTY` (`body == b""`, valid, NOT an error), `SKIPPED_BY_POLICY` (config/HEAD/redirect/size-limit), `EVICTED_OR_UNAVAILABLE` (Playwright/CDP error), and `STREAMING_TRUNCATED`. Only set `txn.error = "Body unavailable"` on actual fetch failure when a body was expected.
-  4. **Never stall `DRAINING` indefinitely on streams or closed pages:** Enforce a hard monotonic deadline on `DRAINING` (and keep it coordinated with `BrowserManager` shutdown). On `page.close()`, immediately mark only that page's in-flight entries terminal (`INCOMPLETE (Page Closed)`) and drop body-read attempts for the closed page instead of calling `response.body()`.
-  5. **Keep size limits pre-RAM (`S2`):** Prefer `Content-Length` preflight rejection / CDP `Network.dataReceived` incremental streaming to a temp file (or explicit truncation marker) rather than calling `response.body()` unconditionally on a 500 MB download. Note: CDP `Network.getResponseBody` returns the entire body as a single base64 JSON string in memory—if you use it as fallback for CDP-only records (`R11`), check `encodedDataLength` / `Content-Length` first.
-- **Detection / Warning signs:**
-  - `CDP_CORRELATED` transactions having `resource: null` and `error: "Body unavailable"` when the same URL succeeded on Path 1
-  - Valid `200 OK` with `Content-Length: 0` or `HEAD` requests showing `error: "Body unavailable"`
-  - `DRAINING` always waiting the full timeout (5s) when an SSE/long-poll endpoint is open
-  - New lines appearing in `manifest.jsonl` after `SESSION SUMMARY`
+**Phase to address:**
+Worker & Service Worker CDP Capture phase (spike/verify transport before planning implementation).
 
 ---
 
-### Pitfall 3: Ambiguous Fingerprint Collisions & Duplicate Failure Handling Without Speculative Merging (`R2`, `R5`)
+### Pitfall 2: `Target.setAutoAttach` Recursion, `waitForDebuggerOnStart` Deadlocks, and Duplicate SW Events
 
-- **Confidence:** HIGH (directly verified in `network_recorder.py:575-577, 685-687, 855-857` and `replay/matcher.py:250-311`)
-- **What goes wrong:**
-  1. When two concurrent requests produce the exact same timing fingerprint (common on `127.0.0.1`, cached responses, or coalesced HTTP/2 streams), `self.cdp_timing_fps[fp].pop(0)` pops the first CDP record **without even checking URL, method, or page_id**. This silently cross-contaminates headers, `post_data`, cookies, and response bodies between unrelated requests.
-  2. Conversely, if a fix over-corrects by merging duplicate CDP + Playwright failures heuristically (by URL + method alone), two *distinct* failing requests to the same endpoint (e.g., two parallel `fetch('/api/poll')` calls that both abort) collapse into one failure, causing Strict Replay to fail with `UnexpectedRequest` on the second call.
-- **Why it happens:**
-  - `network_recorder.py` stores `cdp_timing_fps[fp]` as a bare list of `request_id` strings and uses FIFO `.pop(0)` in all three handlers (`handle_response:577`, `handle_request_finished:687`, `handle_request_failed:857`).
-  - Failed requests rarely have usable server-side timing fingerprints (no `Network.responseReceived` fired), so CDP emits `CDP_ONLY_FAILED` (`attach_cdp_loading_finished:436-463`) while Playwright emits `PLAYWRIGHT_ONLY_FAILED` (`handle_request_failed:900-934`). Both end up as separate failure records in `manifest.jsonl` for one physical browser failure!
-  - `replay/matcher.py` consumes *one* failure record per aborted route (`_try_match_failure`), leaving the duplicate failure dangling in `self._pool`, which then breaks strict "zero pending required transactions" (`P1`).
-- **Consequences:** Cross-wired request/response data in recordings (silent truthfulness bug), or false `FAIL` / false `PASS` in Strict Replay when duplicate failure pairs exist.
-- **Prevention:**
-  1. **Check bucket cardinality and identity before popping (`R2`):**
-     - First filter candidate `cdp_rec` entries by **hard invariants**: exact `url`, `method` (uppercased), and `page_id` (and `frame_id` if already mapped).
-     - If **0** candidates match: leave both sides uncorrelated (do NOT pop an unrelated entry out of the bucket!).
-     - If **1** candidate matches: correlate cleanly.
-     - If **>1** candidates match with identical `(fp, url, method, page_id)`: **refuse to correlate** via `pop(0)`. Mark the group/records with `correlation_state = "AMBIGUOUS_COLLISION"` (preserving a `collision_group_id` linking the ambiguous candidates), keep both sides' raw facts truthful without speculative merging, and record the collision count.
-  2. **Do not speculatively merge duplicate failures (`R5`):**
-     - Keep both the CDP failure record and the Playwright failure record persisted for forensic truthfulness, **or** mark duplicate failure pairs explicitly with a shared `failure_group_id` + `failure_role` (only when provenance matches: same `page_id`, `url`, `method`, overlapping request/completion window, and no contradicting timing/IDs; otherwise mark `AMBIGUOUS_FAILURE_LINK`).
-     - In `replay/matcher.py`, consume **at most one physical failure group** per intercepted failing request (marking sibling records in the same `failure_group_id` as satisfied/superseded, **never** collapsing unrelated distinct failures that lack a shared `failure_group_id`).
-  3. **Avoid mutating `self.cdp_timing_fps[fp]` destructively during failed lookups.** If a Playwright request arrives before its matching candidate or collides with another, deleting the wrong `cdp_id` from `cdp_timing_fps[fp]` strands the true owner as a `CDP-only` orphan.
-  4. **Never drop `id()` fallback prematurely without handling missing `_guid` cleanly:** Log/raise explicitly or generate a stable per-object `WeakKeyDictionary` UUID token instead of `str(id(obj))` (Python reuses `id()` immediately after GC).
-- **Detection / Warning signs:**
-  - `manifest.jsonl` containing a `GET /a` transaction whose `request_headers` or `post_data` belong to `POST /b`
-  - `counters["fingerprint_collisions"] > 0`
-  - Replay ending with leftover `CDP_ONLY_FAILED` entries matching the exact URL/method of an already-aborted `PLAYWRIGHT_ONLY_FAILED` entry
+**What goes wrong:**
+1. Setting `waitForDebuggerOnStart: True` without immediately sending `Runtime.runIfWaitingForDebugger` on the **exact child `sessionId`** (including error paths!) permanently freezes Service Workers, Dedicated Workers, and page navigations waiting for them.
+2. Sending `Target.setAutoAttach` on *every* page `CDPSession` (which `browser_manager.py:2143` does per tab) causes **duplicate** `Target.attachedToTarget` events for browser-level Service Workers and Shared Workers across tabs.
+3. Re-calling `Target.setAutoAttach` recursively on attached sub-targets without deduplicating by `targetId` / `sessionId` creates attachment loops or event storms (every worker event emitted N times, once per attached tab).
+4. In `isolated` vs `main_chrome`, Service Workers that were **already running** before attach will not fire `Target.attachedToTarget` on `setAutoAttach` alone unless discovered via `Target.getTargets()` (or `autoAttach` on a browser-level session).
 
----
+**Why it happens:**
+Service Workers and Shared Workers are profile/context-scoped in Chromium, not page-scoped. Meanwhile, `main_chrome` attaches to a user's live browser where pre-existing Service Workers (e.g., extensions, pinned tabs, Gmail) are already running.
 
-### Pitfall 4: `download.path()` Blocking & Temp-File Deletion Lifecycle on Windows (`R8`)
+**How to avoid:**
+- Prefer `waitForDebuggerOnStart: False` unless early bootstrap request interception is explicitly required; if `True` is ever used, wrap the child-session setup in `try ... finally` that **always** calls `Runtime.runIfWaitingForDebugger` on that `sessionId` even if `Network.enable` fails, and enforces a short timeout so a dropped handler can never wedge a worker.
+- Deduplicate worker attachments by `targetId` (not just `sessionId`, which rotates on re-attach) in a recorder-level registry shared across pages.
+- Skip `chrome-extension://` Service Workers when not desired (or tag `target_origin`/`is_extension` cleanly without flooding `workers.jsonl` in `main_chrome`).
+- Always track `session_id` ownership so `Target.detachedFromTarget` cleans up both `_attached_worker_sessions` and any pending worker `PendingCDPRecord`s (preventing unbounded memory leaks).
+- Never mutate `pure_cdp_client.py` to emit `Runtime.enable` on workers.
 
-- **Confidence:** HIGH (verified against installed Playwright `1.65.2` signatures, `browser_manager.py:847-885`, and Playwright docs)
-- **What goes wrong:** Implementing `R8` naively causes one of three failures:
-  1. Calling `download.path()` on the `BrowserManager.run()` event thread **blocks the thread** until the entire download completes (potentially minutes for a large file), stalling `_drain_commands()`, CDP event processing, and Stop handling.
-  2. Calling `download.path()` or `download.save_as()` on a background thread crashes with `greenlet.error: cannot switch to a different thread`.
-  3. Saving only the string returned by `download.path()` (without copying the file before `context.close()`) leaves a **dangling path**: Playwright **deletes all temporary download files when the browser context closes**. On Windows, antivirus scanning or open file handles can also trigger `PermissionError` (`WinError 32: The process cannot access the file because it is being used by another process`) during concurrent copy/hash.
-- **Why it happens:**
-  - `browser_manager.py:878-884` already noted the blocking/greenlet issue and fell back to `record.success = True; record.path = "UNSAVED_METADATA_ONLY"`—which lies about success.
-  - Playwright's Sync API `Download.path()` and `Download.save_as(target)` both block the calling greenlet until Chromium finishes writing the download to disk.
-  - `Download.suggested_filename` is **untrusted server-supplied input** (`Content-Disposition`): it can contain `../`, drive letters, colons, trailing dots, or Windows reserved names (`CON`, `NUL`, `COM1.pdf`).
-- **Consequences:** Frozen recording loop during large downloads, missing downloaded files after browser exit, fake `success=True`, Windows `WinError 32` copy failures, or path traversal via malicious `suggested_filename`.
-- **Prevention:**
-  1. **Never use `suggested_filename` directly as the disk filename.** Store downloads under a safe synthetic filename in `downloads/` (e.g., `f"{dl_id}{safe_ext}"` using `resource_classifier` / whitelist sanitizer), while preserving the raw `suggested_filename` strictly as metadata in `downloads.jsonl`.
-  2. **Copy with `download.save_as(dest_path)` (or stream-copy from `download.path()` before context close), then verify size + SHA-256.** Note that `download.save_as()` does **not** return a SHA-256; hash the saved file in chunks (`64 KB` buffer, not `read()` all into RAM!) on the persistence worker thread after `save_as()` returns.
-  3. **Respect `download.failure()` and `IDLE/DRAINING/SEALED`:**
-     - Check `download.failure()` (Playwright returns a string error reason if canceled/failed, `None` if succeeded). Only set `success = True` when the file exists on disk, `failure() is None`, size <= policy limit (if enforced), and SHA-256 is computed.
-     - Enforce `R1` capture boundary: ignore downloads initiated outside `RECORDING` (in `IDLE`/`DRAINING`/`SEALED`).
-  4. **Guard `context.close()` / `main_chrome` behavior:**
-     - Wait/account for in-flight downloads during `DRAINING` with an explicit timeout; if timed out, cancel or mark `success = False`, `error = "INCOMPLETE (Download did not finish before stop/close)"` rather than hanging indefinitely or reporting `success = True`.
-     - **Important `main_chrome` caveat:** In `main_chrome` (`connect_over_cdp`), `BrowserManager` does not own the user's Chrome context lifecycle—verify `accept_downloads` behavior and never close the user's context prematurely.
-  5. **Windows file-lock / path-length resilience:** Use `pathlib.Path`, handle `PermissionError`/`OSError` explicitly, record `success = False` with error detail (never swallow silently), and avoid exceeding `MAX_PATH` (keep `downloads/<dl_id>.<ext>` short).
-- **Detection / Warning signs:**
-  - `downloads.jsonl` showing `success: true` with `path: "UNSAVED_METADATA_ONLY"` or a path inside `%LOCALAPPDATA%\Temp\playwright-artifacts-*` that disappears after exit
-  - Entire recording freezing (no new network records) while a large download runs
-  - `WinError 32` when hashing immediately after Chromium completes writing
+**Warning signs:**
+- Sites using Service Workers hang indefinitely on reload or offline fetch.
+- `workers.jsonl` contains duplicate `attached` entries for the same `targetId` across `page-001` and `page-002`.
+- Memory grows linearly during long sessions with short-lived dedicated workers.
+
+**Phase to address:**
+Worker & Service Worker CDP Capture phase.
 
 ---
 
-### Pitfall 5: Windows Path Traversal & Filename Hazards (`S6`, `S9`, `R8`)
+### Pitfall 3: `extraInfo` Correlation Races and Redirect Chains Sharing `requestId`
 
-- **Confidence:** HIGH (verified against `replay/loader.py:242-244`, `resource_classifier.py:55-60`, `storage.py:106`, and Python `win32` path semantics)
-- **What goes wrong:** Naive containment checks like `target.startswith(capture_dir)`, `os.path.abspath(...)`, or raw `Path.is_relative_to(...)` without resolving symlinks/junctions are bypassable on Windows, and unvalidated extensions/IDs can write arbitrary files, NTFS Alternate Data Streams, or illegal device paths.
-- **Why it happens (Windows-specific edge cases):**
-  1. **Sibling prefix bypass:** `target.startswith("C:\\cap\\s1")` matches `"C:\\cap\\s10\\secret"`.
-  2. **Drive-relative paths (`C:foo`):** On Windows, `C:..\secret` is relative to the *per-drive CWD* (not `C:\`). Calling `os.path.join(capture_dir, "C:foo")` discards `capture_dir` on Windows!
-  3. **Absolute paths & rooted paths (`\Windows\win.ini`, `C:\...`, `\\server\share\...`, `\\?\C:\...`):** `os.path.join(base, "/etc/passwd")` or `os.path.join(base, "C:\\foo")` silently discards `base` and returns the attacker's path!
-  4. **Mixed slashes & encoded separators:** Untrusted `relative_path` values like `..\\..\\secret` or `resources/../../secret` or `resources\..\dom\x`.
-  5. **Symlinks & NTFS Junctions (`mklink /J`):** `os.path.abspath()` and lexical `Path.is_relative_to()` / `os.path.commonpath()` **do not resolve symlinks or NTFS junctions**. A junction inside `capture_dir/resources` pointing to `C:\Users\victim\.ssh` passes lexical checks completely.
-  6. **Cross-drive `ValueError`:** Both `os.path.commonpath([p1, p2])` and `Path(p1).relative_to(p2)` raise `ValueError` when paths are on different drives (`C:` vs `D:`) or mixing UNC and local drive paths. Uncaught `ValueError` crashes the loader instead of raising a structured `CorruptCapture` / security error.
-  7. **Case-insensitivity & trailing dot/space:** Windows treats `C:\Capture` and `c:\capture` as identical, silently strips trailing `.` and ` ` from filenames, reserves `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9` (even with extensions like `NUL.txt`), and treats `:` as NTFS Alternate Data Stream syntax (`file.bin:evil`).
-  8. **Extended-length prefix mismatch (`\\?\`):** `os.path.realpath()` or `Path.resolve()` may preserve or normalize `\\?\` inconsistently with un-prefixed paths, causing false rejections or bypasses if not normalized consistently.
-  9. **Codebase bugs:**
-     - `replay/loader.py:242-244`: `resolve_path()` does `return os.path.join(self.capture_dir, relative_path)` with **zero** checks.
-     - `resource_classifier.py:55-60`: checks `1 < len(ext) <= 10 and ext.startswith(".")` and splits `?`/`#`, but allows characters like `\`, `/`, `:`, `;`, `*`, `?`, `"`, `<`, `>`, `|`, control chars, whitespace, and trailing dots! Note also `mimetypes.guess_extension(mime)` on Windows reads the **Windows Registry** (`HKCR`), which can return unexpected/malformed or non-standard extensions (e.g., `.obj`, `.txt` quirks, or uppercase).
-     - `storage.py:106`: `filename = f"{req_id}_request.bin"` inserts `req_id` directly with no sanitization (`pw_id` could contain unexpected chars if `_guid` changes or in adversarial tests).
-     - `storage.py:139-141`: `os.path.join(self.dom_dir, record.page_id, record.frame_id)` trusts `page_id`/`frame_id` directly as directory names.
-- **Consequences:** Arbitrary local file read during replay (`S6`), host files leaked to replay browser, crash/write failure on Windows during recording (`S9`), or path-escape writes during capture.
-- **Prevention:**
-  1. **Containment check in `RecordingLoader.resolve_path()` (`S6`):**
-     - Reject empty strings, NUL bytes (`\x00`), drive letters/colons (`ntpath.splitdrive(p)[0] != ""`), leading `/` or `\`, and `..` path components before joining (also reject raw backslashes if manifest spec mandates forward slashes, or normalize `\` -> `/` strictly and re-check).
-     - Resolve **both** root and target using `os.path.realpath()` / `Path.resolve(strict=False)` (on Python 3.12, `Path.resolve()` resolves Windows symlinks and NTFS junctions!).
-     - Catch `(ValueError, OSError, RuntimeError)` (cross-drive, UNC mismatch, symlink loops) and convert to a typed fatal error (`PathTraversalError` / `CorruptRecording`).
-     - Verify containment using `target_real.is_relative_to(base_real)` **and** reject `target_real == base_real` when expecting a file inside the capture root. Prefer `Path.resolve().is_relative_to()` over raw string `os.path.commonpath()` because `pathlib` handles Windows case-folding and avoids mixed-case mismatches.
-     - Note: Check `os.path.islink()` / `stat.FILE_ATTRIBUTE_REPARSE_POINT`? `Path.resolve()` follows junctions to their real target, so containment catches the escape automatically; if you also want to disallow symlinks/junctions altogether inside captures, check `not p.is_symlink()` and Windows reparse attribute along parent components.
-  2. **Strict extension allowlist in `resource_classifier.py` (`S9`):**
-     - Apply regex `re.fullmatch(r"\.[a-z0-9]{1,9}", ext)` (lowercased) to **both** URL-derived extensions **and** `mimetypes.guess_extension(mime)` output (don't trust the Windows registry blindly!).
-     - Fallback to `.bin` (or MIME-map fallback) whenever validation fails.
-     - Normalize `req_id`, `ws_id`, `page_id`, `frame_id` in `storage.py` to `[A-Za-z0-9._-]+` (reject `.` / `..`, prefix or hash reserved Windows names `CON`/`NUL`/`PRN`/`AUX`/`COM1-9`/`LPT1-9`, strip trailing dots/spaces).
-- **Detection / Warning signs:**
-  - `resolve_path("../../Windows/win.ini")` or `resolve_path("C:\\Windows\\win.ini")` or `resolve_path("C:secret.txt")` returning a path outside `capture_dir`
-  - `ValueError: Paths don't have the same drive` during replay
-  - `OSError: [Errno 22] Invalid argument` saving resources on Windows due to `:`, `*`, or reserved device names
+**What goes wrong:**
+Attaching CDP `Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo` naively by `self.pending_cdp.get(request_id)` corrupts headers/cookies on redirects and silently drops wire headers whenever `ExtraInfo` arrives before `requestWillBeSent` or after `loadingFinished` / `responseReceived`.
+
+**Why it happens:**
+- **No ordering guarantee in CDP:** `requestWillBeSentExtraInfo` can arrive **before or after** `requestWillBeSent`; `responseReceivedExtraInfo` can arrive **before or after** `responseReceived` (and even after `loadingFinished` or `request_failed` for cached/fast localhost responses!).
+- **Redirect `requestId` reuse:** On 301/302/303/307/308 redirects, Chromium reuses the **exact same `requestId`** for every hop! Look at `network_recorder.py:1079`:
+  ```python
+  self.pending_cdp[request_id] = record
+  ```
+  `network_recorder.py` currently **overwrites** `self.pending_cdp[request_id]` on a redirect hop without tracking hops! If `responseReceivedExtraInfo` for hop 1 arrives *after* `requestWillBeSent(redirectResponse=...)` for hop 2, a flat `pending_cdp[request_id]` map attaches hop 1's `Set-Cookie` / `Location` wire headers to hop 2!
+- **Missing `ExtraInfo` on non-network legs:** Internal redirects, `data:` URLs, certain memory/disk-cache hits, and aborted requests never emit `*ExtraInfo`. On redirects, `requestWillBeSent.redirectHasExtraInfo` indicates whether the redirected leg had extra info.
+
+**How to avoid:**
+- Model per-`requestId` CDP state as a **bounded list/queue of hops** (or key by `(request_id, hop_index)`), advancing `hop_index` whenever `requestWillBeSent` includes `redirectResponse`.
+- Buffer orphaned `*ExtraInfo` payloads in a small bounded dict keyed by `(request_id, hop_index)` (with TTL / size cap and explicit cleanup on `seal_and_flush()` and `prepare_next_session()`!) so early-arriving `ExtraInfo` merges cleanly when `requestWillBeSent` / `responseReceived` arrives.
+- Never block `finalize_transaction()` indefinitely waiting for `*ExtraInfo` — use `redirectHasExtraInfo`, `fromDiskCache`, and `fromServiceWorker` flags, and finalize cleanly when `loadingFinished` / Playwright finish arrives (optionally merging late `ExtraInfo` only if still unfinalized within the drain window).
+- Preserve `requestWillBeSentExtraInfo` wire headers (e.g., `Cookie`, `Authorization`, `Referer`, `sec-ch-*`) and `responseReceivedExtraInfo` (`Set-Cookie` multi-header lists, exact casing) **unredacted**, noting that multi-value `Set-Cookie` headers are newline-joined (`"\n"`) in CDP `ExtraInfo` and must not be silently collapsed by a single-value dict update if exact provenance is desired.
+- Populate provenance fields (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `fromPrefetchCache`, `connectionReused`, `connectionId`) from `responseReceived.response` with safe defaults (`None` / `False`) so older `v1`/`v2`/`v3` captures remain valid.
+
+**Warning signs:**
+- Final `200 OK` redirect targets suddenly carry a `302` leg's `Location` or `Set-Cookie` header.
+- `Cookie` / `Set-Cookie` wire headers disappear intermittently on fast `127.0.0.1` mock server tests (classic arrival-order race).
+- `pending_extra_info` grows without bound after aborted requests if not evicted on `loadingFailed` / `prepare_next_session()`.
+
+**Phase to address:**
+CDP Provenance & `extraInfo` Wire Headers phase.
 
 ---
 
-### Pitfall 6: Strict Offline Replay Isolation Gotchas — `service_workers="block"`, `route_web_socket`, `ignore_https_errors`, and Route Failure Handling (`P3`, `P5`, `P1`)
+### Pitfall 4: Local Web UI Security Traps (DNS Rebinding, CSRF, XSS in Unredacted Inspector, Path Traversal)
 
-- **Confidence:** HIGH (verified against Playwright `1.65.2` API inspection, `replay/session.py:148-166`, `replay/network.py:55-220`)
-- **What goes wrong:** Installing `context.route("**/*", ...)` gives a false sense of offline isolation. Live outbound traffic silently escapes Strict Mock Mode through at least **four** distinct channels, and `NetworkInterceptor` masks fulfillment failures and reports false `PASS` verdicts.
-- **Why it happens:**
-  1. **WebSockets escape `context.route` (`P3`):** Playwright's HTTP route interceptor does **not** block `ws://` / `wss://` frames. Even though Playwright `1.65.2` supports `context.route_web_socket(pattern, handler)` (verified present on `BrowserContext` and `Page`):
-     - If you call `ws.connect_to_server()`, it opens a real live outbound socket!
-     - If you omit `ws.connect_to_server()` **and do not call `ws.close()`**, Playwright completes a fake opening handshake and leaves the client JS hanging in an open/zombie state (or waiting forever for server frames).
-     - Calling `ws.close()` immediately cleanly denies the socket offline and triggers client `onclose`—**however**, aggressive SPA reconnect loops can spam errors during replay, and the session must still record an `UnsupportedReplayFeature` / policy violation if required WebSocket activity occurred (`P1`).
-     - Match pattern gotcha: ensure the pattern matches **all** WebSocket URLs (`re.compile(r".*")` or `ws://` + `wss://` globs), not just `wss://*` or a single host, because partial globs silently leak unmatched origins!
-  2. **Service Workers intercept fetches before `context.route` (`P3`):**
-     - Passing `service_workers="block"` to `browser.new_context(service_workers="block")` disables Service Worker registration and prevents SWs from hijacking HTTP fetches or spawning background network requests outside route handlers.
-     - **Gotcha:** `service_workers="block"` causes `navigator.serviceWorker.register(...)` to reject in page JS. Some recorded SPAs may treat a rejected SW registration as a startup error or trigger extra fallback fetches/warnings; test how `replay/session.py` reports expected vs unexpected requests and console errors under `service_workers="block"`.
-     - **Gotcha:** Any existing SW in a reused persistent profile wouldn't be freshly blocked cleanly; always launch strict replay in an **ephemeral** `browser.new_context()` (never `launch_persistent_context` with real user data).
-  3. **`ignore_https_errors=True` (`P3`):**
-     - `replay/session.py:148` unconditionally sets `ignore_https_errors=True` even in `--non-strict` mode. If combined with any leak (WebSocket, DNS prefetch, `non-strict` passthrough), the replay browser silently trusts invalid/self-signed/MITM certificates!
-     - If pure offline strict mode uses `ignore_https_errors=True` so recorded HTTPS origins can be fulfilled without live certs (note: Chromium still accepts `route.fulfill()` for `https://` URLs **without** `ignore_https_errors=True` in most cases because Playwright intercepts before TLS handshake—**verify with a real HTTPS test** rather than assuming `ignore_https_errors=True` is required!), disabling it closes the TLS-bypass exposure completely.
-  4. **Other outbound leak vectors in Chromium:**
-     - `_BYPASS_PREFIXES` in `replay/network.py:55-62` allows `blob:`, `data:`, `about:`, `chrome://`, `devtools://`, `chrome-extension://` — safe if checked tightly, **but** note `url.startswith("blob:")` can wrap `http(s)` origins if abused; keep `context` free of extensions (don't load `cookie-editor` in replay!).
-     - DNS prefetch / preconnect / WebRTC / `sendBeacon` / `EventSource`: verify isolation with a **real local socket listener test** (HTTP + HTTPS + `ws://` via `websockets`) asserting **zero bytes / zero connections accepted** during strict replay.
-  5. **Swallowed `route.fulfill` / `route.abort` failures & `status or 200` coercion (`P5`):**
-     - `replay/network.py:194`: `status = txn.get("status") or 200` silently turns missing (`None`) or `0` status into HTTP `200 OK`!
-     - `replay/network.py:155`: `self.matcher.match(...)` **removes the transaction from `self._pool` BEFORE `route.fulfill()` / `route.abort()` succeeds**. If body loading fails or `route.fulfill()` throws (e.g., invalid status code or malformed header), the pending transaction was already consumed, hiding it from pending-count validation!
-     - `replay/network.py:128, 136, 141, 165, 170, 176, 211`: bare `except Exception: pass` silently hides `route.continue_()`, `route.fulfill()`, and `route.abort()` failures.
-     - Note also Playwright `route.fulfill(status=...)` quirks: HTTP `204`/`304`/`1xx` responses **must not** include a non-empty `body` (Chromium rejects them), and `strip_headers` should preserve multi-value `Set-Cookie` headers properly if present.
-- **Consequences:** Real network requests made during "offline" replay, false `PASS` exit 0 when responses failed to fulfill, invalid `200` responses served for statusless transactions, or crashed `route.fulfill()` on `204`/`304`.
-- **Prevention:**
-  1. Launch replay context with `service_workers="block"`, no extensions, and `ignore_https_errors=False` (only relax if a test proves a specific Playwright version needs it for mocked HTTPS, and **never** in `--non-strict` mode).
-  2. Install `context.route_web_socket(re.compile(r".*"), handler)` **before** creating any page. In strict mode, do NOT call `connect_to_server()`, record a fatal/unsupported event per policy, and call `ws.close()` (catching already-closed exceptions narrowly and logging).
-  3. **Install route interceptors at the `context` level** (not just `page`), so popups, iframes, and dedicated Web Workers are covered.
-  4. **Strict `status` validation (`P5`):** Validate `isinstance(status, int) and 100 <= status <= 599` (never `or 200`). Fail fatally with structured error if invalid/missing.
-  5. **Peek/reserve before commit, consume only on confirmed dispatch (`P5`):** Separate `matcher.match()` / `commit()` (or rollback on dispatch error) so failed `route.fulfill()` / `route.abort()` both emits `on_mismatch(ReplayFatal)` AND does not silently decrement pending count.
-  6. **Handle `SequenceCoordinator.notify()` carefully (`P2`):** `coordinator.notify(seq)` raises `ReplaySequenceMismatch` on duplicate notification (`replay/coordinator.py:66-70`, verified by `test_double_notify_raises`). Ensure `notify()` is called **once** per confirmed fulfilled/aborted sequence—never in both `on_mismatch` and `_fulfill_route`, and never on a failed `route.fulfill()` followed by retry. Also check how `SequenceCoordinator` handles `R5` duplicate failure records sharing a `failure_group_id` so skipped duplicate siblings don't stay stuck in `pending_sequences()`.
-  7. **Verify with real outbound tests (`P3`):** Test strict replay against a live ephemeral `127.0.0.1` HTTP server and `websockets` server that were **NOT** in the recording, asserting zero connections hit either server.
-- **Detection / Warning signs:**
-  - Any connection log line appearing on a local test HTTP/WS server during Strict Replay
-  - `manifest.jsonl` entry with `"status": null` replayed as `200 OK`
-  - `ReplaySession.run()` returning `PASS` (exit 0) when `route.fulfill()` threw or `websocket.jsonl` had frames
+**What goes wrong:**
+Because Browser Recorder **intentionally stores full unredacted passwords, cookies, Bearer tokens, raw HTML, and JSON bodies**, a local HTTP/SSE server bound to `127.0.0.1:<port>` becomes a **high-value local privilege-escalation & credential-exfiltration target** if any of the following are missed:
+1. **DNS Rebinding:** Binding only to `127.0.0.1` does NOT stop a malicious website from resolving `evil.example` to `127.0.0.1` and reading `/api/session`, `/api/transactions`, or `/api/body/<id>` because the browser sends `Host: evil.example:<port>`!
+2. **CSRF / Cross-Origin Control:** Without a per-launch unguessable token + `Origin`/`Sec-Fetch-Site` check, any open browser tab can `POST` to `/api/start`, `/api/stop`, `/api/settings` (changing `output_dir`!), or `/api/export-har`.
+3. **Stored XSS in the Request Inspector:** Rendering unredacted captured HTML, SVG, JSON, URLs, header names/values, console args, or filenames via `innerHTML` executes attacker JavaScript **inside the privileged Local Web UI origin**, which holds the session token and can call `/api/open-folder` or `/api/export-har`!
+4. **Path Traversal on `/api/body`, `/api/open-folder`, and `/api/export-har`:** Passing an arbitrary filesystem path from query string or JSON body lets a caller open Explorer on arbitrary folders, overwrite arbitrary files on disk (`.har` write), or read arbitrary local files (like Chrome's `Login Data`!).
 
----
+**Why it happens:**
+Stdlib `http.server.ThreadingHTTPServer` provides zero Host validation, zero CSRF protection, zero CSP headers, and easy footguns around `SimpleHTTPRequestHandler` (which serves arbitrary directory listings and follows symlinks!).
 
-### Pitfall 7: Breaking Existing Tests, Uncommitted `main_chrome` Edits, and Hidden Repo-Boundary Hazards (`T1`, `P6`, `P4`)
+**How to avoid:**
+- **Never** inherit from `SimpleHTTPRequestHandler`; write an explicit route table serving embedded/whitelisted static UI assets only.
+- Bind strictly to `("127.0.0.1", 0)` (ephemeral port, avoiding conflicts and firewall prompts) and log **only** the `http://127.0.0.1:<port>/` origin cleanly.
+- Generate a per-launch `secrets.token_urlsafe(32)` auth token:
+  - Pass via URL fragment `#token=...` (NOT query string, so it never leaks into `Referer` headers or access logs) or exchange once into an `HttpOnly; SameSite=Strict; Path=/` cookie with a `303` redirect to `/`.
+  - Require the token (via cookie or `X-BR-Token` header / `EventSource` cookie auth) on **every** `/api/*` and `/events` endpoint using `hmac.compare_digest`.
+- Strictly validate `Host` header against exact `127.0.0.1:<port>` (or `localhost:<port>` if allowed) — return `421` / `403` on any mismatch (blocks DNS rebinding completely).
+- On all state-changing `POST`/`PUT`/`DELETE` requests, require exact `Origin` match (`http://127.0.0.1:<port>`), reject `Sec-Fetch-Site: cross-site`, and require `Content-Type: application/json` (blocks simple HTML form CSRF).
+- Set strict response security headers on every response:
+  - `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
+  - `X-Content-Type-Options: nosniff`
+  - `Cache-Control: no-store`
+  - `Referrer-Policy: no-referrer`
+- **Inspector XSS defense:** Render all captured URLs, headers, JSON, and text bodies using `textContent` / DOM creation (never `innerHTML`). If an HTML preview mode is offered, render ONLY inside `<iframe sandbox="">` (no `allow-scripts`, no `allow-same-origin`!) via `srcdoc` or a sandboxed blob URL.
+- **Path containment:**
+  - `/api/open-folder`: accept **no arbitrary path** from the client — open only the server-tracked `self._last_capture_dir` / `storage.capture_dir` (or verify canonical `os.path.realpath` is strictly inside configured `output_dir` and reject symlinks/UNC paths, calling `os.startfile()` or `explorer.exe` with argv list, never `shell=True`).
+  - `/api/body` & `/api/artifact`: reuse `RecordingLoader.resolve_path()` / strict capture-root containment (`os.path.commonpath` on `realpath`, reject `\x00`, `..`, backslashes, symlinks, drive letters).
+  - `/api/export-har`: sanitize destination filename with `sanitize_filename_component`, restrict output dir to validated local directories (or open a native save dialog server-side if desktop mode), never accept raw shell commands.
+  - Note: Set `allow_reuse_address = False` on Windows (`SO_REUSEADDR` on Windows allows another local process to bind the same port!).
 
-- **Confidence:** HIGH (verified directly via `git diff --stat`, `test_recorder_unit.py`, `test_replay_foundation.py`, and `run_all.bat`)
-- **What goes wrong:** Refactoring `network_recorder.py`, `browser_manager.py`, and `replay/` without checking existing test contracts and the active dirty working tree breaks existing suites, silently reverts uncommitted `main_chrome` functionality, or triggers false confidence from the broken `run_all.bat`.
-- **Specific hazards verified in the repo:**
-  1. **Active uncommitted modifications across 6 core files:**
-     - `README.md`, `browser_manager.py` (+368 lines/-), `config.py` (+93 lines), `gui.py` (+117 lines/-), `network_recorder.py` (+8 lines), `record_cli.py` (+30 lines/-) — total `514 insertions(+), 106 deletions(-)`.
-     - These contain the `main_chrome` CDP attachment mode and `recorded_hosts` cookie filtering. Any `git checkout`, wholesale file rewrite, or blind refactor risks clobbering WIP work.
-  2. **Stale duplicate file `network_recorder_old.py` (87 KB) in repo root:** Gitignored scratch file sitting next to `network_recorder.py`; easy to misread or edit by mistake during searches.
-  3. **Existing tracked test assertions that intentionally encode OLD (buggy) behavior:**
-     - `test_replay_foundation.py` → `TestRecordingLoader.test_truncated_final_line_tolerated` **explicitly asserts** that a truncated final JSONL line is silently ignored! Fixing **`P6`** (surfacing malformed final lines as warning/fatal per policy) **will break this test** unless the test is intentionally updated in the same change to assert the new policy (both strict fatal and explicit non-strict warning if supported).
-     - `test_recorder_unit.py` → `test_stop_recording_preserves_frame_mapping_while_flushing_pending_pw` calls `recorder.stop_recording()` directly with a non-empty `pending_pw` and **waits out the full 5s drain timeout** (no fake clock). Changing `stop_recording()` to require a separate `BrowserManager` command or changing the flush contract will hang or break this test unless updated cleanly.
-     - `test_recorder_unit.py` → `test_handle_response_path1_maps_frame_registry`, `test_handle_request_failed_navigation_with_none_frame_does_not_crash`, `test_poll_queues_updates_stats_for_small_batches`, `test_navigation_maps_correct_tab_main_frame`: rely on internal method signatures (`handle_response`, `handle_request_failed`, `poll_queues`) and `FrameRegistry` behavior.
-     - `test_replay_foundation.py` → `TestSequenceCoordinator.test_double_notify_raises` (must stay passing when wiring `P2`), `TestRequestMatcher.test_candidates_interchangeable_helper` (will need updating when `P4` adds headers + body hash + error checks to `_candidates_interchangeable`), `TestNetworkInterceptor.test_unexpected_request_strict_mode_blocked` (keep aligned with `P5`).
-     - `test_replay_foundation.py` → `TestRecordingLoaderPerformance.test_large_recording_memory_efficiency` asserts `tracemalloc` peak < 10 MB over 100,000 JSONL lines — keep streaming invariants intact during `P6`/`P7`!
-  4. **`run_all.bat` lies about pass/fail and omits 9+ tests:** Prints `ALL TESTS PASSED!` *before* running the four `test_reliability_*.py` scripts and never checks `%errorlevel%`. Hardcoded ports (`8080–9500`) collide across legacy scripts (`8093`, `8097`, `9102`), making parallel execution fail intermittently.
-  5. **Unrelated `tests/` directory & `pyproject.toml` belong to `gcode` / `gemini_code`:** Running plain `pytest` or `python -m unittest discover -s tests` executes **zero** Browser Recorder tests (only `gemini_code`'s 47 tests). New recorder tests **must not** be mixed blindly into `gemini_code`'s `tests/` or break its `pyproject.toml`. Use a dedicated directory (e.g., `recorder_tests/` or explicit module invocation in the test runner / CI) and document the boundary (`D4`).
-  6. **Mixed CRLF/LF line endings:** `browser_manager.py`, `network_recorder.py`, `storage.py`, `models.py` are CRLF; `config.py`, `gui.py`, `record_cli.py`, `README.md` are LF. Large line-ending flips create unreadable diffs during review.
-- **Prevention:**
-  1. Snapshot/inspect `git diff` of the 6 dirty files before editing; preserve `main_chrome` and `recorded_hosts` behavior while fixing R1–R14 / S1–S11.
-  2. Never touch `network_recorder_old.py`, `gemini_code/`, `gcode*`, `pyproject.toml`, or `tests/` (gcode's).
-  3. Update tests whose assertions conflict with intentional defect fixes (`test_truncated_final_line_tolerated` for `P6`, `_candidates_interchangeable` test for `P4`) explicitly with regression rationale in the same plan/task.
-  4. Keep `test_recorder_unit.py` and `test_replay_foundation.py` passing at every phase boundary, and inject a configurable drain timeout so unit tests don't sleep 5s each.
-  5. In the new `T1` test suite: bind ephemeral port `0` (`HTTPServer(("127.0.0.1", 0), ...)`), write strictly to `tempfile.TemporaryDirectory()`, enforce per-test timeouts, declare `websockets` explicitly in dev dependencies, and fail nonzero on **any** error.
-- **Detection / Warning signs:**
-  - `git diff` unexpectedly reverting `main_chrome` or `recorded_hosts` lines
-  - `pytest` running 47 `gemini_code` tests and reporting "all passed" while 0 recorder tests ran
-  - `test_truncated_final_line_tolerated` failing immediately after implementing `P6`
-  - Flaky `OSError: [WinError 10048] Only one usage of each socket address` in browser integration tests
+**Warning signs:**
+- `/api/session` returns JSON when requested with `curl -H "Host: evil.example" http://127.0.0.1:<port>/api/session`.
+- Any `innerHTML`, `outerHTML`, or `document.write` in the Web UI JS referencing request/response/header/console data.
+- `GET /api/body?path=../../windows/win.ini` or `POST /api/open-folder {"path": "C:\\Windows"}` succeeds.
+- `EventSource` fails with 401 because the auth token wasn't placed in a `SameSite=Strict; HttpOnly` cookie (since browser `EventSource` cannot send custom `Authorization` headers!).
+
+**Phase to address:**
+Local Web UI Backend & Security phase (must ship with the HTTP server from day one, never "hardened later").
 
 ---
 
-## Moderate Pitfalls
+### Pitfall 5: Dangling `post_data_file` Pointers When Extending Dedup to `request_bodies/`
 
-### Pitfall 8: Binary Request Body Encoding Corruption & Missing Hash in Replay Matching (`P4`, `S2`)
-- **What goes wrong:** In `replay/matcher.py:287-294`, `_recorded_body_sha256()` encodes inline `post_data` using `.encode("utf-8", errors="replace")` (silently corrupting non-UTF-8 sequences to `U+FFFD`) and returns `None` whenever `post_data_file` was used instead of inline `post_data`. Two POST requests to the same URL with distinct binary payloads compare as `"unknown"` and can match the wrong response.
-- **Prevention:** Compute SHA-256 over the **actual raw bytes** (`request.post_data_buffer` at record time, persisted in `manifest.jsonl` and verified from `post_data_file` at replay time via `RecordingLoader.load_body()` with containment check from `S6`). Enforce `S2` request-body size limit *before* copying unbounded buffers into memory.
+**What goes wrong:**
+Enabling SHA-256 deduplication inside `StorageManager.save_request_body()` without changing `PersistenceWorker` **silently breaks `manifest.jsonl` integrity and crashes replay** with `MissingBinaryBody`.
 
-### Pitfall 9: `StorageManager` Same-Second Collision, Silent Write Failures & Double `finalize()` (`S1`, `S5`, `S7`)
-- **What goes wrong:**
-  - `storage.py:14-15` uses `%Y-%m-%d_%H-%M-%S` + `os.makedirs(..., exist_ok=True)` and truncates files with `"w"` in `init_files()` — two CLI runs or parallel tests in the same second silently wipe each other.
-  - `storage.py` catches `OSError`/`Exception`, logs it, and returns `None`/`False` — callers ignore the return value, so disk-full or permission failures finish with CLI exit code `0`.
-  - `record_cli.py:119-121` calls `recorder.stop_recording()` (which calls `storage.finalize()`), then `bm.stop()`, then `storage.finalize()` **again**, writing duplicate `SESSION SUMMARY` blocks.
-  - `record_cli.py:72-73` shares one unbounded `gui_msg_queue` between `NetworkRecorder` and `BrowserManager`, leaking memory in headless mode and never waking up if `bm.run()` hits `ERROR` on `page.goto()` (`S4`, `S7`).
-- **Prevention:** Use `%Y-%m-%d_%H-%M-%S_%f_<short-uuid>` + `os.makedirs(..., exist_ok=False)` and guard `init_files()` against non-empty directories (`S1`). Return structured write results / latch a `storage_error` state that fails `finalize()` and exits nonzero (`S5`). Assign a **single finalize owner** in `try/finally` after `bm.join()` (`S7`). Split browser-control state queue from bounded/optional UI event queue (`S4`).
+**Why it happens (verified in `storage.py:403` and `persistence_worker.py:465-480`):**
+1. Unlike `save_resource()` (where `PersistenceWorker._execute_task("stage_resource")` stores the **actual** returned `res.path` into `self._staged_resources[seq]` and writes it onto `txn.resource.file_path` during `finalize_transaction`), `request_bodies/` works backwards:
+   - `NetworkRecorder` calls `storage.predict_request_body_path(req_id)` **before** the write runs and assigns that predicted path (e.g., `request_bodies/pw-2_request.bin`) directly to `txn.post_data_file`.
+   - `PersistenceWorker._execute_task("request_body")` calls `self.storage.save_request_body(pw_id, raw_post_bytes)` and **discards `res.path`**, only tracking failures in `self._req_body_path_status`.
+2. If `save_request_body()` deduplicates `pw-2` to `request_bodies/pw-1_request.bin` and skips writing `pw-2_request.bin`, `manifest.jsonl` still records `post_data_file: "request_bodies/pw-2_request.bin"`, which **does not exist on disk**.
+3. `replay/loader.py:456` and `replay/matcher.py:445` then fail to load the request body!
 
-### Pitfall 10: `stop_recording()` Wiping Live `FrameRegistry` & Leaking Session State (`R9`, `R10`, `R12`)
-- **What goes wrong:** `network_recorder.py:359` replaces `self.frame_registry = FrameRegistry()` while tabs remain open in GUI mode, breaking subsequent recordings on the same browser (`frame_id = "unknown"`). Meanwhile `loader_to_seq` and `recorded_hosts` (`R12`), `_page_frames` GUID sets (`R9`), and `BrowserManager.recent_navs` / `frame_urls` (`R10`) never clean up.
-- **Prevention:** Keep live `FrameRegistry` mappings across Stop/Start cycles when the browser stays open, purging only closed pages/detached frames (`_page_frames.pop(page_id)` + discard GUIDs and delete empty sets). Reset per-session state (`loader_to_seq`, `recorded_hosts`, counters, pending maps) cleanly at session start/end without destroying live frame identity.
+**Also watch out for the other two backlog dedup targets (`websocket/` and `indexeddb/`):**
+- **`websocket/`:** `ws_frame` (`persistence_worker.py:512`) DOES assign `frame_snap.payload_file = res.path` after saving, so it doesn't have the prediction bug — **however**:
+  - `save_websocket_frame()` emits `.txt` for text frames and `.bin` for binary frames. If identical raw bytes appear first as text (`.txt`) and later as binary (`.bin`), dedup preserves `payload_type` in `websocket.jsonl` while reusing the `.txt` path (mirroring `resources/` `.js`/`.css` behavior) — document and verify this explicitly.
+  - Decide scope clearly: global within `websocket/` (e.g., `websocket/ws-1/000001.txt` referenced from `ws-2`'s manifest row) vs per-socket `websocket/<safe_ws_id>/`. Global saves more bytes (e.g. heartbeats/pings across reconnects) and works with `RecordingLoader.resolve_path()`, while per-socket avoids surprising operators who delete one socket subfolder.
+  - Guard `0-byte` WebSocket frames (`dedup_bytes_saved += 0`, NOT double-counted) and ensure `max_ws_frame_size` check stays **before** hashing.
+- **`indexeddb/`:** `stream_artifact` (`persistence_worker.py:567`) already sets `record[path_field] = res.path` — adding `"indexeddb"` to `_DEDUP_STREAM_SUBDIRS` in `storage.py:23` is structurally safe, **provided** you keep `_dedup_stream_artifacts["indexeddb"]` strictly isolated from `screenshots/`, `screencast/`, `resources/`, `request_bodies/`, and `websocket/`.
+- **Cross-subdir collisions:** Never share one dedup dict across `resources/`, `request_bodies/`, `websocket/`, `indexeddb/`, `screenshots/`, `screencast/` — keep separate maps per subdir so `resources/` cleanup or missing-file recovery never points a `manifest.jsonl` row into `indexeddb/` or vice versa.
+- **Symlink / traversal / missing-file recovery:** Always route every new dedup map through existing `self._resolve_dedup_hit()` (`storage.py:407`), which checks `islink`, `realpath` + `commonpath`, and `isfile`.
+- **Existing test breaks:** `recorder_tests/test_deduplication.py` **explicitly asserts**:
+  - Lines 241–252: `idb1.path != idb2.path`, `req1.path != req2.path`, `ws1.path != ws2.path`!
+  - Lines 360–366 (`test_enable_dedup_is_config_only_no_cli_or_gui_surface`): asserts `"enable_dedup" not in gui_src`! If v4.0 exposes `enable_dedup` in the Web UI Settings (not `gui.py`), `gui.py` stays clean, or update the test intentionally when shipping the new policy.
 
-### Pitfall 11: `shadow DOM` Serializer Escaping & Void-Element Bugs (`R7`)
-- **What goes wrong:** `window.__recorder_serializeDOM` (`browser_manager.py:338-362`) is currently dead code, does **not** escape `<`, `>`, `&`, or `"` in text/attributes, and emits closing tags for HTML void elements (`<br></br>`, `<img ...></img>`). Simply switching `capture_frame_dom` from `clone.outerHTML` to `__recorder_serializeDOM` produces corrupt HTML snapshots.
-- **Prevention:** If wiring `__recorder_serializeDOM`, properly escape text nodes (`&`, `<`, `>`) and attribute values (`&`, `"`, `<`, `>`), skip closing tags on the HTML void element set (`area, base, br, col, embed, hr, img, input, link, meta, param, source, track, wbr`), handle `<script>`/`<style>` raw text carefully, and explicitly note that **closed** shadow roots remain inaccessible from page JS. Test with HTML5 validation fixtures (attributes containing quotes/ampersands, void tags, nested open shadow roots).
+**How to avoid:**
+- In `PersistenceWorker`, add a causal `self._req_body_path_map: Dict[str, str]` (predicted `rel_path` -> actual `res.path`) populated when `save_request_body()` succeeds, and rewrite `txn.post_data_file = self._req_body_path_map.pop(txn.post_data_file, txn.post_data_file)` inside `_execute_task("finalize_transaction")` — **plus** handle the edge case where two concurrent transactions predict the same path or `request_body` runs out of order (FIFO queue guarantees `request_body` precedes `finalize_transaction` for the same txn; verify this invariant and test it with `ReplaySession` + `RecordingLoader`!).
+- Clear `_req_body_path_map` in `drain_and_stop()` alongside `_req_body_path_status` and `_staged_resources`.
+- Note: `hashlib.sha256(body)` must stay bounded by `max_request_body_size` / `max_ws_frame_size` / `max_indexeddb_size` before hashing.
 
-### Pitfall 12: `WebSocketState.frames` Unbounded RAM Retention & Stream Frame Loss (`S3`)
-- **What goes wrong:** `network_recorder.py:1132` appends every frame to `ws_state.frames` even after streaming it to `websocket.jsonl`. High-throughput WS sessions OOM. Also, deleting `ws_state.frames` blindly could break `ws_state.to_dict()` or frame counts in `websocket_log.txt` if callers still iterate it.
-- **Prevention:** Replace `frames: list` accumulation with an integer `frame_count` (and byte total), write frames incrementally through the bounded persistence worker (`R6`/`S3`), and remove any code reading `ws_state.frames` during `finalize()`.
+**Warning signs:**
+- `test_replay_loader` or `ReplaySession` raises `MissingBinaryBody: request_bodies/pw-002_request.bin` after enabling dedup.
+- `dedup_hits` increments on `save_request_body()` while `manifest.jsonl` still lists unique `post_data_file` paths.
+- `test_deduplication.py::test_stream_artifact_dedup_scoped_and_manifest_schema_preserved` fails.
 
-### Pitfall 13: Single-Pass Replay Loading & `None` Yield from Blank JSONL Lines (`P6`, `P7`)
-- **What goes wrong:** `replay/session.py:126-131` iterates `manifest.jsonl` twice, and `iter_navigations` / `iter_dom_snapshots` / `iter_downloads` / `iter_websocket_events` (`replay/loader.py:203-235`) forget `if record is None: continue`, yielding `None` on blank lines. Fixing `P6` (malformed final JSONL line) without distinguishing *truly empty trailing newline* (`""`) from *truncated partial JSON object* (`'{"id": "tx-1'`) causes false corruption errors on normal files.
-- **Prevention:** Treat empty/whitespace-only lines cleanly (skip, never yield `None`). Treat **any** non-empty unparseable JSON line—including the final line—as corruption (fatal in strict mode; explicit warning + counter in non-strict mode if supported). Combine sequence collection and matcher loading into a single pass over `manifest.jsonl` (`P7`).
-
----
-
-## Minor Pitfalls
-
-### Pitfall 14: `duration.seconds` Wrapping at 24 Hours
-- **What goes wrong:** `storage.py:446` uses `divmod(duration.seconds, 3600)` instead of `int(duration.total_seconds())`, dropping full days for sessions >= 24 hours.
-- **Prevention:** Use `total_seconds = int(duration.total_seconds())` before `divmod`.
-
-### Pitfall 15: `print("DEBUG: ...")` Corrupting `record_cli.py` stdout Contract
-- **What goes wrong:** `browser_manager.py:169, 468, 470` prints debug text to stdout, violating `record_cli.py:125` (stdout reserved exclusively for `capture_dir`).
-- **Prevention:** Replace with `logger.debug(...)` (logging routed to stderr/file) and assert stdout is strictly a single existing directory path in CLI tests.
-
-### Pitfall 16: `config.py` Mutable Singleton & Import-Order Sensitivity (`R13`, `T1`)
-- **What goes wrong:** `record_cli.py` and `gui.py` mutate global `config` before late imports. Parallel tests or sequential unit tests altering `config.save_response_bodies` / `config.max_resource_size` bleed state into later tests.
-- **Prevention:** Restore modified `config` fields in `tearDown` (or pass explicit `AppConfig` instances into constructors as modules are refactored).
-
-### Pitfall 17: Unverified `schema_version` / Legacy Captures (`R14`) & Licensing (`D3`)
-- **What goes wrong:** Rejecting captures that lack `schema_version` breaks existing replay regression fixtures (`test_replay_foundation.py`'s `_make_capture_dir()` writes `session.json` without `schema_version`). Bundling `extensions/cookie-editor/` without its GPL-3.0 license text/notices risks redistribution noncompliance.
-- **Prevention:** Treat missing `schema_version` as legacy v0/v1 with an explicit compatibility path/warning (while emitting current `schema_version` on all new captures). Bundle GPL-3.0 `LICENSE` and upstream provenance notice in `extensions/cookie-editor/` (`D3`).
-
-### Pitfall 18: `main_chrome` `DevToolsActivePort` Validation
-- **What goes wrong:** When `BROWSER_RECORDER_CHROME_USER_DATA_DIR` is set, `_read_devtools_active_port` (`browser_manager.py:20-38`) should not trust arbitrary port numbers or non-`/devtools/` websocket paths.
-- **Prevention:** Validate `1 <= port <= 65535` and `ws_path.startswith("/devtools/")`.
+**Phase to address:**
+Extended Deduplication phase.
 
 ---
 
-## Phase-Specific Warnings
+### Pitfall 6: `Cache Storage` Opaque Responses, Massive `IndexedDB` Blobs, Live IDB Transaction Locking, and `adoptedStyleSheets` `SecurityError`
 
-Aligned with the audit remediation order in `PROJECT.md`:
+**What goes wrong:**
+1. **Cache Storage opaque responses:** Cross-origin `no-cors` responses cached in `Cache Storage` have `resp.type === "opaque"`, `resp.status === 0`, empty unreadable headers, and an **empty/unusable body**. Calling `resp.arrayBuffer()` / `resp.blob()` yields 0 bytes or throws — recording them as empty `"SAVED"` bodies lies about capture fidelity.
+2. **Cache Storage body cloning & size blowups:** Reading cached response bodies (e.g., 50 MB WASM, video segments, SPA precache bundles) inside `page.evaluate()` **allocates the entire body twice in renderer RAM** (`arrayBuffer()` + base64 string across CDP JSON IPC!), stalling the tab and tripping `PersistenceWorker`'s `max_persist_queue_bytes` (256 MB) or dropping tasks.
+3. **IndexedDB binary/mutation hooks breaking live app transactions:**
+   - Wrapping `IDBObjectStore.prototype.put/add/delete/clear` synchronously inside the page can accidentally consume an active `IDBTransaction` microtask turn (auto-committing the transaction and throwing `TransactionInactiveError` in the app!) if any `await` or async read happens inside the hook.
+   - Calling `FileReader` / `blob.arrayBuffer()` on a live `Blob`/`File` inside an `indexedDB` `openCursor()` loop **closes the transaction** before `cursor.continue()` runs, silently truncating the rest of the object store!
+   - Snapshotting a live DB that is running an `onupgradeneeded` / `versionchange` migration blocks the app's upgrade (`onblocked`) if our readonly snapshot keeps `db` open or runs before `db.close()` executes on error.
+4. **Massive `IndexedDB` binary blobs:** Encoding raw binary `ArrayBuffer` / `TypedArray` / `Blob` payloads as base64 inline JSON blows `max_indexeddb_size` (25 MB) on a single image/model entry and stalls `json.dumps()` on the Playwright thread.
+5. **`adoptedStyleSheets` & CSSOM `SecurityError`:** Calling `sheet.cssRules` on a cross-origin `<link>` stylesheet without CORS (or browser-extension injected stylesheets, or `file://` pages) throws `DOMException: SecurityError`. Without per-sheet `try/catch`, the **entire `DOM_SERIALIZER_JS` call aborts** and produces an empty DOM snapshot! Also, `adoptedStyleSheets` exist on **both** `document` and every `ShadowRoot` (open and newly closed via `SHADOW_TRACKER_JS`).
+6. **Web Vitals `PerformanceObserver` pitfalls:**
+   - `performance.getEntriesByType('largest-contentful-paint')` and `'layout-shift'` return **empty arrays** in Chromium unless collected via `PerformanceObserver` with `{ type: ..., buffered: true }`!
+   - `layout-shift` entries have `hadRecentInput: true` (must be recorded faithfully or flagged so CLS calculation doesn't double-count user-input shifts).
+   - `longtask` (`entryType === 'longtask'`) does NOT support `buffered: true` in all Chromium versions (throws or silently omits historical entries — must wrap `observe()` in `try/catch` and start observing via `add_init_script`).
+   - `pagehide` / `visibilitychange` is when Chromium finalizes LCP and CLS; capturing only on `load` misses late LCPs and post-load CLS.
 
-| Phase Topic | Likely Pitfall | Mitigation |
-|-------------|---------------|------------|
-| **Phase 1: Recording Integrity & Storage Foundations (`R1–R3`, `S1`, `S5`)** | Pitfall 2 (`DRAINING` dropping in-flight completions vs accepting new ones; Path-2 missing body), Pitfall 3 (blind `pop(0)` / destructive bucket deletion), Pitfall 9 (same-second collisions, ignored write errors) | Gate `DRAINING` by `(already_tracked_inflight)` not `not self.recording`; use shared body-finalization helper; filter bucket by `(url, method, page_id)` and mark `AMBIGUOUS_COLLISION`; `exist_ok=False` + UUID + latched storage error state |
-| **Phase 2: Replay Truthfulness & Isolation (`P1–P7`, `R5`)** | Pitfall 6 (`route_web_socket` zombie handshake vs `ws.close()`; `service_workers="block"` rejections; `ignore_https_errors=True`; `status or 200`; consuming before dispatch; `coordinator.notify()` double-notify), Pitfall 3 (`R5` collapsing distinct failures), Pitfall 7 (`test_truncated_final_line_tolerated` breaking on `P6`), Pitfall 8 (`post_data_file` SHA `None` & UTF-8 replacement) | Context-level `route` + `route_web_socket` (close without `connect_to_server()`); verify isolation with real local HTTP + WS listeners; reserve-then-commit matching; consume only linked `failure_group_id` siblings; single-pass loader distinguishing blank lines vs malformed final JSON; update conflicting unit tests intentionally |
-| **Phase 3: Concurrency, Resource Limits, Windows Path Safety, Downloads & GUI (`R4`, `R6–R12`, `S2–S4`, `S6–S9`)** | Pitfall 1 (Sync API greenlet cross-thread crash on `response.body()`, `download.save_as()`, `cookies()`, Tkinter `Stop`), Pitfall 4 (`download.path()` blocking + temp file deleted on context close + Windows `WinError 32` + untrusted `suggested_filename`), Pitfall 5 (Windows drive-relative `C:foo`, UNC, NTFS junctions, `ValueError` cross-drive, registry MIME quirks, reserved names `CON`/`NUL`), Pitfall 10 (wiping live `FrameRegistry`), Pitfall 11 (unescaped shadow DOM serializer), Pitfall 12 (`ws_state.frames` OOM) | Strict Playwright-thread ownership + immutable queue to persistence worker; `download.save_as()` to synthetic filename + streaming SHA-256 + `download.failure()`; `Path.resolve().is_relative_to()` + explicit pre-join Windows rejection + `[a-z0-9]{1,9}` extension allowlist; preserve live `FrameRegistry` across Stop/Start; fix serializer escaping & void tags; replace `ws_state.frames` with counter |
-| **Phase 4: Test Harness, CI, Config, Docs & Licensing (`T1`, `R13–R14`, `S10–S11`, `D1–D4`)** | Pitfall 7 (`run_all.bat` masking failures, hardcoded port collisions, `gemini_code`'s `tests/` & `pyproject.toml` collision, uncommitted `main_chrome` diff, CRLF/LF churn), Pitfall 15 (stdout debug noise), Pitfall 16 (`config` global mutation leaks), Pitfall 17 (legacy captures lacking `schema_version`) | Ephemeral port `0`, `tempfile.TemporaryDirectory()`, per-test timeouts, declared `websockets` dev dep, dedicated recorder test directory separate from `gemini_code/tests/`, pin Playwright >= version supporting `no_defaults=True` & `route_web_socket`, keep `main_chrome` intact |
+**How to avoid:**
+- **Cache Storage bodies:**
+  - Check `resp.type === "opaque" || resp.type === "opaqueredirect"`: record `body_status = "UNAVAILABLE"` / `opaque: true` and skip reading body bytes.
+  - Check `content-length` header and enforce **per-entry** and **per-session** byte caps (e.g., `max_cache_storage_body_size` / `max_cache_storage_bytes`) *before* `resp.clone().arrayBuffer()`. Always use `resp.clone()` and read via a bounded stream reader (`resp.body.getReader()`) so a 200 MB cached video aborts after cap bytes without crashing renderer RAM.
+  - Write bodies via `PersistenceWorker` `"stream_artifact"` (subdir `cache_storage/`), never inline base64 inside `cache_storage.jsonl`.
+- **IndexedDB binary & mutations:**
+  - In `INDEXEDDB_SNAPSHOT_JS`, **collect raw references synchronously during the cursor**, finish the transaction/cursor cleanly, and **only after** `cursor` completes read bounded `Blob.arrayBuffer()` bytes (strictly capped per-blob and per-session total bytes).
+  - Write binary attachments as separate capped `indexeddb/` artifacts (or hash/dedup them) rather than inline base64 in the JSON snapshot.
+  - In live mutation hooks (`IDBObjectStore.prototype.add/put/delete/clear`), **never `await`** before calling `orig.apply(this, args)`. Capture a lightweight synchronous summary (store name, operation, bounded key/value preview, byte length for binaries) and emit via fire-and-forget `Promise.resolve().then(...)` / `window.record_indexeddb_mutation(...)` so the app's `IDBTransaction` never auto-commits early.
+  - Always call `db.close()` in `finally` AND handle `onversionchange` -> `db.close()` immediately so our snapshot never blocks an app schema upgrade.
+- **CSSOM / `adoptedStyleSheets`:**
+  - Wrap **every** individual `sheet.cssRules` access in `try { ... } catch (e) { /* record inaccessible: true, href: sheet.href */ }`.
+  - Serialize `document.adoptedStyleSheets` AND `sr.adoptedStyleSheets` inside shadow roots (open + WeakMap-tracked closed).
+  - Bound total serialized CSSOM bytes per snapshot so huge frameworks (e.g., Tailwind/MUI injected sheets) don't blow `max_dom_snapshot_size` (50 MB) or hang `frame.evaluate()`.
+  - Keep `DOM_SERIALIZER_JS` self-contained and idempotent (it is invoked directly in `capture_frame_dom()` at `browser_manager.py:3128` as a fallback for pre-existing tabs).
+- **Web Vitals:**
+  - Install a tiny buffered `PerformanceObserver` init script (`paint`, `largest-contentful-paint`, `layout-shift`, `longtask`, `mark`, `measure`) with per-type `try/catch` and bounded ring buffer (`max_entries`) so long-lived SPAs never leak memory inside the page.
+  - Flush buffered vitals on `load`, `pagehide`, `visibilitychange`, and Stop-time `snapshot_final_state()`.
+
+**Warning signs:**
+- Apps using Dexie / idb / Firebase throw `TransactionInactiveError` or hang on DB upgrade when recording is active.
+- `DOM_SERIALIZER_JS` suddenly returns `""` on pages with third-party Google Fonts / CDN stylesheets or Chrome extensions.
+- `largest-contentful-paint` / `layout-shift` arrays are always empty even on heavy pages.
+- Renderer tab OOMs or `PersistenceWorker` reports `dropped_stream_events["cache_storage"] > 0` on PWA sites.
+
+**Phase to address:**
+Cache Storage / IndexedDB / CSSOM / Web Vitals Capture phase.
+
+---
+
+### Pitfall 7: Zombie Server Threads, Windows `SO_REUSEADDR` / `--app=` Lifecycle, and Inspector Memory Blowups
+
+**What goes wrong:**
+1. **Orphaned Python process on `--app=` window close:** Launching Chrome/Edge with `--app=http://127.0.0.1:<port>/#token=...` spawns a browser window detached from the Python HTTP server. When the operator clicks the window's **X** button:
+   - The browser closes, **but the Python HTTP/SSE server thread and Playwright `BrowserManager` keep running forever** in the background (zombie process holding locks on `user_data/`, `captures/`, and the listening port!).
+   - Worse: if `chrome.exe` / `msedge.exe` is already running on Windows, `--app=` hands off the URL to the **existing browser process and exits immediately** (exit code 0 in ~100 ms!). If Python naively waits on `proc.wait()` to trigger shutdown, **the UI server shuts down instantly before the window even finishes loading!**
+2. **Unbounded Inspector RAM retention:** Caching every transaction's request/response body, DOM HTML, or base64 screenshot in the Web UI backend Python dict (for `/api/body` / `/api/inspect`) **destroys Browser Recorder's bounded-memory guarantee** (violating the `max_persist_queue_bytes` design). Under a 500 MB browsing session, Python RAM climbs to gigabytes.
+3. **SSE slow-consumer & thread leak:** In stdlib `ThreadingHTTPServer`, each open SSE tab pins a Python OS thread indefinitely. If a client disconnects abruptly or suspends (Windows sleep / backgrounded tab throttling), unguarded `wfile.write()` hangs or throws `ConnectionAbortedError` / `BrokenPipeError` / `ConnectionResetError`, leaking threads and deadlocking broadcast fan-out if the broadcaster holds a lock while writing to sockets!
+4. **Windows `ctypes` / Tk / `os.startfile` quirks:** Running `explorer.exe` / `os.startfile()` on a non-existent dir or path with spaces/Unicode fails or pops modal dialogs; `ThreadingHTTPServer` keeps non-daemon threads alive on `SIGINT`/`Ctrl+C` unless `daemon_threads = True` and `server.shutdown()` is called cleanly from outside the serve loop.
+
+**How to avoid:**
+- **Browser `--app=` lifecycle:**
+  - Always launch the `--app=` window with a **dedicated ephemeral UI profile** (`--user-data-dir=<temp_ui_dir>`, cleaned up on exit) or **never** tie server shutdown to `proc.wait()`!
+  - Use a heartbeat/SSE-connection lifecycle with an explicit **Shutdown / Quit** button in the Web UI AND a graceful grace period (e.g., only auto-shutdown if zero active SSE clients *and* no recording is active *and* grace timer expires — and make auto-shutdown configurable/disabled in tests/headless!).
+  - Fallback cleanly to `webbrowser.open()` if neither Chrome nor Edge executable is found via `config.find_chrome_executable()`.
+  - Set `daemon_threads = True` and `allow_reuse_address = False` on Windows; ensure `server.shutdown()` + `server.server_close()` runs cleanly during Stop/Exit, and finalize any active recording through `finalize_capture_session()` (same idempotent owner as `gui.py`!).
+  - In Windows, handle `Ctrl+C` / `SIGTERM` cleanly so no zombie `python.exe` survives.
+- **Bounded Inspector memory (lazy disk read):**
+  - Keep **only lightweight metadata** in the Web UI server's bounded ring buffer (e.g., `collections.deque(maxlen=2000)`, matching `gui.py`'s `_max_tree_rows = 2000` — zero raw response/request bodies in RAM!).
+  - On Inspector click (`/api/transaction/<seq>` or `/api/body/<seq>`), **lazily read from disk** inside `storage.capture_dir` (validating via `RecordingLoader.resolve_path()` containment) and enforce a **preview cap** (e.g., return first 1–2 MB for JSON/text preview + explicit `truncated: true` + `total_bytes`, plus streaming download link for full artifact).
+  - Never mutate `storage.capture_dir` files or hold open read handles across session finalization / Windows file deletion! (On Windows, an open file handle prevents `os.replace()` or directory cleanup.)
+- **SSE backpressure & zero-lock fan-out:**
+  - Give each connected SSE client its own bounded `queue.Queue(maxsize=512)` (drop oldest / send a `{"type": "resync"}` sentinel when full — never block `NetworkRecorder.lock` or `BrowserManager`!).
+  - Snapshot the client list under lock, then call `q.put_nowait()` **outside** socket I/O; each SSE handler thread drains its own queue with a heartbeat timeout (e.g., `: ping\n\n` every 15s) and unregisters itself in `finally` on any `OSError` / `BrokenPipeError` / `ConnectionAbortedError` / `ConnectionResetError`.
+- **Keep `NetworkRecorder.lock` clean:** Consume live events exclusively from the existing bounded `ui_event_queue` (`gui_queue`) + lock-free `browser_manager.get_stream_counters()`.
+
+**Warning signs:**
+- Clicking the `--app=` window closes immediately on launch (handed off to an existing Chrome process) and kills the server.
+- Task Manager shows multiple lingering `python.exe` processes after closing the UI.
+- Python RSS climbs past 1 GB when recording media-heavy pages even with `PersistenceWorker` idle.
+- Refreshing the UI tab 10 times increases active thread count by 10.
+- `OSError: [WinError 10048]` or silent port hijacking by another local process on Windows.
+
+**Phase to address:**
+Local Web UI Backend & Launcher phase.
+
+---
+
+## Technical Debt Patterns
+
+| Shortcut | Immediate Benefit | Long-term Cost | When Acceptable |
+|----------|-------------------|----------------|-----------------|
+| Serving captured HTML/JSON bodies via `innerHTML` with "just local app" assumption | Faster UI prototyping | Full-privilege XSS into unredacted credentials + `/api/open-folder` / `/api/export-har` endpoints | **Never** |
+| Keeping `txns[seq].response_body = bytes` in Web UI memory for instant Inspector tabs | Avoids writing a disk reader | OOMs on large captures; violates core bounded-memory contract | **Never** |
+| Leaving `gui.py` Tkinter intact while duplicating orchestration logic in `web_gui.py` | Avoids touching existing GUI tests | Lifecycle/finalization drift between Tk GUI and Web UI (`finalize_capture_session`, `snapshot_final_state`, `session_gen`) | Only if shared controller extracted promptly; avoid duplicating state machine logic |
+| Adding `websockets` or `aiohttp`/`flask` to `requirements.txt` for Web UI or workers | Shorter server/WS code | Breaks `test_phase5_repo_gates.py::test_manifests_pinned_and_minimal` and zero-new-dep milestone goal | **Never** without explicit milestone decision & gate update |
+| Hardcoding `Target.setAutoAttach` with `flatten: True` on Playwright `CDPSession` and assuming child events work | Appears to attach workers cleanly | Zero worker network/runtime events ever arrive (silently dropped in `coreBundle.js`) | **Never** — verify transport first |
+| Updating `config.py` fields without updating `test_config_honesty.py` | Saves 2 minutes | Immediate CI failure on `len(field_names) in (43, 45)` and `_EXPECTED_COMMITTED_FIELDS` | **Never** |
+| Ignoring `main_chrome_cdp` safety when enabling worker `Runtime.enable` | Less branching in `browser_manager.py` | Breaks stealth/zero-`Runtime.enable` guarantee and fails `test_pure_cdp_mode.py` | **Never** |
+| Skipping `README.md` / `SKILL.md` gate token checks | Fast doc edits | Fails `test_docs_storage_artifacts_and_gui_honesty` / `test_docs_script_run_only_and_policy` | **Never** |
+
+---
+
+## Integration Gotchas
+
+| Integration | Common Mistake | Correct Approach |
+|-------------|----------------|------------------|
+| **Playwright `1.65.2` `CDPSession`** | Calling `cdp.send("Network.enable", session_id=sid)` or expecting flattened worker events on the page session | Playwright Python `CDPSession` has no `session_id` param and drops child `sessionId` frames in `CRConnection._onMessage`. Use a raw browser-level CDP WebSocket or honest Playwright `Worker` API scope. |
+| **Chromium `chrome.exe` / `msedge.exe` `--app=` on Windows** | Waiting on `subprocess.Popen.wait()` when an instance of Chrome/Edge is already open | Existing browser absorbs the launch and the child exits immediately. Track lifecycle via dedicated `--user-data-dir` for the UI window or SSE heartbeat + explicit Quit action. |
+| **CDP `Network.*ExtraInfo`** | Keying directly on `pending_cdp[request_id]` | Redirects reuse `requestId`; `ExtraInfo` can fire before base event or after finish. Track hops `(request_id, hop_index)` and bound orphan buffer. |
+| **CDP `Set-Cookie` in `responseReceivedExtraInfo`** | Storing into a case-insensitive dict overwriting previous values | Multiple `Set-Cookie` headers are newline-separated (`"\n"`) in `headers["set-cookie"]`; preserve raw list/value without collapsing. |
+| **`StorageManager.save_request_body()`** | Enabling dedup without updating `PersistenceWorker` | `txn.post_data_file` uses `predict_request_body_path()` before disk write! Track predicted->actual redirect map in `PersistenceWorker` and rewrite in `finalize_transaction`. |
+| **`EventSource` auth in browsers** | Putting auth token in a custom `Authorization` header | Browser `EventSource` cannot send custom headers. Exchange URL `#token=...` for an `HttpOnly; SameSite=Strict` cookie (never query-string token logged in `Referer`/server logs). |
+| **Windows `os.replace()` & Inspector file reads** | Leaving a body/JSONL file handle open during streaming reads | Read and close immediately per request (stateless bounded read), catching `FileNotFoundError` / `PermissionError` gracefully while session is actively writing or finalizing. |
+| **`StorageManager.capabilities`** | Reporting `"workers": "supported"` or `"cache_storage": "supported"` unconditionally | Set accurate granular capability values matching actual mode (`main_chrome_cdp` vs `isolated`/`main_chrome`, metadata-only vs bodies). |
+| **Existing `pytest` suites** | Modifying `AppConfig`, `enable_dedup`, `gui.py`, or `README.md` without checking locked contract tests | Run `pytest -c pytest-recorder.ini` early; check `test_config_honesty.py`, `test_deduplication.py`, `test_phase5_repo_gates.py`, `test_schema_v3_foundation.py`, `test_gui_*.py`, `test_pure_cdp_mode.py`. |
+
+---
+
+## Performance Traps
+
+| Trap | Symptoms | Prevention | When It Breaks |
+|------|----------|------------|----------------|
+| **Web UI keeping full bodies/headers in Python RAM** | Python RSS grows unboundedly; GC pauses stall SSE | Keep metadata-only ring buffer (`maxlen=2000`); lazy disk read with 1–2 MB preview cap per Inspector request | > 200 MB session or video/bundle-heavy SPA |
+| **Unbounded SSE broadcast queue or synchronous socket writes** | One throttled browser tab stalls recording event queue and freezes UI | Per-client bounded `Queue(maxsize=512)`; drop-oldest with `resync` event; zero locks held across socket I/O | > 500 req/s burst or backgrounded Chrome tab |
+| **Cache Storage cloning large responses in `page.evaluate()`** | Renderer tab freezes; base64 IPC blows `PersistenceWorker` `max_persist_queue_bytes` | Check `content-length` + skip opaque; bounded `getReader()` stream read with per-entry & per-session byte caps | Any PWA caching > 10 MB WASM/video/bundle |
+| **IDB binary blob JSON serialization** | `json.dumps` blocks Playwright thread; single blob blows 25 MB `max_indexeddb_size` | Binary summaries or capped separate artifact files written via `PersistenceWorker`; never inline multi-MB base64 | > 5 MB binary blob in IndexedDB |
+| **CSSOM serializing massive `adoptedStyleSheets` on every SPA mutation** | `capture_frame_dom()` hits the 2s slow warning or times out on every route change | Cache/hash stylesheet text per snapshot (or cap total CSSOM bytes); deduplicate unchanged `adoptedStyleSheets` text | Pages with > 2 MB CSS-in-JS / Tailwind / shadow sheets |
+| **SSE `/api/transactions` initial full-manifest load on huge capture** | Browser tab hangs opening a 100k-line `manifest.jsonl` | Paginated endpoint (`?offset=&limit=200`) + filter server-side or virtualized table rendering in JS | > 5,000 requests in one session |
+| **Windows Defender scanning thousands of tiny dedup/artifact temp writes** | `PersistenceWorker` queue backs up during `stream_artifact` bursts | Reuse `save_stream_artifact` atomic chunked writes; batch `flush()` (already every 256 tasks); skip writing cache hits (`enable_dedup`) | High-rate screencast / WS / Cache Storage bursts |
+
+---
+
+## Security Mistakes
+
+| Mistake | Risk | Prevention |
+|---------|------|------------|
+| **No `Host` header check on `127.0.0.1` server** | DNS rebinding lets any webpage read unredacted passwords, cookies, tokens, and session bodies | Strict exact match on `Host: 127.0.0.1:<bound_port>` (reject with `421`/`403`) |
+| **No per-launch auth token / CSRF protection** | Any local webpage can `POST /api/stop`, change `output_dir`, or trigger `/api/export-har` | `secrets.token_urlsafe(32)` delivered via URL fragment -> `HttpOnly; SameSite=Strict` cookie + `Origin` / `Sec-Fetch-Site` check on mutations |
+| **Unescaped `innerHTML` in Request Inspector / Console / Headers viewer** | Recorded malicious site executes JS in privileged Web UI origin (stealing session token + calling `/api/open-folder` or `/api/export-har`) | Strict `textContent` DOM rendering, CSP `script-src 'self'`, and `<iframe sandbox="">` for HTML preview |
+| **Passing user-supplied paths to `/api/open-folder`, `/api/body`, `/api/export-har`** | Arbitrary local file read (Chrome `Login Data`, SSH keys), arbitrary file overwrite, or Explorer RCE | Server-side allowlist / `os.path.realpath` + `commonpath` containment, reject symlinks/UNC/drive letters, argv-list `subprocess` (never `shell=True`) |
+| **Using `SimpleHTTPRequestHandler` as base class** | Exposes directory listings and local repo/capture files outside intended UI assets | Explicit route allowlist on `BaseHTTPRequestHandler` with embedded/whitelisted asset filenames |
+| **`allow_reuse_address = True` on Windows** | Another local process can bind the same loopback port (`SO_REUSEADDR` hijacking on Win32) | Explicitly set `allow_reuse_address = False` on `ThreadingHTTPServer` subclass on Windows |
+| **Token passed in URL query string (`?token=...`)** | Token leaks into `Referer`, browser history previews, or diagnostic logs | Pass in URL fragment (`#token=...`), exchange via `POST /api/auth` with `X-BR-Token` into `HttpOnly; SameSite=Strict` cookie, then `history.replaceState` to strip fragment |
+| **Printing auth token URL broadly into persistent `application.log`** | Any reader of `application.log` gets full live UI control token | Never log the token value itself; log only `http://127.0.0.1:<port>/` |
+| **Breaking `full unredacted capture` policy by "sanitizing" headers in backend** | Violates core product policy (`PROJECT.md` Constraints) — strips `Authorization`, `Cookie`, passwords | Keep backend/storage 100% unredacted; protect via **transport/origin isolation and safe DOM escaping**, never data redaction |
+
+---
+
+## UX Pitfalls
+
+| Pitfall | User Impact | Better Approach |
+|---------|-------------|-----------------|
+| **Breaking `main.py` / Tkinter fallback silently** | Existing tests (`test_gui_async_ux.py`, `test_gui_v3_controls.py`) and users without Chrome/Edge fail | Keep `gui.py` intact (or opt-in `--tk` flag) until Web UI parity is verified; keep `test_gui_*.py` passing |
+| **Non-clickable or misleading `captures/<date>` path before recording starts** | Clicking Open Folder fails with error or opens stale previous session | Show disabled state in `IDLE` before first session, or open parent `output_dir`; switch to exact active/completed `capture_dir` once created |
+| **Theme flash (`☀ \| ☾`) on `--app=` launch** | Bright white flash in Dark Mode | Persist theme preference in `localStorage` (UI origin) and apply class/CSS variables synchronously before first paint |
+| **Request table freezing during high-rate bursts** | UI becomes unresponsive on pages firing 500+ requests/sec | Batch SSE updates with `requestAnimationFrame` (~60 fps cap) and cap live DOM rows (2,000 rows matching `gui.py`, with explicit eviction indicator) |
+| **Silently hiding truncated Inspector bodies** | Operator thinks a 10 MB JSON response was actually 1 MB | Display explicit badge (`Truncated preview: showing 1.0 MB of 10.4 MB`) + full file path/download button + exact `body_status` |
+| **Inconsistent `main_chrome` onboarding banner** | Users stuck waiting for `chrome://inspect/#remote-debugging` with no Cancel or Copy URL action | Mirror `gui.py`'s banner: numbered 3-step instructions, one-click Copy URL button (with Clipboard API + fallback), and Cancel launch button |
+
+---
+
+## "Looks Done But Isn't" Checklist
+
+- [ ] **Worker/SW CDP capture:** Often only logs `Target.attachedToTarget` lifecycle events — verify a **real** `fetch()` inside a Dedicated Worker AND inside a Service Worker appears in captured output with non-empty URL/status!
+- [ ] **Worker `main_chrome_cdp` safety:** Verify `test_pure_cdp_mode.py` still passes and zero `Runtime.enable` calls ever fire in `main_chrome_cdp`.
+- [ ] **CDP `extraInfo` redirect chains:** Verify with a real `302 -> 200` test where hop 1 sets `Set-Cookie: hop=1` and hop 2 sets `Set-Cookie: hop=2` — hop 1 and hop 2 must **never** swap headers regardless of event arrival order.
+- [ ] **Local Web UI DNS rebinding:** Verify `Host: evil.example:<port>` returns `403`/`421` on `/api/*`, `/events`, and `/`!
+- [ ] **Local Web UI CSRF & token auth:** Verify unauthenticated `GET /api/session`, cross-origin `POST /api/stop`, and `GET /events` without cookie all fail with `401`/`403`.
+- [ ] **Local Web UI XSS:** Verify a recorded response/header/URL containing `<img src=x onerror="window.__xss=1">` and `</script><script>window.__xss=1</script>` leaves `window.__xss === undefined` when inspected in Headers, Body, JSON, Timing, and Console tabs.
+- [ ] **Local Web UI `--app=` close on Windows:** Verify launching while Chrome is **already running** does NOT immediately kill the Python server, and closing via Quit cleanly flushes `session.json` with zero lingering `python.exe` processes.
+- [ ] **Inspector lazy disk read:** Verify inspecting a 10 MB captured resource returns a bounded preview and leaves server Python RSS flat after closing the inspector.
+- [ ] **Cache Storage opaque responses:** Verify a cross-origin `no-cors` cached entry records `opaque: true` / `body_status: "UNAVAILABLE"` instead of pretending it saved a 0-byte body.
+- [ ] **IndexedDB live hooks + binary:** Verify a page writing a `Blob` inside a multi-step `IDBTransaction` succeeds without `TransactionInactiveError`, and large binary blobs respect `max_indexeddb_size` without stalling Playwright.
+- [ ] **`adoptedStyleSheets` CSSOM:** Verify a page containing **both** a cross-origin `<link>` stylesheet without CORS and an open/closed ShadowRoot with `adoptedStyleSheets` produces a complete, non-empty DOM snapshot with zero uncaught `SecurityError`.
+- [ ] **Extended dedup (`request_bodies/`):** Verify two identical POST requests produce **1 file** in `request_bodies/`, `manifest.jsonl` points BOTH rows to that existing file, AND `ReplaySession` / `RecordingLoader` loads BOTH bodies with zero `MissingBinaryBody`!
+- [ ] **Zero-byte dedup:** Verify two 0-byte payloads in `request_bodies/`, `websocket/`, and `indexeddb/` increment `dedup_hits` by 1 and `dedup_bytes_saved` by **0**.
+- [ ] **Contract & repo-gate tests:** Verify `test_config_honesty.py`, `test_deduplication.py`, `test_phase5_repo_gates.py`, `test_schema_v3_foundation.py`, `test_gui_async_ux.py`, `test_gui_v3_controls.py`, and `test_pure_cdp_mode.py` all pass on Windows Python `3.10` and `3.12` (CI matrix in `.github/workflows/ci.yml`).
+- [ ] **Existing `SCHEMA_VERSION` compat:** If any new field is added to `session.json` / `manifest.jsonl`, verify `replay/loader.py` and `validate_schema_version()` remain compatible with `v1`, `v2`, and `v3` captures (and keep `SCHEMA_VERSION` explicit if bumped).
+
+---
+
+## Recovery Strategies
+
+| Pitfall | Recovery Cost | Recovery Steps |
+|---------|---------------|----------------|
+| Playwright `CDPSession` cannot send to worker `sessionId` | **HIGH** | Stop patching Playwright `CDPSession`; either add a loopback stdlib WebSocket CDP helper (reusing `pure_cdp_client.py` routing design) or scope worker capability flag honestly to Playwright `Worker` events. |
+| `request_bodies/` dedup breaks `manifest.jsonl` with dangling paths | **MEDIUM** | Immediately add `_req_body_path_map` in `PersistenceWorker` to rewrite `txn.post_data_file` during `finalize_transaction`; add a unit + `RecordingLoader` round-trip test. |
+| `extraInfo` cross-contaminates redirect hop headers | **MEDIUM** | Refactor flat `pending_cdp[request_id]` to per-hop records keyed by `(request_id, hop_index)` with bounded orphan buffer; add deterministic out-of-order unit tests for `302 -> 200`. |
+| Local Web UI security gap found late (XSS / DNS rebinding / CSRF) | **MEDIUM** | Centralize request validation (`_check_host`, `_check_auth`, `_check_origin`, `_send_security_headers`) in one handler helper; replace any `innerHTML` with `textContent` and sandboxed `iframe`. |
+| `test_config_honesty.py` / `test_deduplication.py` / `test_phase5_repo_gates.py` break on merge | **LOW** | Update `_EXPECTED_COMMITTED_FIELDS`, `len(field_names)`, `config.py` docstring, dedup test assertions, and LF-ended `README.md`/`SKILL.md` tokens atomically in the owning phase. |
+| Zombie Web UI server process after `--app=` close on Windows | **LOW** | Decouple server lifetime from `Popen.wait()`; add dedicated UI `--user-data-dir`, SSE heartbeat shutdown grace timer (configurable), and explicit Quit button. |
+
+---
+
+## Pitfall-to-Phase Mapping
+
+| Pitfall | Prevention Phase | Verification |
+|---------|------------------|--------------|
+| P1: Playwright `1.65.2` `CDPSession` drops flattened worker events | Worker & Service Worker CDP Capture phase | Real Chromium test verifying a `fetch()` inside Dedicated Worker & Service Worker is captured end-to-end (or capability truthfully scoped) |
+| P2: `Target.setAutoAttach` recursion, `waitForDebuggerOnStart` deadlock, duplicate SW events | Worker & Service Worker CDP Capture phase | Multi-tab page sharing one SW produces 1 logical `targetId` attachment; SW activates without hang; `main_chrome_cdp` emits zero `Runtime.enable` |
+| P3: `extraInfo` arrival-order races & redirect `requestId` reuse | CDP Provenance & `extraInfo` Wire Headers phase | Deterministic unit tests permuting arrival order of `requestWillBeSent` / `ExtraInfo` / `responseReceived` / `redirectResponse` + real `302 -> 200` test |
+| P4: Local Web UI security (DNS rebinding, CSRF, token, XSS, path traversal, Windows `SO_REUSEADDR`) | Local Web UI Backend & Security phase | Automated HTTP tests for bad `Host`, missing token, cross-origin `POST`, `../` traversal, XSS payload rendering check, and `allow_reuse_address == False` |
+| P5: `request_bodies/` dangling `post_data_file` + `websocket/` / `indexeddb/` dedup isolation + 0-byte/ext/symlink | Extended Deduplication phase | `RecordingLoader` + `ReplaySession` round-trip on deduplicated POSTs, WS frames, and IDB snapshots; symlink/missing-file/0-byte tests; updated `test_deduplication.py` |
+| P6: Cache Storage opaque/RAM blowup, IDB transaction lock/binary blobs, `adoptedStyleSheets` `SecurityError`, Web Vitals buffering | Cache Storage / IndexedDB / CSSOM / Web Vitals phase | Integration tests with `no-cors` opaque cache, live IDB Blob writes, cross-origin stylesheet + closed shadow `adoptedStyleSheets`, and `pagehide` LCP/CLS flush |
+| P7: `--app=` zombie server lifecycle on Windows, Inspector RAM retention, SSE slow-consumer blocking | Local Web UI Backend & Frontend phase | Stress test with 2,500 requests + 10 MB body (bounded RSS), abrupt SSE disconnect test, Quit button shutdown test, and simulated pre-running browser exit |
+| Existing test suite & Windows CI compatibility (`test_config_honesty.py`, `test_phase5_repo_gates.py`, `test_gui_*.py`, `test_schema_v3_foundation.py`) | Every phase touching `config.py`, `storage.py`, `gui.py`, or docs + final Docs/Polish phase | Full `pytest -c pytest-recorder.ini` green on Python `3.10` and `3.12` (Windows CI matrix) |
 
 ---
 
 ## Sources
 
-- **Local codebase inspection (HIGH confidence):**
-  - `network_recorder.py` (lines 250–990: `handle_page_close`, `stop_recording`, `attach_cdp_*`, `handle_request`, `handle_response`, `handle_request_finished`, `handle_request_failed`)
-  - `browser_manager.py` (lines 445–550, 835–890: thread loop, `finally:` cookies/close, `_handle_download`, `print("DEBUG: ...")`)
-  - `storage.py` (lines 1–160, 360–470: `init_files`, `save_resource`, `save_request_body`, `save_dom_snapshot`, `finalize`, `_write_session_summary`)
-  - `gui.py` (lines 190–260: `stop_recording`, `new_session`, `poll_queues`)
-  - `resource_classifier.py` (lines 1–70: `determine_extension`)
-  - `replay/loader.py` (lines 200–310: `iter_*`, `resolve_path`, `load_body`)
-  - `replay/network.py` (lines 1–230: `_BYPASS_PREFIXES`, `handle_route`, `_fulfill_route`)
-  - `replay/session.py` (lines 120–260: `_load_recording`, `_launch_browser`, `_install_network_interceptor`, `_replay_navigations`)
-  - `replay/matcher.py` (lines 250–311: `_recorded_body_sha256`, `_candidates_interchangeable`)
-  - `replay/coordinator.py` (lines 1–111: `notify`, `pending_sequences`)
-  - `test_recorder_unit.py`, `test_replay_foundation.py`, `git diff --stat`, `git status --short`
-- **Local runtime verification (HIGH confidence):**
-  - Installed `playwright` version `1.65.2`; verified `BrowserContext.route_web_socket`, `Page.route_web_socket`, `Download.path() -> pathlib.Path`, `Download.save_as(path) -> None`
-- **Project docs (HIGH confidence):**
-  - `.planning/PROJECT.md`, `.planning/codebase/CONCERNS.md`, `.planning/codebase/TESTING.md`
-- **External Playwright / Python Windows docs via web search (MEDIUM confidence):**
-  - Playwright docs: `route_web_socket` mocking vs `connect_to_server()`, `service_workers="block"`, `Download.path()`/`save_as()` blocking and deletion on context close, Sync API thread-local greenlet ownership
-  - Chromium CDP: `Network.getResponseBody` eviction on navigation/close and streaming (`text/event-stream`) behavior
-  - Python Windows path semantics: `Path.resolve()` + `is_relative_to()` vs lexical `os.path.commonpath()`, drive-relative `C:foo`, UNC paths, and NTFS junctions
+### Direct Codebase & Runtime Verification (HIGH confidence)
+- Installed Playwright `1.65.2` driver source (`playwright/driver/package/lib/coreBundle.js`): verified `CRSession.send`, `CRConnection._onMessage`, `CDPSessionDispatcher`, and Python `CDPSession.send` signature via `inspect.signature`.
+- `browser_manager.py` (lines 297–418, 1006–1038, 2106–2165, 2393–2500, 3105–3155, 3205–3360)
+- `network_recorder.py` (lines 1045–1150, 1550–1600)
+- `storage.py` (lines 23, 403–565, 826–930, 1212–1255)
+- `persistence_worker.py` (lines 1–613)
+- `models.py` (lines 1–267)
+- `config.py` (lines 1–183)
+- `gui.py` (lines 1–800) & `main.py` (lines 1–39)
+- `replay/loader.py` (lines 1–160, 456) & `replay/matcher.py` (lines 445–457)
+- `pure_cdp_client.py` (CDP `sessionId` multiplexing reference)
+- Existing test contracts: `recorder_tests/test_config_honesty.py`, `recorder_tests/test_deduplication.py`, `recorder_tests/test_phase5_repo_gates.py`, `recorder_tests/test_schema_v3_foundation.py`, `recorder_tests/test_gui_async_ux.py`, `recorder_tests/test_gui_v3_controls.py`, `recorder_tests/test_pure_cdp_mode.py`
+- `.github/workflows/ci.yml`, `requirements.txt`, `requirements-dev.txt`
+
+### Official Specs & Community References (MEDIUM–HIGH confidence)
+- Chrome DevTools Protocol: `Network.requestWillBeSentExtraInfo` / `responseReceivedExtraInfo` ordering & `redirectHasExtraInfo` (`requestId` reuse across redirects)
+- Chrome DevTools Protocol: `Target.setAutoAttach` with `flatten: true`, `waitForDebuggerOnStart`, and browser-level vs page-level Service Worker scope
+- MDN / W3C Specs: `CSSStyleSheet.cssRules` cross-origin `SecurityError`, `adoptedStyleSheets`, Fetch API opaque responses in `Cache Storage`, `IndexedDB` transaction auto-commit rules, `PerformanceObserver` `buffered: true` semantics
+
+---
+*Pitfalls research for: Browser Recorder v4.0*
+*Researched: 2026-12-25*
