@@ -191,3 +191,48 @@ def test_export_har_cli_exit_codes(tmp_path: Path):
     bad_out.mkdir()
     r_err = subprocess.run([sys.executable, cli, str(cap), "-o", str(bad_out)], capture_output=True, text=True)
     assert r_err.returncode == 1
+
+
+@pytest.mark.unit
+def test_har_exporter_maps_response_provenance_backward_compatibly(tmp_path: Path):
+    cap = _write_sample_capture(tmp_path / "cap_prov", schema_version=3)
+    manifest_path = cap / "manifest.jsonl"
+    txns = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    txns[0]["response_provenance"] = {
+        "remote_ip": "203.0.113.10",
+        "connection_id": 42,
+        "from_disk_cache": True,
+        "from_prefetch_cache": True,
+        "protocol": "h2",
+        "from_service_worker": True,
+    }
+    txns[1].pop("response_provenance", None)
+    manifest_path.write_text("\n".join(json.dumps(t) for t in txns) + "\n", encoding="utf-8")
+
+    before = _snapshot_tree(cap)
+    out_har = tmp_path / "prov.har"
+    summary = har_exporter.export_capture_to_har(str(cap), str(out_har))
+    assert summary["entries"] == 2
+    assert _snapshot_tree(cap) == before, "Source capture must never be mutated"
+
+    har = json.loads(out_har.read_text(encoding="utf-8"))
+    e0, e1 = har["log"]["entries"]
+
+    assert e0["serverIPAddress"] == "203.0.113.10"
+    assert e0["connection"] == "42"
+    assert isinstance(e0["connection"], str)
+    assert e0["cache"] == {"_fromDiskCache": True, "_fromPrefetchCache": True}
+    assert e0["_protocol"] == "h2"
+    assert e0["_fromServiceWorker"] is True
+    assert e0["_sequence"] == 1
+    assert e0["_tlsSecurityDetails"]["protocol"] == "TLS 1.3"
+    assert e0["request"]["httpVersion"] == "HTTP/1.1"
+    assert e0["response"]["httpVersion"] == "HTTP/1.1"
+    assert har["log"]["creator"]["version"] == "2.0"
+
+    assert "serverIPAddress" not in e1
+    assert "connection" not in e1
+    assert "_protocol" not in e1
+    assert "_fromServiceWorker" not in e1
+    assert e1["cache"] == {}
+    assert e1["_sequence"] == 2

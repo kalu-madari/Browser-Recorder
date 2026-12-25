@@ -218,6 +218,29 @@ def _build_entry(
         entry["_sequence"] = txn.get("sequence")
     if txn.get("tls_security_details"):
         entry["_tlsSecurityDetails"] = txn.get("tls_security_details")
+    prov = txn.get("response_provenance")
+    if isinstance(prov, dict):
+        remote_ip = prov.get("remote_ip")
+        if isinstance(remote_ip, str) and remote_ip:
+            entry["serverIPAddress"] = remote_ip
+        conn_id = prov.get("connection_id")
+        if conn_id is not None and not isinstance(conn_id, bool):
+            conn_str = str(conn_id)
+            if conn_str:
+                entry["connection"] = conn_str
+        cache_obj: Dict[str, Any] = {}
+        if prov.get("from_disk_cache") is True:
+            cache_obj["_fromDiskCache"] = True
+        if prov.get("from_prefetch_cache") is True:
+            cache_obj["_fromPrefetchCache"] = True
+        if cache_obj:
+            entry["cache"] = cache_obj
+        protocol = prov.get("protocol")
+        if isinstance(protocol, str) and protocol:
+            entry["_protocol"] = protocol
+        from_sw = prov.get("from_service_worker")
+        if isinstance(from_sw, bool):
+            entry["_fromServiceWorker"] = from_sw
     return entry
 
 
