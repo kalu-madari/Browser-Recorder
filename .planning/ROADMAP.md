@@ -57,9 +57,9 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   3. Recording identical request bodies deduplicates inside `request_bodies/`, and `PersistenceWorker` rewrites `txn.post_data_file` via `_req_body_resolved_paths` before `finalize_transaction` so `manifest.jsonl` has zero dangling paths.
   4. Every HTTPS transaction in `manifest.jsonl` preserves `tls_security_details` from `_snapshot_txn()` alongside optional additive CDP provenance fields (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `fromPrefetchCache`, `connectionReused`, `connectionId`, compact timing phases) while `SCHEMA_VERSION` remains `3`.
   5. Multi-hop redirects and out-of-order `Network.requestWillBeSentExtraInfo` / `Network.responseReceivedExtraInfo` events correlate to the correct `(requestId, hop_index)` with unredacted wire headers, multi-value `Set-Cookie`, `headersText`, blocked/SameSite metadata, and bounded orphan buffers cleared on drain/reset.
-**Plans**: 1/2 plans executed
+**Plans**: 2/2 plans executed
 - [x] 18-01-PLAN.md
-- [ ] 18-02-PLAN.md
+- [x] 18-02-PLAN.md
 
 ### Phase 19: Worker & Service Worker CDP Capture
 **Goal**: Capture dedicated Worker, Service Worker, and Shared Worker network requests, console messages, and exceptions via an isolated non-flattened CDP router without disturbing `BrowserManager._browser_cdp_session`, `NetworkRecorder.pending_cdp`, or pure-CDP mode.
@@ -113,7 +113,7 @@ Phases execute in numeric order: 18 → 19 → 20 → 21 → 22 (Phases 19 and 2
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 18. Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix | v4.0 | 1/2 | In Progress | - |
+| 18. Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix | v4.0 | 2/2 | In Progress | - |
 | 19. Worker & Service Worker CDP Capture | v4.0 | 0/0 | Not started | - |
 | 20. Browser-Layer Capture Upgrades | v4.0 | 0/0 | Not started | - |
 | 21. `SessionController` & Hardened Local Web UI | v4.0 | 0/0 | Not started | - |

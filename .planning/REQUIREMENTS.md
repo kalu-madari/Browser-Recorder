@@ -19,9 +19,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### Network Provenance, ExtraInfo & TLS Fix (`NET`)
 
-- [ ] **NET-01**: Fix `network_recorder.py:_snapshot_txn()` so `tls_security_details` is preserved in `manifest.jsonl` for every HTTPS transaction.
-- [ ] **NET-02**: Persist additive optional CDP provenance fields (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `fromPrefetchCache`, `connectionReused`, `connectionId`, plus compact timing phase breakdown) on `TransactionState` / `manifest.jsonl` while keeping `SCHEMA_VERSION = 3`.
-- [ ] **NET-03**: Capture `Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo` (wire headers, multi-value `Set-Cookie`, `headersText`, blocked/SameSite metadata) using hop-aware `(requestId, hop_index)` correlation and bounded out-of-order orphan buffers.
+- [x] **NET-01**: Fix `network_recorder.py:_snapshot_txn()` so `tls_security_details` is preserved in `manifest.jsonl` for every HTTPS transaction.
+- [x] **NET-02**: Persist additive optional CDP provenance fields (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `fromPrefetchCache`, `connectionReused`, `connectionId`, plus compact timing phase breakdown) on `TransactionState` / `manifest.jsonl` while keeping `SCHEMA_VERSION = 3`.
+- [x] **NET-03**: Capture `Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo` (wire headers, multi-value `Set-Cookie`, `headersText`, blocked/SameSite metadata) using hop-aware `(requestId, hop_index)` correlation and bounded out-of-order orphan buffers.
 
 ### Worker & Service Worker CDP Capture (`WRK`)
 
@@ -78,9 +78,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 | DED-04 | Phase 18 | Complete |
 | DED-05 | Phase 18 | Complete |
 | DED-06 | Phase 18 | Complete |
-| NET-01 | Phase 18 | Pending |
-| NET-02 | Phase 18 | Pending |
-| NET-03 | Phase 18 | Pending |
+| NET-01 | Phase 18 | Complete |
+| NET-02 | Phase 18 | Complete |
+| NET-03 | Phase 18 | Complete |
 | WRK-01 | Phase 19 | Pending |
 | WRK-02 | Phase 19 | Pending |
 | WRK-03 | Phase 19 | Pending |
