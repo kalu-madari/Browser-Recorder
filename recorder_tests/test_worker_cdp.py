@@ -1385,3 +1385,449 @@ def test_browser_manager_run_shutdown_calls_worker_cdp_close(
     assert closed["count"] == 1
     storage.finalize()
 
+
+# ---------------------------------------------------------------------------
+# Live isolated headless Chromium integration tests (Plan 19-02, Task 2)
+# ---------------------------------------------------------------------------
+
+
+_LIVE_WORKER_INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Worker CDP Live Test</title></head>
+<body>
+<p>worker-cdp-test</p>
+<script>
+window.__done = { worker: false, sw: false };
+window.__ready = { worker: false, sw: false };
+window.__worker = new Worker('/worker.js');
+window.__worker.onmessage = (ev) => {
+  if (ev.data === 'ready') window.__ready.worker = true;
+  if (ev.data === 'done') window.__done.worker = true;
+};
+
+navigator.serviceWorker.addEventListener('message', (ev) => {
+  if (ev.data === 'sw-ready') window.__ready.sw = true;
+  if (ev.data === 'sw-done') window.__done.sw = true;
+});
+
+window.__swRegPromise = navigator.serviceWorker.register('/sw.js').then(async (reg) => {
+  await navigator.serviceWorker.ready;
+  const sw = reg.active || navigator.serviceWorker.controller;
+  if (sw) {
+    sw.postMessage('ping');
+  }
+  return reg;
+});
+
+window.__triggerGo = async () => {
+  window.__worker.postMessage('go');
+  const reg = await window.__swRegPromise;
+  const sw = reg.active || navigator.serviceWorker.controller;
+  if (sw) {
+    sw.postMessage('go');
+  }
+};
+</script>
+</body>
+</html>
+"""
+
+_LIVE_DEDICATED_WORKER_JS = """
+self.postMessage('ready');
+self.onmessage = async (ev) => {
+  if (ev.data !== 'go') return;
+  console.log('ded-secret-token=tok_ded_12345');
+  const f = fetch('/worker-api', {
+    headers: { 'X-Worker-Auth': 'Bearer wrk-secret-1' }
+  }).then((r) => r.text());
+  const x = new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', '/worker-xhr', true);
+    xhr.onload = () => resolve(xhr.responseText);
+    xhr.onerror = () => reject(new Error('xhr-failed'));
+    xhr.send();
+  });
+  setTimeout(() => { throw new Error('ded-boom-xyz'); }, 50);
+  await Promise.all([f, x]);
+  self.postMessage('done');
+};
+"""
+
+_LIVE_SW_JS = """
+self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('message', (e) => {
+  if (e.data === 'ping') {
+    if (e.source) e.source.postMessage('sw-ready');
+    return;
+  }
+  if (e.data === 'go') {
+    console.log('sw-secret-token=tok_sw_67890');
+    e.waitUntil(
+      fetch('/sw-api', {
+        headers: { 'X-SW-Auth': 'Bearer sw-secret-2' }
+      })
+        .then((r) => r.text())
+        .then(() => {
+          setTimeout(() => { throw new Error('sw-boom-xyz'); }, 50);
+          if (e.source) e.source.postMessage('sw-done');
+        })
+    );
+  }
+});
+"""
+
+
+def _start_worker_test_server() -> Tuple[Any, int]:
+    import http.server
+    import socketserver
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/worker.js":
+                body = _LIVE_DEDICATED_WORKER_JS.encode("utf-8")
+                ctype = "application/javascript; charset=utf-8"
+                reply = None
+            elif path == "/sw.js":
+                body = _LIVE_SW_JS.encode("utf-8")
+                ctype = "application/javascript; charset=utf-8"
+                reply = None
+            elif path in ("/worker-api", "/worker-xhr", "/sw-api"):
+                name = path.lstrip("/")
+                body = json.dumps({"ok": True, "endpoint": name}).encode("utf-8")
+                ctype = "application/json"
+                reply = f"from-{name}"
+            else:
+                body = _LIVE_WORKER_INDEX_HTML.encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+                reply = None
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if reply:
+                self.send_header("X-Server-Reply", reply)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    server = _ThreadedServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+def _wait_bm_ready(ctrl_q: Any, timeout: float = 20.0) -> bool:
+    import queue
+    import time
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            msg = ctrl_q.get(timeout=0.2)
+            if msg.get("state") == "READY":
+                return True
+            if msg.get("state") == "ERROR":
+                raise AssertionError(f"Browser error: {msg.get('error')}")
+        except queue.Empty:
+            pass
+    return False
+
+
+def _header_get_ci(headers: Any, name: str) -> Optional[str]:
+    if not isinstance(headers, dict):
+        return None
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v)
+    return None
+
+
+@pytest.mark.integration
+def test_live_dedicated_and_service_worker_cdp_capture(tmp_path: Any) -> None:
+    import queue
+    import time
+    from pathlib import Path
+
+    import browser_manager as bm_mod
+    from config import AppConfig
+    from network_recorder import NetworkRecorder, finalize_capture_session
+    from storage import StorageManager
+
+    server, port = _start_worker_test_server()
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "captures"),
+        headless=True,
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud"),
+        enable_dom_snapshots=False,
+        enable_interactions=False,
+        enable_web_storage_capture=False,
+        enable_indexeddb_capture=False,
+        enable_cache_storage_capture=False,
+        enable_live_cookies=False,
+        enable_sse_capture=False,
+        enable_worker_capture=True,
+        enable_messaging_capture=False,
+        enable_webrtc_capture=False,
+        enable_timing_capture=False,
+        enable_env_metadata=False,
+        enable_screencast=False,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    ctrl_q: queue.Queue = queue.Queue(maxsize=64)
+    bm = bm_mod.BrowserManager(
+        recorder,
+        ctrl_q,
+        start_url=f"http://127.0.0.1:{port}/",
+        browser_mode="isolated",
+        cfg=cfg,
+    )
+
+    worker_api_paths = ("/worker-api", "/worker-xhr", "/sw-api")
+    pending_before_stop_urls: List[str] = []
+
+    def _collect_pending_urls() -> List[str]:
+        urls: List[str] = []
+        with recorder.lock:
+            for item in recorder.pending_cdp.values():
+                if isinstance(item, dict):
+                    u = item.get("url")
+                    if u:
+                        urls.append(str(u))
+        return urls
+
+    try:
+        bm.start()
+        assert _wait_bm_ready(ctrl_q), "Browser did not reach READY state"
+        workers_path = Path(storage.capture_dir) / "workers.jsonl"
+
+        # Wait until BOTH dedicated worker and service worker have router-attached rows.
+        attach_deadline = time.time() + 15.0
+        while time.time() < attach_deadline:
+            rows = _read_jsonl(workers_path)
+            attached_types = {
+                r.get("target_type")
+                for r in rows
+                if r.get("source") == WORKER_SOURCE and r.get("event") == "attached"
+            }
+            if {"worker", "service_worker"}.issubset(attached_types):
+                break
+            time.sleep(0.15)
+        else:
+            pytest.fail(f"Timed out waiting for worker+sw attach; rows={_read_jsonl(workers_path)}")
+
+        # Allow child Network.enable / Runtime.enable RPCs to settle (waitForDebuggerOnStart=False).
+        time.sleep(0.5)
+
+        bm._enqueue_command(
+            {"action": "evaluate", "js": "window.__triggerGo()"},
+            critical=True,
+        )
+
+        # Wait until dedicated + SW network, console, and exception events are flushed.
+        event_deadline = time.time() + 15.0
+        while time.time() < event_deadline:
+            pending_before_stop_urls.extend(_collect_pending_urls())
+            rows = _read_jsonl(workers_path)
+            router_rows = [r for r in rows if r.get("source") == WORKER_SOURCE]
+            ded_rows = [r for r in router_rows if r.get("target_type") == "worker"]
+            sw_rows = [r for r in router_rows if r.get("target_type") == "service_worker"]
+
+            ded_ok = (
+                any(r.get("event") == "response" and "/worker-api" in str(r.get("url", "")) for r in ded_rows)
+                and any(r.get("event") == "response" and "/worker-xhr" in str(r.get("url", "")) for r in ded_rows)
+                and any(r.get("kind") == "console" and "tok_ded_12345" in str(r.get("text", "")) for r in ded_rows)
+                and any(r.get("kind") == "exception" and "ded-boom-xyz" in str(r.get("message", "")) for r in ded_rows)
+            )
+            sw_ok = (
+                any(r.get("event") == "response" and "/sw-api" in str(r.get("url", "")) for r in sw_rows)
+                and any(r.get("kind") == "console" and "tok_sw_67890" in str(r.get("text", "")) for r in sw_rows)
+                and any(r.get("kind") == "exception" and "sw-boom-xyz" in str(r.get("message", "")) for r in sw_rows)
+            )
+            if ded_ok and sw_ok:
+                break
+            time.sleep(0.15)
+
+        pending_before_stop_urls.extend(_collect_pending_urls())
+        result = finalize_capture_session(
+            recorder, bm, storage, stop_browser=True, drain_timeout=5.0, join_timeout=15.0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.ok is True, f"Finalize failed: {result.storage_errors}"
+    assert bm._browser_cdp_session is None
+
+    # Zero worker API leakage into pending_cdp or manifest.jsonl.
+    with recorder.lock:
+        assert not recorder.pending_cdp
+    for u in pending_before_stop_urls:
+        assert not any(ep in u for ep in worker_api_paths), f"Worker URL leaked into pending_cdp: {u}"
+
+    # Zero WorkerCDPRouter / CDP leakage into manifest.jsonl:
+    # - /sw-api must be completely absent from manifest.jsonl.
+    # - Playwright's native page/context request listener may emit dedicated worker
+    #   /worker-api and /worker-xhr as PLAYWRIGHT_ONLY (no CDP correlation or provenance).
+    manifest_rows = _read_jsonl(Path(storage.capture_dir) / "manifest.jsonl")
+    for mrow in manifest_rows:
+        murl = str(mrow.get("url", ""))
+        assert "/sw-api" not in murl, f"Service worker URL leaked into manifest.jsonl: {murl}"
+        if any(ep in murl for ep in worker_api_paths):
+            assert mrow.get("correlation_state") == "PLAYWRIGHT_ONLY", (
+                f"Worker URL unexpectedly CDP-correlated in manifest.jsonl: {mrow}"
+            )
+            assert mrow.get("response_provenance") is None, (
+                f"Worker URL unexpectedly carried CDP provenance in manifest.jsonl: {mrow}"
+            )
+
+    # Verify workers.jsonl router records.
+    all_rows = _read_jsonl(Path(storage.capture_dir) / "workers.jsonl")
+    router_rows = [r for r in all_rows if r.get("source") == WORKER_SOURCE]
+    assert router_rows, "Expected cdp_worker_router records in workers.jsonl"
+
+    for row in router_rows:
+        assert row.get("worker_id"), f"Missing worker_id: {row}"
+        assert row.get("target_type") in ("worker", "service_worker", "shared_worker"), f"Bad target_type: {row}"
+        assert row.get("session_id"), f"Missing session_id: {row}"
+        assert row.get("source") == WORKER_SOURCE
+
+    # Zero duplicate attached rows for the same target_id.
+    attached_rows = [r for r in router_rows if r.get("event") == "attached" and r.get("target_id")]
+    attached_tids = [r["target_id"] for r in attached_rows]
+    assert len(attached_tids) == len(set(attached_tids)), f"Duplicate target_id attaches: {attached_tids}"
+
+    ded_rows = [r for r in router_rows if r.get("target_type") == "worker"]
+    sw_rows = [r for r in router_rows if r.get("target_type") == "service_worker"]
+    assert ded_rows, f"Missing dedicated worker rows: {router_rows}"
+    assert sw_rows, f"Missing service worker rows: {router_rows}"
+
+    # Dedicated Worker assertions (fetch, XHR, console, exception).
+    ded_api_req = next(
+        (r for r in ded_rows if r.get("event") == "request" and "/worker-api" in str(r.get("url", ""))),
+        None,
+    )
+    assert ded_api_req is not None, f"Missing /worker-api request in {ded_rows}"
+    assert _header_get_ci(ded_api_req.get("headers"), "X-Worker-Auth") == "Bearer wrk-secret-1"
+    assert any(r.get("event") == "response" and "/worker-api" in str(r.get("url", "")) for r in ded_rows)
+    assert any(r.get("event") == "request" and "/worker-xhr" in str(r.get("url", "")) for r in ded_rows)
+    assert any(r.get("event") == "response" and "/worker-xhr" in str(r.get("url", "")) for r in ded_rows)
+    assert any(r.get("kind") == "console" and "tok_ded_12345" in str(r.get("text", "")) for r in ded_rows)
+    assert any(r.get("kind") == "exception" and "ded-boom-xyz" in str(r.get("message", "")) for r in ded_rows)
+
+    # Service Worker assertions (fetch, console, exception).
+    sw_api_req = next(
+        (r for r in sw_rows if r.get("event") == "request" and "/sw-api" in str(r.get("url", ""))),
+        None,
+    )
+    assert sw_api_req is not None, f"Missing /sw-api request in {sw_rows}"
+    assert _header_get_ci(sw_api_req.get("headers"), "X-SW-Auth") == "Bearer sw-secret-2"
+    assert any(r.get("event") == "response" and "/sw-api" in str(r.get("url", "")) for r in sw_rows)
+    assert any(r.get("kind") == "console" and "tok_sw_67890" in str(r.get("text", "")) for r in sw_rows)
+    assert any(r.get("kind") == "exception" and "sw-boom-xyz" in str(r.get("message", "")) for r in sw_rows)
+
+    # Clean Stop/teardown detached lifecycle events for both worker and service_worker.
+    assert any(r.get("event") == "detached" for r in ded_rows), f"Missing dedicated worker detach: {ded_rows}"
+    assert any(r.get("event") == "detached" for r in sw_rows), f"Missing service worker detach: {sw_rows}"
+
+
+@pytest.mark.integration
+def test_live_persistent_context_browser_cdp_fallback(tmp_path: Any) -> None:
+    import time
+
+    from playwright.sync_api import sync_playwright
+
+    server, port = _start_worker_test_server()
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    router: Optional[WorkerCDPRouter] = None
+    ctx = None
+
+    try:
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(tmp_path / "_ud_persist"),
+                headless=True,
+            )
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page_cdp = ctx.new_cdp_session(page)
+
+            # Mimic BrowserManager.run() in persistent isolated mode where self.browser is None.
+            router = WorkerCDPRouter(
+                emit_event=lambda pid, rec: events.append((pid, rec)),
+                get_browser=lambda: None or getattr(ctx, "browser", None),
+                browser_mode="isolated",
+                enabled=True,
+            )
+            router.attach_page("page-001", page_cdp)
+            assert router.browser_cdp_attached is True
+
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+
+            attach_deadline = time.time() + 15.0
+            while time.time() < attach_deadline:
+                if any(
+                    r.get("target_type") == "service_worker" and r.get("event") == "attached"
+                    for _pid, r in events
+                ):
+                    break
+                page.wait_for_timeout(150)
+            else:
+                pytest.fail(f"Service worker did not attach under persistent context; events={events}")
+
+            page.wait_for_timeout(400)
+            page.evaluate("() => window.__triggerGo()")
+
+            req_deadline = time.time() + 15.0
+            while time.time() < req_deadline:
+                if any(
+                    r.get("target_type") == "service_worker"
+                    and r.get("event") == "request"
+                    and "/sw-api" in str(r.get("url", ""))
+                    for _pid, r in events
+                ):
+                    break
+                page.wait_for_timeout(150)
+
+            assert any(
+                r.get("target_type") == "service_worker" and r.get("event") == "attached"
+                for _pid, r in events
+            )
+            assert any(
+                r.get("target_type") == "service_worker"
+                and r.get("event") == "request"
+                and "/sw-api" in str(r.get("url", ""))
+                for _pid, r in events
+            )
+
+            router.detach_all(emit_events=True)
+            router.close()
+            ctx.close()
+            ctx = None
+    finally:
+        if router is not None:
+            try:
+                router.close()
+            except Exception:
+                pass
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        server.shutdown()
+        server.server_close()
+
