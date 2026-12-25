@@ -3,13 +3,13 @@ gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
 current_phase: 21
-current_phase_name: "`SessionController` & Hardened Local Web UI"
+current_phase_name: SessionController & Hardened Local Web UI
 status: executing
 stopped_at: Phase 20 complete, ready to plan Phase 21
-last_updated: "2026-12-25T14:43:42.674Z"
+last_updated: "2026-12-25T14:50:04.491Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 20 complete, transitioned to Phase 21
-state_head: 28a23a605c46f787aafcc851f42d51b0bc681e25
+last_activity_desc: Phase 21 execution started
+state_head: 6d8985fe54c34ea5ffb35160da48a2312e30cf72
 progress:
   total_phases: 5
   completed_phases: 3
@@ -25,14 +25,14 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 19 — Worker & Service Worker CDP Capture
+**Current focus:** Phase 21 — SessionController & Hardened Local Web UI
 
 ## Current Position
 
-Phase: 21 (`SessionController` & Hardened Local Web UI) — READY TO EXECUTE
-Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-25 — Phase 20 complete, transitioned to Phase 21
+Phase: 21 (SessionController & Hardened Local Web UI) — EXECUTING
+Plan: 1 of 3
+Status: Executing Phase 21
+Last activity: 2026-12-25 — Phase 21 execution started
 
 Progress: [██████░░░░] 60%
 
