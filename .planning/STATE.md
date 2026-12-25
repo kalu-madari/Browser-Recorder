@@ -5,17 +5,17 @@ milestone_name: Modern GUI & Full-Fidelity Capture
 current_phase: 22
 current_phase_name: CLI Parity, HAR Polish, Docs Sync & Regression Suite
 status: executing
-stopped_at: Phase 21 complete, ready to plan Phase 22
-last_updated: "2026-12-25T16:08:40.100Z"
+stopped_at: Completed 22-01-PLAN.md
+last_updated: "2026-12-25T16:39:05.284Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 21 complete, transitioned to Phase 22
-state_head: f6fa6489ada31fe8e85bb8e80b89920ddd6964f3
+last_activity_desc: Phase 22 execution started
+state_head: 2a4898e8742f6a57a775d1fa680031e08fd1c570
 progress:
   total_phases: 5
   completed_phases: 4
   total_plans: 12
-  completed_plans: 9
-  percent: 75
+  completed_plans: 10
+  percent: 80
 ---
 
 # Project State
@@ -25,16 +25,16 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 21 — SessionController & Hardened Local Web UI
+**Current focus:** Phase 22 — CLI Parity, HAR Polish, Docs Sync & Regression Suite
 
 ## Current Position
 
-Phase: 22 (CLI Parity, HAR Polish, Docs Sync & Regression Suite) — READY TO EXECUTE
-Plan: Not started
+Phase: 22 (CLI Parity, HAR Polish, Docs Sync & Regression Suite) — EXECUTING
+Plan: 2 of 3
 Status: Ready to execute
-Last activity: 2026-12-25 — Phase 21 complete, transitioned to Phase 22
+Last activity: 2026-12-25 — Phase 22 execution started
 
-Progress: [████████░░] 75%
+Progress: [████████░░] 80%
 
 ## Performance Metrics
 
@@ -49,6 +49,7 @@ Progress: [████████░░] 75%
 |------|----------|-------|-------|
 | Phase 18 P01 | 2min | 3 tasks | 4 files |
 | Phase 18 P02 | 6min | 3 tasks | 4 files |
+| Phase 22 P01 | 5min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -58,6 +59,7 @@ Progress: [████████░░] 75%
 - Worker CDP routing uses empirically verified non-flattened sessions (`worker_cdp.py`), isolated from `BrowserManager._browser_cdp_session`, `NetworkRecorder.pending_cdp`, and `main_chrome_cdp`.
 - Full unredacted capture and display remain mandatory (including in the Web UI Request Inspector — no dot-masking of `Authorization` or tokens).
 - `gcode` / `gemini_code/` / `pyproject.toml` remain untouched.
+- [Phase 22]: Keep AppConfig at 51 fields (no enable_web_vitals); enable_timing_capture gates Web Vitals; startup_timeout=120s for --pure-cdp
 
 ### Pending Todos
 *(None)*
@@ -67,8 +69,8 @@ Progress: [████████░░] 75%
 
 ## Session Continuity
 
-Last session: 2026-12-25T12:10:00.697Z
-Stopped at: Phase 21 complete, ready to plan Phase 22
+Last session: 2026-12-25T16:38:44.895Z
+Stopped at: Completed 22-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

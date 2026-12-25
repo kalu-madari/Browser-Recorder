@@ -50,7 +50,7 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### CLI Parity, HAR Polish & Docs Sync (`CLI`, `DOC`)
 
-- [ ] **CLI-04**: Expose new v4.0 config toggles/caps (worker CDP capture, Cache Storage bodies, IDB binary/mutations, Web Vitals) in `record_cli.py`, and update `config.py` docstring (removing stale claims like "HAR export and screenshot capture are not implemented").
+- [x] **CLI-04**: Expose new v4.0 config toggles/caps (worker CDP capture, Cache Storage bodies, IDB binary/mutations, Web Vitals) in `record_cli.py`, and update `config.py` docstring (removing stale claims like "HAR export and screenshot capture are not implemented").
 - [ ] **DOC-06**: Sync `README.md` and `SKILL.md` (preserving LF line endings & repo-gate tokens) for v3.0 + v4.0 flags, `export_screencast_cli.py`, new manifests/fields, and Web UI / `--tk` launch commands.
 - [ ] **DOC-07**: Optional additive `har_exporter.py` provenance mapping (`serverIPAddress`, `connection`, `cache`, `_protocol` / `_fromServiceWorker`) and full test-contract updates (`test_config_honesty.py`, `test_deduplication.py`, `test_phase5_repo_gates.py`, `test_pure_cdp_mode.py`) green on Windows.
 
@@ -97,7 +97,7 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 | WUI-06 | Phase 21 | Complete |
 | WUI-07 | Phase 21 | Complete |
 | WUI-08 | Phase 21 | Complete |
-| CLI-04 | Phase 22 | Pending |
+| CLI-04 | Phase 22 | Complete |
 | DOC-06 | Phase 22 | Pending |
 | DOC-07 | Phase 22 | Pending |
 
