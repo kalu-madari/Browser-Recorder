@@ -39,7 +39,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 
 ### 🚧 v4.0 Modern GUI & Full-Fidelity Capture
 
-- [ ] **Phase 18: Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix** - Dedup `indexeddb/`, `cache_storage_bodies/`, `websocket/`, and `request_bodies/` with path reconciliation; fix missing `tls_security_details`; add hop-aware CDP `extraInfo` and provenance fields keeping `SCHEMA_VERSION = 3`.
+- [x] **Phase 18: Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix** - Dedup `indexeddb/`, `cache_storage_bodies/`, `websocket/`, and `request_bodies/` with path reconciliation; fix missing `tls_security_details`; add hop-aware CDP `extraInfo` and provenance fields keeping `SCHEMA_VERSION = 3`. (completed 2026-12-25)
 - [ ] **Phase 19: Worker & Service Worker CDP Capture** - Isolate non-flattened dedicated/Service/Shared Worker CDP `Network` and `Runtime` capture in `worker_cdp.py` with zero `pending_cdp` leakage and `main_chrome_cdp` exclusion.
 - [ ] **Phase 20: Browser-Layer Capture Upgrades** - Add bounded `Cache Storage` bodies, `IndexedDB` binary reads and live mutations, read-only `adoptedStyleSheets`/CSSOM serialization, and buffered Web Vitals probes.
 - [ ] **Phase 21: `SessionController` & Hardened Local Web UI** - Extract `SessionController` + metadata-only ring buffer and launch a hardened zero-dep Light Hybrid / VS Code Dark Modern local Web UI (default in `main.py`, `--tk` preserved).
@@ -57,7 +57,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   3. Recording identical request bodies deduplicates inside `request_bodies/`, and `PersistenceWorker` rewrites `txn.post_data_file` via `_req_body_resolved_paths` before `finalize_transaction` so `manifest.jsonl` has zero dangling paths.
   4. Every HTTPS transaction in `manifest.jsonl` preserves `tls_security_details` from `_snapshot_txn()` alongside optional additive CDP provenance fields (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `fromPrefetchCache`, `connectionReused`, `connectionId`, compact timing phases) while `SCHEMA_VERSION` remains `3`.
   5. Multi-hop redirects and out-of-order `Network.requestWillBeSentExtraInfo` / `Network.responseReceivedExtraInfo` events correlate to the correct `(requestId, hop_index)` with unredacted wire headers, multi-value `Set-Cookie`, `headersText`, blocked/SameSite metadata, and bounded orphan buffers cleared on drain/reset.
-**Plans**: 2/2 plans executed
+**Plans**: 2/2 plans complete
 - [x] 18-01-PLAN.md
 - [x] 18-02-PLAN.md
 
@@ -113,7 +113,7 @@ Phases execute in numeric order: 18 → 19 → 20 → 21 → 22 (Phases 19 and 2
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 18. Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix | v4.0 | 2/2 | In Progress | - |
+| 18. Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix | v4.0 | 2/2 | Complete    | 2026-12-25 |
 | 19. Worker & Service Worker CDP Capture | v4.0 | 0/0 | Not started | - |
 | 20. Browser-Layer Capture Upgrades | v4.0 | 0/0 | Not started | - |
 | 21. `SessionController` & Hardened Local Web UI | v4.0 | 0/0 | Not started | - |
