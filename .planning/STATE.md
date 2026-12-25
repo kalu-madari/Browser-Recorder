@@ -2,14 +2,18 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
-status: planning
-last_updated: "2026-12-25T11:35:00.000Z"
-last_activity: 2026-12-25
 current_phase: 18
+current_phase_name: Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix
+status: planning
+stopped_at: v4.0 roadmap created — ready to plan Phase 18
+last_updated: "2026-12-25T11:54:59.347Z"
+last_activity: 2026-12-25
+last_activity_desc: v4.0 roadmap created (Phases 18–22, 25/25 requirements mapped)
+state_head: aa1f7c0007dde93719ea37424b767892104a331f
 progress:
   total_phases: 5
   completed_phases: 0
-  total_plans: 0
+  total_plans: 2
   completed_plans: 0
   percent: 0
 ---
@@ -25,7 +29,7 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 ## Current Position
 
-Phase: 18 of 22 (Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix)
+Phase: 18 (Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix) — READY TO EXECUTE
 Plan: — (ready to plan)
 Status: Roadmap defined; Phase 18 ready for planning
 Last activity: 2026-12-25 — v4.0 roadmap created (Phases 18–22, 25/25 requirements mapped)
