@@ -300,7 +300,16 @@ def test_websocket_lifecycle_live_cdp_capture(tmp_path: Path) -> None:
     ws_dir = session_dir / "websocket"
     assert ws_dir.is_dir(), "websocket/ directory was not created"
     disk_payload_files = [p for p in ws_dir.rglob("*") if p.is_file()]
-    assert len(disk_payload_files) >= 2, (
-        f"Expected at least 2 binary payload files under websocket/, found {disk_payload_files}"
+    # Phase 18 DED-05: default enable_dedup=True collapses the echoed identical
+    # BINARY_PAYLOAD across SENT and RECEIVED into a single content-addressed file.
+    assert len(disk_payload_files) == 1, (
+        f"Expected 1 deduplicated binary payload file under websocket/, found {disk_payload_files}"
     )
-    assert len(verified_files) >= 2
+    assert len(verified_files) == 1
+
+    session_meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    runtime_metrics = session_meta.get("runtime_metrics") or {}
+    assert runtime_metrics.get("dedup_hits", 0) >= 1, f"Expected dedup_hits >= 1, got {runtime_metrics}"
+    assert runtime_metrics.get("dedup_bytes_saved", 0) >= len(BINARY_PAYLOAD), (
+        f"Expected dedup_bytes_saved >= {len(BINARY_PAYLOAD)}, got {runtime_metrics}"
+    )
