@@ -2113,7 +2113,9 @@ class BrowserManager(threading.Thread):
             cdp = self.context.new_cdp_session(page)
             self.cdp_sessions[page_id] = cdp
             cdp.on("Network.requestWillBeSent", lambda event: self._on_cdp_request(event, page_id))
+            cdp.on("Network.requestWillBeSentExtraInfo", lambda event: self.recorder.attach_cdp_request_extra_info(event))
             cdp.on("Network.responseReceived", lambda event: self.recorder.attach_cdp_response(event))
+            cdp.on("Network.responseReceivedExtraInfo", lambda event: self.recorder.attach_cdp_response_extra_info(event))
             cdp.on(
                 "Network.loadingFinished",
                 lambda event: self.recorder.attach_cdp_loading_finished(
@@ -3208,8 +3210,8 @@ class BrowserManager(threading.Thread):
         method = req.get("method")
         initiator = event.get("initiator")
         request_id = event.get("requestId")
-        if url and initiator and request_id:
-            self.recorder.attach_cdp_request(url, method, request_id, initiator, event, page_id)
+        if url and request_id:
+            self.recorder.attach_cdp_request(url, method, request_id, initiator or {}, event, page_id)
             try:
                 rec = self.recorder.pending_cdp.get(request_id)
                 if rec is not None and rec.sequence is not None:

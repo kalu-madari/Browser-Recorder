@@ -111,6 +111,65 @@ def _extract_response_provenance(resp: dict) -> Optional[Dict[str, Any]]:
     return out or None
 
 
+_MAX_PENDING_EXTRA_INFO: int = 4096
+
+
+def _extract_set_cookie_list(headers: Dict[str, Any]) -> List[str]:
+    """Split newline-joined or list-valued Set-Cookie headers verbatim (unredacted)."""
+    if not isinstance(headers, dict):
+        return []
+    cookies: List[str] = []
+    for k, v in headers.items():
+        if not isinstance(k, str) or k.lower() != "set-cookie":
+            continue
+        if isinstance(v, list):
+            for item in v:
+                if isinstance(item, str) and item:
+                    cookies.append(item)
+        elif isinstance(v, str) and v:
+            for line in v.replace("\r\n", "\n").split("\n"):
+                if line:
+                    cookies.append(line)
+    return cookies
+
+
+def _build_extra_request_metadata(event: dict) -> Optional[Dict[str, Any]]:
+    """Extract verbatim unredacted cookie/security metadata from requestWillBeSentExtraInfo."""
+    if not isinstance(event, dict):
+        return None
+    out: Dict[str, Any] = {}
+    if event.get("associatedCookies") is not None:
+        out["associated_cookies"] = copy.deepcopy(event["associatedCookies"])
+    if event.get("clientSecurityState") is not None:
+        out["client_security_state"] = copy.deepcopy(event["clientSecurityState"])
+    if event.get("siteHasCookieInOtherPartition") is not None:
+        out["site_has_cookie_in_other_partition"] = event["siteHasCookieInOtherPartition"]
+    return out or None
+
+
+def _build_extra_response_metadata(
+    event: dict, raw_headers: Dict[str, Any]
+) -> Optional[Dict[str, Any]]:
+    """Extract verbatim unredacted Set-Cookie/blocked/partition metadata from responseReceivedExtraInfo."""
+    if not isinstance(event, dict):
+        return None
+    out: Dict[str, Any] = {}
+    set_cookies = _extract_set_cookie_list(raw_headers)
+    if set_cookies:
+        out["set_cookie_list"] = set_cookies
+    if event.get("blockedCookies") is not None:
+        out["blocked_cookies"] = copy.deepcopy(event["blockedCookies"])
+    if event.get("exemptedCookies") is not None:
+        out["exempted_cookies"] = copy.deepcopy(event["exemptedCookies"])
+    if event.get("resourceIPAddressSpace") is not None:
+        out["resource_ip_address_space"] = event["resourceIPAddressSpace"]
+    if event.get("cookiePartitionKey") is not None:
+        out["cookie_partition_key"] = copy.deepcopy(event["cookiePartitionKey"])
+    if event.get("cookiePartitionKeyOpaque") is not None:
+        out["cookie_partition_key_opaque"] = event["cookiePartitionKeyOpaque"]
+    return out or None
+
+
 def _merge_redirect_hops(
     provenance: Optional[Dict[str, Any]],
     redirect_hops: List[Dict[str, Any]],
@@ -627,6 +686,15 @@ class NetworkRecorder:
         self._oversize_ws_frames: int = 0
         self._oversize_response_bodies: int = 0
 
+        # Hop-aware CDP extraInfo correlation state (NET-03); pending_cdp stays keyed by request_id
+        self._max_pending_extra_info: int = _MAX_PENDING_EXTRA_INFO
+        self._cdp_cur_hop: Dict[str, int] = {}
+        self._cdp_extra_req_cursor: Dict[str, int] = {}
+        self._cdp_extra_resp_cursor: Dict[str, int] = {}
+        self._pending_extra_req: Dict[Tuple[str, int], dict] = {}
+        self._pending_extra_resp: Dict[Tuple[str, int], dict] = {}
+        self._active_hop_index: Dict[str, int] = {}
+
         # -------------------------------------------------------------------
         # Instrumentation counters (readable by tests)
         # -------------------------------------------------------------------
@@ -965,6 +1033,12 @@ class NetworkRecorder:
             self._cdp_encoded_lengths.clear()
             self._staged_body_seqs.clear()
             self._response_body_sizes.clear()
+            self._cdp_cur_hop.clear()
+            self._cdp_extra_req_cursor.clear()
+            self._cdp_extra_resp_cursor.clear()
+            self._pending_extra_req.clear()
+            self._pending_extra_resp.clear()
+            self._active_hop_index.clear()
 
             # Finalize open websockets (immutable snapshots, off-lock submission)
             for ws_id, ws_state in list(self.active_websockets.items()):
@@ -1047,6 +1121,12 @@ class NetworkRecorder:
                 self._cdp_encoded_lengths.clear()
                 self._staged_body_seqs.clear()
                 self._response_body_sizes.clear()
+                self._cdp_cur_hop.clear()
+                self._cdp_extra_req_cursor.clear()
+                self._cdp_extra_resp_cursor.clear()
+                self._pending_extra_req.clear()
+                self._pending_extra_resp.clear()
+                self._active_hop_index.clear()
                 self._inflight_submissions = 0
                 self.loader_to_seq.clear()
                 self.active_websockets.clear()
@@ -1077,6 +1157,7 @@ class NetworkRecorder:
                     del self.pending_cdp[req_id]
                     self._cdp_encoded_lengths.pop(req_id, None)
                     self._remove_cdp_fp_locked(rec)
+                    self._cleanup_cdp_hop_state_locked(req_id)
                     if rec.loading_finished:
                         txn = self._build_cdp_only_txn(rec, finalized=True)
                         if txn.url:
@@ -1101,6 +1182,8 @@ class NetworkRecorder:
                 if txn.page_id == page_id:
                     del self.active_transactions[cdp_id]
                     self._cdp_encoded_lengths.pop(cdp_id, None)
+                    self._active_hop_index.pop(cdp_id, None)
+                    self._cleanup_cdp_hop_state_locked(cdp_id)
                     for mapped_pw_id, mapped_cdp_id in list(self.pw_to_active.items()):
                         if mapped_cdp_id == cdp_id:
                             del self.pw_to_active[mapped_pw_id]
@@ -1182,6 +1265,109 @@ class NetworkRecorder:
     # CDP event handlers
     # -----------------------------------------------------------------------
 
+    def _put_pending_extra_locked(
+        self,
+        buf: Dict[Tuple[str, int], dict],
+        key: Tuple[str, int],
+        event: dict,
+    ) -> None:
+        if self._max_pending_extra_info <= 0:
+            return
+        if key not in buf:
+            while len(buf) >= self._max_pending_extra_info:
+                del buf[next(iter(buf))]
+        buf[key] = event
+
+    def _apply_extra_req_to_target_locked(self, target: Any, event: dict) -> None:
+        raw_headers = event.get("headers")
+        target.extra_request_headers = (
+            dict(raw_headers) if isinstance(raw_headers, dict) else {}
+        )
+        meta = _build_extra_request_metadata(event)
+        if meta is not None:
+            target.extra_request_metadata = meta
+
+    def _apply_extra_resp_to_target_locked(self, target: Any, event: dict) -> None:
+        raw_headers = event.get("headers")
+        headers = dict(raw_headers) if isinstance(raw_headers, dict) else {}
+        target.extra_response_headers = headers
+        if event.get("statusCode") is not None:
+            target.extra_response_status_code = event.get("statusCode")
+        if event.get("headersText") is not None:
+            target.extra_response_headers_text = event.get("headersText")
+        meta = _build_extra_response_metadata(event, headers)
+        if meta is not None:
+            target.extra_response_metadata = meta
+
+    def _cleanup_cdp_hop_state_locked(self, request_id: str) -> None:
+        if request_id not in self.pending_cdp and request_id not in self.active_transactions:
+            self._active_hop_index.pop(request_id, None)
+            self._cdp_cur_hop.pop(request_id, None)
+            self._cdp_extra_req_cursor.pop(request_id, None)
+            self._cdp_extra_resp_cursor.pop(request_id, None)
+
+    def attach_cdp_request_extra_info(self, event: dict) -> None:
+        """Correlate CDP Network.requestWillBeSentExtraInfo by (requestId, hop_index)."""
+        if not isinstance(event, dict):
+            return
+        request_id = event.get("requestId")
+        if not request_id:
+            return
+        with self.lock:
+            if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING):
+                return
+            hop = self._cdp_extra_req_cursor.get(request_id, 0)
+            self._cdp_extra_req_cursor[request_id] = hop + 1
+            if (
+                request_id in self.active_transactions
+                and self._active_hop_index.get(request_id) == hop
+            ):
+                self._apply_extra_req_to_target_locked(
+                    self.active_transactions[request_id], event
+                )
+            elif (
+                request_id in self.pending_cdp
+                and self.pending_cdp[request_id].hop_index == hop
+            ):
+                self._apply_extra_req_to_target_locked(
+                    self.pending_cdp[request_id], event
+                )
+            else:
+                self._put_pending_extra_locked(
+                    self._pending_extra_req, (request_id, hop), event
+                )
+
+    def attach_cdp_response_extra_info(self, event: dict) -> None:
+        """Correlate CDP Network.responseReceivedExtraInfo by (requestId, hop_index)."""
+        if not isinstance(event, dict):
+            return
+        request_id = event.get("requestId")
+        if not request_id:
+            return
+        with self.lock:
+            if self._state not in (CaptureState.RECORDING, CaptureState.DRAINING):
+                return
+            hop = self._cdp_extra_resp_cursor.get(request_id, 0)
+            self._cdp_extra_resp_cursor[request_id] = hop + 1
+            if (
+                request_id in self.active_transactions
+                and self._active_hop_index.get(request_id) == hop
+            ):
+                self._apply_extra_resp_to_target_locked(
+                    self.active_transactions[request_id], event
+                )
+            elif (
+                request_id in self.pending_cdp
+                and self.pending_cdp[request_id].hop_index == hop
+            ):
+                self._apply_extra_resp_to_target_locked(
+                    self.pending_cdp[request_id], event
+                )
+            else:
+                self._put_pending_extra_locked(
+                    self._pending_extra_resp, (request_id, hop), event
+                )
+
     def attach_cdp_request(self, url: str, method: str, request_id: str,
                            initiator: dict, event: dict, page_id: str):
         """
@@ -1201,6 +1387,68 @@ class NetworkRecorder:
             ts = datetime.now().isoformat()
             req_data = event.get("request", {})
             loader_id = event.get("loaderId")
+            redirect_resp = event.get("redirectResponse")
+            is_redirect = isinstance(redirect_resp, dict)
+
+            archived_hops: List[Dict[str, Any]] = []
+            if is_redirect:
+                prev_rec = self.pending_cdp.get(request_id)
+                hop = self._cdp_cur_hop.get(request_id, 0) + 1
+                if prev_rec is not None:
+                    self._remove_cdp_fp_locked(prev_rec)
+                    redir_headers = (
+                        dict(redirect_resp["headers"])
+                        if isinstance(redirect_resp.get("headers"), dict)
+                        else dict(prev_rec.response_headers)
+                        if prev_rec.response_headers
+                        else {}
+                    )
+                    location = None
+                    for hk, hv in redir_headers.items():
+                        if isinstance(hk, str) and hk.lower() == "location":
+                            location = hv
+                            break
+                    hop_entry: Dict[str, Any] = {
+                        "hop_index": prev_rec.hop_index,
+                        "url": prev_rec.url,
+                        "status": redirect_resp.get("status", prev_rec.response_status),
+                        "response_headers": redir_headers,
+                    }
+                    if location is not None:
+                        hop_entry["location"] = location
+                    if prev_rec.extra_response_headers:
+                        hop_entry["extra_response_headers"] = dict(
+                            prev_rec.extra_response_headers
+                        )
+                    if prev_rec.extra_response_status_code is not None:
+                        hop_entry["extra_response_status_code"] = (
+                            prev_rec.extra_response_status_code
+                        )
+                    if (
+                        isinstance(prev_rec.extra_response_metadata, dict)
+                        and prev_rec.extra_response_metadata.get("set_cookie_list")
+                    ):
+                        hop_entry["set_cookie_list"] = list(
+                            prev_rec.extra_response_metadata["set_cookie_list"]
+                        )
+                    archived_hops = list(prev_rec.redirect_hops) + [hop_entry]
+                    if event.get("redirectHasExtraInfo") is False:
+                        if self._cdp_extra_resp_cursor.get(request_id, 0) < hop:
+                            self._cdp_extra_resp_cursor[request_id] = hop
+                        if (
+                            self._cdp_extra_req_cursor.get(request_id, 0) < hop
+                            and not prev_rec.extra_request_headers
+                        ):
+                            self._cdp_extra_req_cursor[request_id] = hop
+                elif event.get("redirectHasExtraInfo") is False:
+                    if self._cdp_extra_resp_cursor.get(request_id, 0) < hop:
+                        self._cdp_extra_resp_cursor[request_id] = hop
+                    if self._cdp_extra_req_cursor.get(request_id, 0) < hop:
+                        self._cdp_extra_req_cursor[request_id] = hop
+            else:
+                hop = self._cdp_cur_hop.get(request_id, 0)
+
+            self._cdp_cur_hop[request_id] = hop
 
             record = PendingCDPRecord(
                 request_id=request_id,
@@ -1215,8 +1463,17 @@ class NetworkRecorder:
                 fp=None,
                 request_time=ts,
                 loader_id=loader_id,
+                hop_index=hop,
+                redirect_hops=archived_hops,
             )
             self.pending_cdp[request_id] = record
+
+            orphan_req = self._pending_extra_req.pop((request_id, hop), None)
+            if orphan_req is not None:
+                self._apply_extra_req_to_target_locked(record, orphan_req)
+            orphan_resp = self._pending_extra_resp.pop((request_id, hop), None)
+            if orphan_resp is not None:
+                self._apply_extra_resp_to_target_locked(record, orphan_resp)
 
             # Navigation correlation bookkeeping (unchanged behaviour)
             if loader_id and event.get("type") == "Document":
@@ -1613,6 +1870,7 @@ class NetworkRecorder:
                 del self.pending_cdp[req_id]
                 self._cdp_encoded_lengths.pop(req_id, None)
                 self._remove_cdp_fp_locked(cdp_rec)
+                self._cleanup_cdp_hop_state_locked(req_id)
                 # MUST pass finalized=False because _finalize_txn() skips finalized=True
                 # transactions as duplicate_finalizations.
                 batch.append(self._build_cdp_only_txn(cdp_rec, finalized=False))
@@ -1674,6 +1932,8 @@ class NetworkRecorder:
                 return
             self._cdp_encoded_lengths.pop(request_id, None)
             cdp_rec = self.pending_cdp.pop(request_id, None)
+            self._active_hop_index.pop(request_id, None)
+            self._cleanup_cdp_hop_state_locked(request_id)
             if cdp_rec:
                 self._remove_cdp_fp_locked(cdp_rec)
                 gid, is_amb = self._assign_failure_group(
@@ -2016,6 +2276,7 @@ class NetworkRecorder:
                         )
                         self.active_transactions[cdp_id] = txn
                         self.pw_to_active[pw_id] = cdp_id
+                        self._active_hop_index[cdp_id] = cdp_rec.hop_index
 
             if txn is None:
                 # Fingerprint did not match uniquely (AMBIGUOUS, not yet arrived, or no timing).
@@ -2121,6 +2382,8 @@ class NetworkRecorder:
             cdp_id = self.pw_to_active.pop(pw_id, None)
             if cdp_id:
                 txn = self.active_transactions.pop(cdp_id, None)
+                self._active_hop_index.pop(cdp_id, None)
+                self._cleanup_cdp_hop_state_locked(cdp_id)
 
             # Path 2: fingerprint present but handle_response didn't correlate yet
             if txn is None:
@@ -2141,6 +2404,7 @@ class NetworkRecorder:
                     elif match_status == "MATCH" and cdp_id is not None:
                         cdp_rec = self.pending_cdp.pop(cdp_id, None)
                         pw_rec = self.pending_pw.pop(pw_id, None)
+                        self._cleanup_cdp_hop_state_locked(cdp_id)
                         if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
                             self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
 
@@ -2403,6 +2667,8 @@ class NetworkRecorder:
             cdp_id = self.pw_to_active.pop(pw_id, None)
             if cdp_id:
                 txn = self.active_transactions.pop(cdp_id, None)
+                self._active_hop_index.pop(cdp_id, None)
+                self._cleanup_cdp_hop_state_locked(cdp_id)
 
             # Path 2: fingerprint-based correlation (rare for failures, but possible)
             if txn is None:
@@ -2423,6 +2689,7 @@ class NetworkRecorder:
                     elif match_status == "MATCH" and cdp_id is not None:
                         cdp_rec = self.pending_cdp.pop(cdp_id, None)
                         pw_rec = self.pending_pw.pop(pw_id, None)
+                        self._cleanup_cdp_hop_state_locked(cdp_id)
                         if cdp_rec and pw_rec and pw_rec.pw_frame and cdp_rec.frame_id:
                             self.frame_registry.map_frame(pw_rec.pw_frame, cdp_rec.frame_id)
                         if cdp_rec:
