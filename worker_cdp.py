@@ -129,6 +129,13 @@ def _format_stack_trace(stack_trace: Any, max_len: int) -> Tuple[Optional[str], 
     return _truncate_str("\n".join(lines), max_len)
 
 
+_EXPLICIT_FLATTEN_PHRASES: Tuple[str, ...] = (
+    "only flatten protocol",
+    "when using flat protocol",
+    "flatten",
+)
+
+
 def _is_non_flat_rejection(exc: Exception) -> bool:
     """Return True only when an exception indicates non-flat CDP rejection.
 
@@ -139,6 +146,19 @@ def _is_non_flat_rejection(exc: Exception) -> bool:
     if any(phrase in msg for phrase in _CLOSED_SESSION_PHRASES):
         return False
     return any(phrase in msg for phrase in _NON_FLAT_REJECTION_PHRASES)
+
+
+def _is_explicit_flatten_rejection(exc: Exception) -> bool:
+    """Return True when an error explicitly rejects non-flat ``flatten=False``.
+
+    Used on filtered ``setAutoAttach`` / ``setDiscoverTargets`` calls so a
+    filter-only error (e.g. ``Invalid parameters: filter``) retries cleanly
+    without ``filter`` before degrading the router.
+    """
+    msg = str(exc).lower()
+    if any(phrase in msg for phrase in _CLOSED_SESSION_PHRASES):
+        return False
+    return any(phrase in msg for phrase in _EXPLICIT_FLATTEN_PHRASES)
 
 
 def _remove_listener_safe(session: Any, event_name: str, handler: Any) -> None:
@@ -475,7 +495,7 @@ class WorkerCDPRouter:
             )
             return
         except Exception as exc:
-            if not flatten and _is_non_flat_rejection(exc):
+            if not flatten and _is_explicit_flatten_rejection(exc):
                 self._enter_lifecycle_only(
                     page_id,
                     "set_auto_attach",
@@ -624,7 +644,7 @@ class WorkerCDPRouter:
             self._browser_discover_active = True
             return True
         except Exception as exc:
-            if _is_non_flat_rejection(exc):
+            if _is_explicit_flatten_rejection(exc):
                 self._enter_lifecycle_only(
                     "browser", "set_discover_targets", "service_worker", None, exc
                 )

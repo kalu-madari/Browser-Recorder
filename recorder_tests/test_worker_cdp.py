@@ -413,3 +413,607 @@ def test_worker_router_tracer_dedicated_and_service_worker_end_to_end() -> None:
     for method, params in page_cdp.commands:
         if method == "Target.setAutoAttach":
             assert params["waitForDebuggerOnStart"] is False
+
+
+@pytest.mark.unit
+def test_worker_router_greenlet_race_single_attach() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    attach_calls = 0
+
+    def _browser_on_send(method: str, params: Dict[str, Any], sess: _FakeCDPSession) -> Any:
+        nonlocal attach_calls
+        if method == "Target.getTargets":
+            return {"targetInfos": []}
+        if method == "Target.attachToTarget":
+            attach_calls += 1
+            # Simulate Playwright greenlet yield: targetInfoChanged fires mid-attach.
+            sess.emit(
+                "Target.targetInfoChanged",
+                {
+                    "targetInfo": {
+                        "targetId": params["targetId"],
+                        "type": "service_worker",
+                        "url": "http://127.0.0.1/sw.js",
+                    }
+                },
+            )
+            return {"sessionId": f"sw-sess-{attach_calls}"}
+        return {}
+
+    browser_cdp = _FakeCDPSession(on_send=_browser_on_send)
+    fake_ctx = _FakeContext(_FakeBrowser(browser_cdp))
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: fake_ctx.browser,
+        browser_mode="isolated",
+        enabled=True,
+    )
+
+    assert router.ensure_browser_discovery() is True
+    browser_cdp.emit(
+        "Target.targetCreated",
+        {
+            "targetInfo": {
+                "targetId": "sw-race-1",
+                "type": "service_worker",
+                "url": "http://127.0.0.1/sw.js",
+            }
+        },
+    )
+
+    assert attach_calls == 1
+    assert router.active_session_count == 1
+    attached = [r for _p, r in events if r.get("event") == "attached"]
+    assert len(attached) == 1
+    assert attached[0]["target_id"] == "sw-race-1"
+    assert attached[0]["session_id"] == "sw-sess-1"
+    router.close()
+
+
+@pytest.mark.unit
+def test_worker_router_filter_fallback_and_cross_tier_dedup() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    degrades: List[Dict[str, Any]] = []
+
+    def _page_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.setAutoAttach" and "filter" in params:
+            raise RuntimeError("Protocol error (Target.setAutoAttach): Invalid parameters: filter")
+        return {}
+
+    def _browser_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.getTargets":
+            return {
+                "targetInfos": [
+                    {
+                        "targetId": "sw-shared-tid",
+                        "type": "service_worker",
+                        "url": "http://127.0.0.1/sw.js",
+                    }
+                ]
+            }
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sw-browser-sid"}
+        return {}
+
+    page_cdp = _FakeCDPSession(on_send=_page_on_send)
+    browser_cdp = _FakeCDPSession(on_send=_browser_on_send)
+    fake_ctx = _FakeContext(_FakeBrowser(browser_cdp))
+
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: fake_ctx.browser,
+        on_degrade=lambda info: degrades.append(info),
+        browser_mode="isolated",
+        enabled=True,
+    )
+
+    router.attach_page("page-001", page_cdp)
+
+    assert router.mode == "full"
+    assert degrades == []
+    assert len(page_cdp.commands) == 2
+    assert "filter" in page_cdp.commands[0][1]
+    assert "filter" not in page_cdp.commands[1][1]
+    assert page_cdp.commands[1][1]["flatten"] is False
+
+    # Same service_worker arrives on page tier (since filter was unsupported).
+    accepted = router.handle_page_target_attached(
+        "page-001",
+        {
+            "sessionId": "sw-page-sid",
+            "targetInfo": {
+                "targetId": "sw-shared-tid",
+                "type": "service_worker",
+                "url": "http://127.0.0.1/sw.js",
+            },
+        },
+    )
+    assert accepted is False
+    assert router.active_session_count == 1
+    attached = [r for _p, r in events if r.get("event") == "attached"]
+    assert len(attached) == 1
+    assert attached[0]["session_id"] == "sw-browser-sid"
+    router.close()
+
+
+@pytest.mark.unit
+def test_worker_router_shared_worker_and_target_destroyed_single_detach() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+
+    def _browser_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.getTargets":
+            return {"targetInfos": []}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "shw-sess-1"}
+        return {}
+
+    browser_cdp = _FakeCDPSession(on_send=_browser_on_send)
+    # Persistent context fallback: bm.browser is None, ctx.browser has new_browser_cdp_session.
+    persistent_ctx = _FakeContext(_FakeBrowser(browser_cdp))
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: None or getattr(persistent_ctx, "browser", None),
+        browser_mode="isolated",
+        enabled=True,
+    )
+
+    assert router.ensure_browser_discovery() is True
+    browser_cdp.emit(
+        "Target.targetCreated",
+        {
+            "targetInfo": {
+                "targetId": "shw-target-1",
+                "type": "shared_worker",
+                "url": "http://127.0.0.1/shared.js",
+            }
+        },
+    )
+    _emit_child(
+        browser_cdp,
+        "shw-sess-1",
+        "Network.requestWillBeSent",
+        {
+            "requestId": "shw-r1",
+            "request": {"url": "http://127.0.0.1/shared-api", "method": "GET", "headers": {}},
+        },
+    )
+    _emit_child(
+        browser_cdp,
+        "shw-sess-1",
+        "Runtime.consoleAPICalled",
+        {"type": "warn", "args": [{"type": "string", "value": "shared-warn"}]},
+    )
+    _emit_child(
+        browser_cdp,
+        "shw-sess-1",
+        "Runtime.exceptionThrown",
+        {"exceptionDetails": {"text": "shared-err", "url": "http://127.0.0.1/shared.js"}},
+    )
+
+    # Both targetDestroyed and detachedFromTarget fire -> only ONE detached row emitted.
+    browser_cdp.emit("Target.targetDestroyed", {"targetId": "shw-target-1"})
+    browser_cdp.emit("Target.detachedFromTarget", {"sessionId": "shw-sess-1"})
+
+    assert router.active_session_count == 0
+    shw_events = [r for pid, r in events if pid == "browser"]
+    assert all(r["target_type"] == "shared_worker" for r in shw_events)
+    assert [r["event"] for r in shw_events if r["kind"] == "lifecycle"] == ["attached", "detached"]
+    assert any(r["kind"] == "network" and r["event"] == "request" for r in shw_events)
+    assert any(r["kind"] == "console" and r["text"] == "shared-warn" for r in shw_events)
+    assert any(r["kind"] == "exception" and r["text"] == "shared-err" for r in shw_events)
+    router.close()
+
+    # Missing new_browser_cdp_session degrades gracefully without breaking dedicated workers.
+    no_browser_page_cdp = _FakeCDPSession()
+    no_browser_router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: _FakeBrowser(None, expose_session=False),
+        browser_mode="isolated",
+        enabled=True,
+    )
+    no_browser_router.attach_page("page-002", no_browser_page_cdp)
+    assert no_browser_router.mode == "full"
+    assert no_browser_router.browser_cdp_attached is False
+    assert no_browser_router.handle_page_target_attached(
+        "page-002",
+        {
+            "sessionId": "ded-only-1",
+            "targetInfo": {"targetId": "ded-only-t1", "type": "worker", "url": "http://127.0.0.1/w.js"},
+        },
+    ) is True
+    no_browser_router.close()
+
+
+@pytest.mark.unit
+def test_worker_router_pure_cdp_mode_strictly_disabled() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    page_cdp = _FakeCDPSession()
+    browser_cdp = _FakeCDPSession()
+    fake_ctx = _FakeContext(_FakeBrowser(browser_cdp))
+
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: fake_ctx.browser,
+        browser_mode="main_chrome_cdp",
+        enabled=True,
+    )
+
+    assert router.mode == "disabled"
+    assert router.enabled is False
+
+    router.attach_page("page-001", page_cdp)
+    assert router.ensure_browser_discovery() is False
+    assert (
+        router.handle_page_target_attached(
+            "page-001",
+            {
+                "sessionId": "ded-1",
+                "targetInfo": {"targetId": "t-1", "type": "worker", "url": "http://x/w.js"},
+            },
+        )
+        is False
+    )
+    router.re_enable({"page-001": page_cdp})
+    router.close()
+
+    assert page_cdp.commands == []
+    assert browser_cdp.commands == []
+    assert events == []
+
+    # Direct guard on _send_child_command forbids Runtime.* in main_chrome_cdp mode.
+    from worker_cdp import WorkerSession
+
+    dummy = WorkerSession(
+        session_id="s",
+        target_id="t",
+        worker_id="t",
+        target_type="worker",
+        page_id="page-001",
+        url="",
+        parent_kind="page",
+        parent_cdp=page_cdp,
+    )
+    with pytest.raises(RuntimeError, match="Runtime"):
+        router._send_child_command(dummy, "Runtime.enable")
+
+
+@pytest.mark.unit
+def test_worker_router_lifecycle_only_degradation_vs_closed_session_race() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    degrades: List[Dict[str, Any]] = []
+    fail_send_msg: Optional[Exception] = None
+
+    def _page_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.sendMessageToTarget" and fail_send_msg is not None:
+            raise fail_send_msg
+        return {}
+
+    page_cdp = _FakeCDPSession(on_send=_page_on_send)
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: None,
+        on_degrade=lambda info: degrades.append(info),
+        browser_mode="isolated",
+        enabled=True,
+    )
+    router.attach_page("page-001", page_cdp)
+
+    # Closed/missing target errors must NOT degrade the router.
+    for closed_err in (
+        "Protocol error (Target.sendMessageToTarget): No session with given id",
+        "No target with given id",
+        "Target closed",
+    ):
+        fail_send_msg = RuntimeError(closed_err)
+        sid = f"short-{abs(hash(closed_err))}"
+        tid = f"tid-{abs(hash(closed_err))}"
+        router.handle_page_target_attached(
+            "page-001",
+            {
+                "sessionId": sid,
+                "targetInfo": {"targetId": tid, "type": "worker", "url": "blob:http://127.0.0.1/short"},
+            },
+        )
+        assert router.mode == "full"
+        assert degrades == []
+        assert router.is_session_tracked(sid) is False
+
+    # Actual non-flat rejection MUST degrade once, retry flatten=True, and call on_degrade once.
+    fail_send_msg = RuntimeError("When using flat protocol, Target.sendMessageToTarget is unsupported")
+    router.handle_page_target_attached(
+        "page-001",
+        {
+            "sessionId": "deg-sess-1",
+            "targetInfo": {"targetId": "deg-tid-1", "type": "worker", "url": "http://127.0.0.1/w1.js"},
+        },
+    )
+    # Second non-flat error must NOT emit duplicate degraded event / callback.
+    router._enter_lifecycle_only(
+        "page-001", "attach_to_target", "service_worker", "sw-x", RuntimeError("Only flatten protocol")
+    )
+
+    assert router.mode == "lifecycle_only"
+    assert len(degrades) == 1
+    assert degrades[0]["fallback"] == "lifecycle_only"
+    degraded_rows = [r for _p, r in events if r.get("event") == "degraded"]
+    assert len(degraded_rows) == 1
+    assert degraded_rows[0]["fallback"] == "lifecycle_only"
+
+    # Retried page setAutoAttach with flatten=True.
+    auto_attach_cmds = [p for m, p in page_cdp.commands if m == "Target.setAutoAttach"]
+    assert any(p.get("flatten") is True for p in auto_attach_cmds)
+
+    # Lifecycle attach/detach still recorded in lifecycle_only mode (without Network/Runtime enable).
+    fail_send_msg = None
+    cmds_before = len(page_cdp.child_messages())
+    router.handle_page_target_attached(
+        "page-001",
+        {
+            "sessionId": "lc-sess-1",
+            "targetInfo": {"targetId": "lc-tid-1", "type": "worker", "url": "http://127.0.0.1/w2.js"},
+        },
+    )
+    router.handle_page_target_detached("page-001", {"sessionId": "lc-sess-1"})
+    assert len(page_cdp.child_messages()) == cmds_before
+    lc_events = [r["event"] for _p, r in events if r.get("session_id") == "lc-sess-1"]
+    assert lc_events == ["attached", "detached"]
+    router.close()
+
+
+@pytest.mark.unit
+def test_worker_router_bounds_malformed_json_and_unredacted_values() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    page_cdp = _FakeCDPSession()
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: None,
+        browser_mode="isolated",
+        enabled=True,
+    )
+    router.attach_page("page-001", page_cdp)
+
+    # Max worker sessions cap (64) rejects the 65th attach.
+    for i in range(DEFAULT_MAX_WORKER_SESSIONS):
+        assert (
+            router.handle_page_target_attached(
+                "page-001",
+                {
+                    "sessionId": f"ws-{i}",
+                    "targetInfo": {"targetId": f"wt-{i}", "type": "worker", "url": f"http://x/{i}.js"},
+                },
+            )
+            is True
+        )
+    assert router.active_session_count == DEFAULT_MAX_WORKER_SESSIONS
+    child_count_at_cap = len(page_cdp.child_messages())
+    assert (
+        router.handle_page_target_attached(
+            "page-001",
+            {
+                "sessionId": "ws-overflow",
+                "targetInfo": {"targetId": "wt-overflow", "type": "worker", "url": "http://x/over.js"},
+            },
+        )
+        is False
+    )
+    assert router.active_session_count == DEFAULT_MAX_WORKER_SESSIONS
+    assert len(page_cdp.child_messages()) == child_count_at_cap
+    assert not any(r.get("session_id") == "ws-overflow" for _p, r in events)
+
+    # Malformed payloads safely ignored.
+    page_cdp.emit("Target.receivedMessageFromTarget", {"sessionId": "ws-0", "message": "{not-json"})
+    page_cdp.emit("Target.receivedMessageFromTarget", {"sessionId": "ws-0", "message": "[1,2,3]"})
+    page_cdp.emit(
+        "Target.receivedMessageFromTarget",
+        {"sessionId": "ws-0", "message": json.dumps({"method": "Network.requestWillBeSent", "params": "bad"})},
+    )
+    page_cdp.emit("Target.receivedMessageFromTarget", {"sessionId": "ws-0", "message": 123})
+    page_cdp.emit("Target.receivedMessageFromTarget", "not-a-dict")  # type: ignore[arg-type]
+
+    # In-flight request FIFO cap (256) evicts oldest.
+    sess0 = router._sessions["ws-0"]
+    total_reqs = DEFAULT_MAX_INFLIGHT_PER_SESSION + 5
+    for i in range(total_reqs):
+        _emit_child(
+            page_cdp,
+            "ws-0",
+            "Network.requestWillBeSent",
+            {
+                "requestId": f"req-{i}",
+                "request": {
+                    "url": f"http://x/api/{i}",
+                    "method": "GET",
+                    "headers": {
+                        "Authorization": "Bearer unredacted-token-123",
+                        "Cookie": "session=raw-cookie-val",
+                    },
+                },
+            },
+        )
+    assert len(sess0.pending_requests) == DEFAULT_MAX_INFLIGHT_PER_SESSION
+    assert "req-0" not in sess0.pending_requests
+    assert f"req-{total_reqs - 1}" in sess0.pending_requests
+
+    # Extra info ignored for evicted req-0, emitted verbatim for live latest req.
+    _emit_child(
+        page_cdp,
+        "ws-0",
+        "Network.requestWillBeSentExtraInfo",
+        {"requestId": "req-0", "headers": {"Cookie": "dropped"}},
+    )
+    _emit_child(
+        page_cdp,
+        "ws-0",
+        "Network.requestWillBeSentExtraInfo",
+        {"requestId": f"req-{total_reqs - 1}", "headers": {"Cookie": "kept=raw-secret"}},
+    )
+    _emit_child(
+        page_cdp,
+        "ws-0",
+        "Network.responseReceived",
+        {
+            "requestId": f"req-{total_reqs - 1}",
+            "response": {
+                "url": f"http://x/api/{total_reqs - 1}",
+                "status": 200,
+                "headers": {"Set-Cookie": "auth=raw-set-cookie; HttpOnly"},
+            },
+        },
+    )
+    extras = [r for _p, r in events if r.get("event") == "request_extra"]
+    assert [e["request_id"] for e in extras] == [f"req-{total_reqs - 1}"]
+    assert extras[0]["headers"]["Cookie"] == "kept=raw-secret"
+    req_last = [r for _p, r in events if r.get("event") == "request"][-1]
+    assert req_last["headers"]["Authorization"] == "Bearer unredacted-token-123"
+    assert req_last["headers"]["Cookie"] == "session=raw-cookie-val"
+    resp_last = [r for _p, r in events if r.get("event") == "response"][-1]
+    assert resp_last["headers"]["Set-Cookie"] == "auth=raw-set-cookie; HttpOnly"
+
+    # Console truncation caps: >20 args, >4096 arg len, >16384 text, >16384 stack.
+    oversized_args = [
+        {"type": "string", "value": f"tok-{i}-" + ("A" * (DEFAULT_MAX_CONSOLE_ARG_LEN + 50))}
+        for i in range(DEFAULT_MAX_CONSOLE_ARGS + 3)
+    ]
+    huge_frames = [
+        {
+            "functionName": "fn" + ("x" * 200),
+            "url": "http://127.0.0.1/worker.js",
+            "lineNumber": i,
+            "columnNumber": 1,
+        }
+        for i in range(120)
+    ]
+    _emit_child(
+        page_cdp,
+        "ws-0",
+        "Runtime.consoleAPICalled",
+        {"type": "log", "args": oversized_args, "stackTrace": {"callFrames": huge_frames}},
+    )
+    console_rec = next(r for _p, r in events if r["kind"] == "console")
+    assert console_rec["truncated"] is True
+    assert len(console_rec["args"]) == DEFAULT_MAX_CONSOLE_ARGS
+    assert len(console_rec["args"][0]) == DEFAULT_MAX_CONSOLE_ARG_LEN
+    assert console_rec["args"][0].startswith("tok-0-")
+    assert len(console_rec["text"]) == DEFAULT_MAX_CONSOLE_TEXT_LEN
+    assert len(console_rec["stack_trace"]) == DEFAULT_MAX_CONSOLE_STACK_LEN
+
+    # Pending RPC FIFO cap (512) and purge on session detach.
+    router._pending_rpc.clear()
+    for _ in range(DEFAULT_MAX_PENDING_RPC + 4):
+        router._send_child_command(sess0, "Network.setCacheDisabled", {"cacheDisabled": False})
+    assert len(router._pending_rpc) == DEFAULT_MAX_PENDING_RPC
+    router.handle_page_target_detached("page-001", {"sessionId": "ws-0"})
+    assert len(router._pending_rpc) == 0
+
+    router.close()
+
+
+@pytest.mark.unit
+def test_worker_router_detach_all_and_re_enable_idempotent() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    page1_cdp = _FakeCDPSession()
+    page2_cdp = _FakeCDPSession()
+
+    def _browser_on_send(method: str, params: Dict[str, Any], _sess: _FakeCDPSession) -> Any:
+        if method == "Target.getTargets":
+            return {"targetInfos": []}
+        if method == "Target.attachToTarget":
+            return {"sessionId": f"sw-for-{params['targetId']}"}
+        return {}
+
+    browser_cdp = _FakeCDPSession(on_send=_browser_on_send, fail_detach=RuntimeError("boom"), use_off_only=True)
+    fake_ctx = _FakeContext(_FakeBrowser(browser_cdp))
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: fake_ctx.browser,
+        browser_mode="isolated",
+        enabled=True,
+    )
+
+    router.attach_page("page-001", page1_cdp)
+    router.attach_page("page-002", page2_cdp)
+    assert router.active_session_count == 0
+    assert len(browser_cdp.listeners["Target.targetCreated"]) == 1
+
+    # Attach dedicated worker on page-001 and a service worker on browser.
+    assert router.handle_page_target_attached(
+        "page-001",
+        {"sessionId": "p1-w1", "targetInfo": {"targetId": "p1-t1", "type": "worker", "url": "http://x/1.js"}},
+    )
+    browser_cdp.emit(
+        "Target.targetCreated",
+        {"targetInfo": {"targetId": "sw-t1", "type": "service_worker", "url": "http://x/sw1.js"}},
+    )
+    assert router.active_session_count == 2
+
+    # detach_page only evicts page-001's dedicated workers, NOT browser service worker.
+    router.detach_page("page-001")
+    assert router.is_session_tracked("p1-w1") is False
+    assert router.is_session_tracked("sw-for-sw-t1") is True
+
+    # Stop -> detach_all pauses router and disables live auto-attach/discovery.
+    router.detach_all(emit_events=True)
+    assert router.active_session_count == 0
+    assert (
+        "Target.setAutoAttach",
+        {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": False},
+    ) in page2_cdp.commands
+    assert ("Target.setDiscoverTargets", {"discover": False}) in browser_cdp.commands
+
+    # While paused, incoming worker attaches and targetCreated events are ignored.
+    count_before = len(events)
+    assert (
+        router.handle_page_target_attached(
+            "page-002",
+            {"sessionId": "paused-w", "targetInfo": {"targetId": "paused-t", "type": "worker", "url": "http://x/p.js"}},
+        )
+        is False
+    )
+    browser_cdp.emit(
+        "Target.targetCreated",
+        {"targetInfo": {"targetId": "paused-sw", "type": "service_worker", "url": "http://x/psw.js"}},
+    )
+    assert router.active_session_count == 0
+    assert len(events) == count_before
+
+    # Start again -> re_enable clears pause and re-enables without duplicating listeners.
+    router.re_enable({"page-002": page2_cdp})
+    assert len(page2_cdp.listeners["Target.attachedToTarget"]) == 1
+    assert len(browser_cdp.listeners["Target.targetCreated"]) == 1
+    assert page2_cdp.commands[-1][0] == "Target.setAutoAttach"
+    assert page2_cdp.commands[-1][1]["autoAttach"] is True
+    assert any(m == "Target.setDiscoverTargets" and p.get("discover") is True for m, p in browser_cdp.commands[-2:])
+    assert browser_cdp.commands[-1] == ("Target.getTargets", {})
+
+    # Close uses off() fallback and swallows detach errors cleanly.
+    router.close()
+    router.close()  # idempotent
+    assert browser_cdp.detached is True
+    assert all(len(hs) == 0 for hs in browser_cdp.listeners.values())
+
+
+@pytest.mark.unit
+def test_worker_router_rejects_wait_for_debugger_and_get_response_body() -> None:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    page_cdp = _FakeCDPSession()
+    router = WorkerCDPRouter(
+        emit_event=lambda pid, rec: events.append((pid, rec)),
+        get_browser=lambda: None,
+        browser_mode="isolated",
+        enabled=True,
+    )
+    router.attach_page("page-001", page_cdp)
+    router.handle_page_target_attached(
+        "page-001",
+        {"sessionId": "w-safe", "targetInfo": {"targetId": "t-safe", "type": "worker", "url": "http://x/w.js"}},
+    )
+    sess = router._sessions["w-safe"]
+    with pytest.raises(RuntimeError, match="getResponseBody"):
+        router._send_child_command(sess, "Network.getResponseBody", {"requestId": "r1"})
+
+    for method, params in page_cdp.commands:
+        if method == "Target.setAutoAttach":
+            assert params["waitForDebuggerOnStart"] is False
+    assert all(m["method"] != "Network.getResponseBody" for m in page_cdp.child_messages())
+    router.close()
+
