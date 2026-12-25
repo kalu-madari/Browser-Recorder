@@ -16,9 +16,22 @@ Previous milestones:
 - **v2.0 Full-Fidelity Browser Capture** (2026-12-24) — Phases 6–11, 12/12 plans, 26/26 requirements, 486/486 tests green (CI `51628422719`).
 - **v1.0 Audit Remediation** — Phases 1–5, 16/16 plans, 37 audited findings, 424/424 tests green.
 
+## Current Milestone: v4.0 Modern GUI & Full-Fidelity Capture
+
+**Goal:** Replace the dated Tkinter-only interface with a pixel-faithful Light Hybrid + VS Code Dark Modern local Web UI (zero new Python dependencies), close the remaining browser-layer capture blind spots, and finish the v3.0 dedup & docs backlog.
+
+**Target features:**
+- **Modern Local Web UI (Light Hybrid + VS Code Dark Modern):** stdlib HTTP + live SSE backend bound strictly to `127.0.0.1` (per-launch auth token + origin/Host checks) opened in a Chrome/Edge `--app=` window with browser fallback — left icon rail (`Network`, `Streams`, `Storage`, `Console`, `Media`, `Settings`), clickable `captures/<date>` open-folder button, `☀ | ☾` theme toggle, 6-chip KPI strip, filterable request table, live **Request Inspector** (`Headers | Body | Timing | TLS` with unredacted headers, JSON preview & waterfall timing bar), and Chrome remote-debugging onboarding banner.
+- **Capture-Gap Upgrades:** Worker & Service Worker CDP `Network.enable` / `Runtime.enable` on flattened worker sessions; CDP response provenance (`remoteIPAddress`, `remotePort`, `protocol`, `fromDiskCache`, `fromServiceWorker`, `connectionReused`) + `requestWillBeSentExtraInfo` / `responseReceivedExtraInfo` wire headers; bounded `Cache Storage` response body capture + `IndexedDB` binary/mutation upgrades; `adoptedStyleSheets` / CSSOM serialization in `DOM_SERIALIZER_JS`; expanded Web Vitals (`paint`/FCP, `largest-contentful-paint`, `layout-shift`, `longtask`, `mark`, `measure`).
+- **v3.0 Backlog Polish:** SHA-256 content-addressed dedup extended to `request_bodies/`, `websocket/`, and `indexeddb/`; `README.md` & `SKILL.md` synced for v3.0/v4.0 flags & GUI; `config.py` docstring refresh.
+
+**Approved visual references:**
+- Light Mode: `.planning/design/v4-light-hybrid.jpg`
+- Dark Mode (VS Code Dark Modern): `.planning/design/v4-vscode-dark.jpg`
+
 ## Next Milestone Goals
 
-Run `/gsd-new-milestone` to define the next milestone (candidate backlog: GUI toggles for `enable_dedup` & screencast, `request_bodies/` & `websocket/` & `indexeddb/` dedup, `README.md`/`SKILL.md` sync for v3.0 flags, chronological `cookies.jsonl`/`web_storage.jsonl` diff replay, `config.py` docstring refresh).
+See **Current Milestone: v4.0 Modern GUI & Full-Fidelity Capture** above.
 
 ## Requirements
 
@@ -50,7 +63,9 @@ Run `/gsd-new-milestone` to define the next milestone (candidate backlog: GUI to
 
 ### Active
 
-*(No active milestone — run `/gsd-new-milestone` to define next requirements.)*
+- Modern Local Web UI (Light Hybrid + VS Code Dark Modern) with left icon rail, KPI strip, clickable capture-folder button, theme toggle, live Request Inspector, and full `Settings` (incl. `enable_dedup` & screencast) — scoping in `REQUIREMENTS.md`
+- Remaining browser-layer capture blind spots (Worker/SW CDP `Network`+`Runtime`, CDP response provenance & `extraInfo` wire headers, `Cache Storage` bodies, `IndexedDB` binary/mutations, `adoptedStyleSheets`/CSSOM, Web Vitals) — scoping in `REQUIREMENTS.md`
+- v3.0 backlog polish (`request_bodies/`/`websocket/`/`indexeddb/` dedup, `README.md`/`SKILL.md` sync, `config.py` docstring refresh) — scoping in `REQUIREMENTS.md`
 
 ### Out of Scope
 
@@ -106,4 +121,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-25 after completing v3.0 milestone*
+*Last updated: 2026-12-25 after starting v4.0 milestone*
