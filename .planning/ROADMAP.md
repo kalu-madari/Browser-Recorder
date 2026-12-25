@@ -95,7 +95,15 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   3. The filterable 2,000-row metadata-only Network table opens a lazy disk-backed **Request Inspector** (`Headers | Body | Timing | TLS`) showing **full unredacted** headers/tokens, `1 MiB` capped body preview with syntax-highlighted JSON and Download/Copy, XSS-safe rendering, and segmented waterfall timing bar.
   4. Left-rail views for `Streams`, `Storage`, `Console`, `Media`, and `Settings` (output dir, stream toggles, `enable_dedup`, screenshot/screencast/dialog policies, and limits disabled while recording) update over bounded per-client SSE queues (`512` events drop-oldest with reconnect hydration) without blocking `NetworkRecorder.lock`.
   5. `main.py` defaults to the Web UI while `main.py --tk` (or startup fallback) launches legacy `gui.py` with existing Tkinter contract tests green, and Windows `--app=` handoff exit does not prematurely terminate the server.
-**Plans**: TBD
+**Plans**: 3 plans
+**Wave 1**
+- [ ] 21-01-PLAN.md — `SessionController`, metadata-only `InspectorRingBuffer`, and `PersistenceWorker.on_txn_finalized` hook (`WUI-01`)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 21-02-PLAN.md — Hardened `web_ui/` loopback HTTP/SSE backend, 14-stream/51-field API, and cross-platform `--app=` launcher (`WUI-02`, `WUI-03`, `WUI-06`, `WUI-07`)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 21-03-PLAN.md — Dual-theme unredacted vanilla SPA, `main.py` default + `--tk` fallback, Playwright Chromium XSS/E2E tests, and full Phase 21 regression gate (`WUI-04`, `WUI-05`, `WUI-06`, `WUI-08`)
 **UI hint**: yes
 
 ### Phase 22: CLI Parity, HAR Polish, Docs Sync & Regression Suite
