@@ -13,9 +13,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### Extended Deduplication (`DED`)
 
-- [ ] **DED-04**: `StorageManager` deduplicates `indexeddb/` (and new `cache_storage_bodies/`) artifacts by SHA-256 within each isolated subdir when `enable_dedup=True`, updating `dedup_hits` / `dedup_bytes_saved` in `session.json["runtime_metrics"]`.
-- [ ] **DED-05**: `StorageManager.save_websocket_frame()` deduplicates identical WebSocket payloads by SHA-256 keyed with payload kind (`txt`/`bin`) inside `websocket/`, preserving `frame.payload_file`, `size`, and replay compatibility.
-- [ ] **DED-06**: `StorageManager.save_request_body()` deduplicates identical request bodies by SHA-256, and `PersistenceWorker` maintains a `_req_body_resolved_paths` reconciliation map so `txn.post_data_file` is rewritten before `finalize_transaction` (zero dangling manifest paths).
+- [x] **DED-04**: `StorageManager` deduplicates `indexeddb/` (and new `cache_storage_bodies/`) artifacts by SHA-256 within each isolated subdir when `enable_dedup=True`, updating `dedup_hits` / `dedup_bytes_saved` in `session.json["runtime_metrics"]`.
+- [x] **DED-05**: `StorageManager.save_websocket_frame()` deduplicates identical WebSocket payloads by SHA-256 keyed with payload kind (`txt`/`bin`) inside `websocket/`, preserving `frame.payload_file`, `size`, and replay compatibility.
+- [x] **DED-06**: `StorageManager.save_request_body()` deduplicates identical request bodies by SHA-256, and `PersistenceWorker` maintains a `_req_body_resolved_paths` reconciliation map so `txn.post_data_file` is rewritten before `finalize_transaction` (zero dangling manifest paths).
 
 ### Network Provenance, ExtraInfo & TLS Fix (`NET`)
 
@@ -75,9 +75,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| DED-04 | Phase 18 | Pending |
-| DED-05 | Phase 18 | Pending |
-| DED-06 | Phase 18 | Pending |
+| DED-04 | Phase 18 | Complete |
+| DED-05 | Phase 18 | Complete |
+| DED-06 | Phase 18 | Complete |
 | NET-01 | Phase 18 | Pending |
 | NET-02 | Phase 18 | Pending |
 | NET-03 | Phase 18 | Pending |
