@@ -10,14 +10,25 @@ Options:
     --duration      Seconds to record            [default: 10]
     --headed        Show the browser window
     --main-chrome   Attach to your main Google Chrome profile
-    --no-cdp        Disable CDP network capture
-    --no-dom        Disable DOM snapshot capture
-    --no-interactions
-                    Disable interaction event capture
+    --pure-cdp      Attach to main Chrome over pure CDP without Runtime.enable
+    --no-cdp, --no-dom, --no-interactions, --no-console, --no-dialogs,
+    --no-web-storage, --no-indexeddb, --no-indexeddb-mutations,
+    --no-cache-storage, --no-cache-storage-bodies, --no-live-cookies,
+    --no-sse, --no-workers, --no-messaging, --no-webrtc, --no-timing,
+    --no-env-metadata
+                    Disable individual v2/v3/v4 capture streams
+    --max-indexeddb-size, --max-idb-binary-bytes, --max-idb-mutations,
+    --max-cache-storage-body-size, --max-cache-storage-bytes
+                    IndexedDB and Cache Storage capture caps (v4.0)
+    --screenshot-mode, --screenshot-format, --screenshot-interval-ms,
+    --max-screenshots, --max-screenshot-bytes
+                    Viewport screenshot options
     --screencast    Enable continuous CDP screencast recording (jpeg/png)
     --screencast-format, --screencast-quality, --screencast-every-nth-frame,
     --max-screencast-frames, --max-screencast-bytes
                     Screencast tuning and cap options
+    --dialog-policy Dialog handling policy (auto|observe_cdp|auto_safe|accept|dismiss)
+    --export-har    Export finalized capture to a HAR 1.2 file path
 
 Exit codes:
     0  Success (only the capture directory path is printed to stdout).
@@ -58,13 +69,15 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--no-dialogs", action="store_true", help="Disable dialog capture")
     p.add_argument("--no-web-storage", action="store_true", help="Disable localStorage/sessionStorage capture")
     p.add_argument("--no-indexeddb", action="store_true", help="Disable IndexedDB snapshot capture")
+    p.add_argument("--no-indexeddb-mutations", action="store_true", help="Disable IndexedDB mutation capture")
     p.add_argument("--no-cache-storage", action="store_true", help="Disable Cache Storage metadata capture")
+    p.add_argument("--no-cache-storage-bodies", action="store_true", help="Disable Cache Storage response body capture")
     p.add_argument("--no-live-cookies", action="store_true", help="Disable live cookie jar diff polling")
     p.add_argument("--no-sse", action="store_true", help="Disable Server-Sent Events capture")
-    p.add_argument("--no-workers", action="store_true", help="Disable Web/Service/Shared Worker tracking")
+    p.add_argument("--no-workers", action="store_true", help="Disable Web/Service/Shared Worker CDP capture")
     p.add_argument("--no-messaging", action="store_true", help="Disable postMessage/BroadcastChannel capture")
     p.add_argument("--no-webrtc", action="store_true", help="Disable WebRTC signaling capture")
-    p.add_argument("--no-timing", action="store_true", help="Disable Navigation/Resource Timing capture")
+    p.add_argument("--no-timing", action="store_true", help="Disable Navigation/Resource Timing and Web Vitals capture")
     p.add_argument("--no-env-metadata", action="store_true", help="Disable session environment metadata capture")
     p.add_argument(
         "--screenshot-mode",
@@ -99,6 +112,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
         help="Dialog handling policy (default: auto)",
     )
     p.add_argument("--max-indexeddb-size", type=int, default=25 * 1024 * 1024, help="Maximum cumulative IndexedDB snapshot bytes per session")
+    p.add_argument("--max-idb-binary-bytes", type=int, default=2 * 1024 * 1024, help="Maximum bytes per IndexedDB binary value (default: 2097152)")
+    p.add_argument("--max-idb-mutations", type=int, default=1000, help="Maximum IndexedDB mutation records per session (default: 1000)")
+    p.add_argument("--max-cache-storage-body-size", type=int, default=2 * 1024 * 1024, help="Maximum bytes per Cache Storage response body (default: 2097152)")
+    p.add_argument("--max-cache-storage-bytes", type=int, default=25 * 1024 * 1024, help="Maximum cumulative Cache Storage body bytes per session (default: 26214400)")
     p.add_argument("--export-har", default=None, help="Export finalized capture to a HAR 1.2 file path (logs summary to stderr)")
     return p.parse_args(argv)
 
@@ -122,6 +139,14 @@ def _validate_args(args: argparse.Namespace) -> str | None:
         return f"--max-screencast-bytes must be >= 0 (got {args.max_screencast_bytes!r})"
     if args.max_indexeddb_size < 0:
         return f"--max-indexeddb-size must be >= 0 (got {args.max_indexeddb_size!r})"
+    if args.max_idb_binary_bytes < 0:
+        return f"--max-idb-binary-bytes must be >= 0 (got {args.max_idb_binary_bytes!r})"
+    if args.max_idb_mutations < 0:
+        return f"--max-idb-mutations must be >= 0 (got {args.max_idb_mutations!r})"
+    if args.max_cache_storage_body_size < 0:
+        return f"--max-cache-storage-body-size must be >= 0 (got {args.max_cache_storage_body_size!r})"
+    if args.max_cache_storage_bytes < 0:
+        return f"--max-cache-storage-bytes must be >= 0 (got {args.max_cache_storage_bytes!r})"
     return None
 
 
@@ -144,9 +169,15 @@ def _build_config(args: argparse.Namespace) -> config.AppConfig:
         dialog_policy=args.dialog_policy,
         enable_web_storage_capture=False if is_pure else (not args.no_web_storage),
         enable_indexeddb_capture=False if is_pure else (not args.no_indexeddb),
+        enable_indexeddb_mutations=False if is_pure else (not args.no_indexeddb_mutations),
         enable_cache_storage_capture=False if is_pure else (not args.no_cache_storage),
+        enable_cache_storage_bodies=False if is_pure else (not args.no_cache_storage_bodies),
         enable_live_cookies=False if is_pure else (not args.no_live_cookies),
         max_indexeddb_size=args.max_indexeddb_size,
+        max_idb_binary_bytes=args.max_idb_binary_bytes,
+        max_idb_mutations=args.max_idb_mutations,
+        max_cache_storage_body_size=args.max_cache_storage_body_size,
+        max_cache_storage_bytes=args.max_cache_storage_bytes,
         enable_sse_capture=False if is_pure else (not args.no_sse),
         enable_worker_capture=False if is_pure else (not args.no_workers),
         enable_messaging_capture=False if is_pure else (not args.no_messaging),
@@ -214,7 +245,7 @@ def main(argv=None) -> int:
     recorder = NetworkRecorder(storage, None, cfg=cfg)
     bm = BrowserManager(recorder, state_queue, args.url, browser_mode=cfg.browser_mode, cfg=cfg)
 
-    startup_timeout = 120 if args.main_chrome else 30
+    startup_timeout = 120 if (args.main_chrome or args.pure_cdp) else 30
     ready = False
     saw_error = False
     browser_failed = False
