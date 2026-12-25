@@ -63,6 +63,7 @@ Options:
 | `--duration` | `10` | Seconds to record before stopping |
 | `--headed` | off | Show the browser window |
 | `--main-chrome` | off | Attach to your main Google Chrome profile (requires `chrome://inspect/#remote-debugging`) |
+| `--pure-cdp` | off | Attach to main Chrome over pure CDP WebSocket without `Runtime.enable` (disables JS/Playwright probes, DOM/interactions/mutations/downloads, and worker CDP capture) |
 | `--no-cdp` | off | Disable CDP network capture |
 | `--no-dom` | off | Disable DOM snapshot capture |
 | `--no-interactions` | off | Disable interaction event capture |
@@ -70,21 +71,33 @@ Options:
 | `--no-dialogs` | off | Disable dialog capture |
 | `--no-web-storage` | off | Disable `localStorage`/`sessionStorage` capture |
 | `--no-indexeddb` | off | Disable IndexedDB snapshot capture |
+| `--no-indexeddb-mutations` | off | Disable live IndexedDB mutation capture |
 | `--no-cache-storage` | off | Disable Cache Storage metadata capture |
+| `--no-cache-storage-bodies` | off | Disable Cache Storage response body capture |
 | `--no-live-cookies` | off | Disable live cookie jar diff polling |
 | `--no-sse` | off | Disable SSE capture |
-| `--no-workers` | off | Disable Web/Service/Shared Worker tracking |
+| `--no-workers` | off | Disable Web/Service/Shared Worker CDP capture |
 | `--no-messaging` | off | Disable `postMessage`/`BroadcastChannel` capture |
 | `--no-webrtc` | off | Disable WebRTC signaling capture |
-| `--no-timing` | off | Disable Navigation/Resource Timing capture |
+| `--no-timing` | off | Disable Navigation/Resource Timing and Web Vitals capture |
 | `--no-env-metadata` | off | Disable session environment metadata capture |
 | `--screenshot-mode` | `off` | `off`, `navigation`, `interaction`, or `interval` |
 | `--screenshot-format` | `jpeg` | `jpeg` or `png` |
 | `--screenshot-interval-ms` | `2000` | Interval in ms for `--screenshot-mode=interval` (min `100`) |
 | `--max-screenshots` | `100` | Max screenshots per session |
 | `--max-screenshot-bytes` | `52428800` | Max total screenshot bytes per session |
+| `--screencast` | off | Enable continuous CDP screencast recording |
+| `--screencast-format` | `jpeg` | `jpeg` or `png` |
+| `--screencast-quality` | `70` | JPEG quality `0`–`100` for screencast frames |
+| `--screencast-every-nth-frame` | `2` | Capture every Nth compositor frame (min `1`) |
+| `--max-screencast-frames` | `500` | Max screencast frames per session |
+| `--max-screencast-bytes` | `104857600` | Max logical decoded screencast bytes per session |
 | `--dialog-policy` | `auto` | `auto`, `observe_cdp`, `auto_safe`, `accept`, or `dismiss` |
 | `--max-indexeddb-size` | `26214400` | Max cumulative IndexedDB snapshot bytes per session |
+| `--max-idb-binary-bytes` | `2097152` | Max bytes per IndexedDB binary value |
+| `--max-idb-mutations` | `1000` | Max IndexedDB mutation records per session |
+| `--max-cache-storage-body-size` | `2097152` | Max bytes per Cache Storage response body |
+| `--max-cache-storage-bytes` | `26214400` | Max cumulative Cache Storage body bytes per session |
 | `--export-har` | off | Export finalized capture to HAR 1.2 (logs to stderr; stdout stays capture dir only) |
 
 Exit codes:
@@ -106,6 +119,9 @@ Options:
 |------|---------|-------------|
 | `--headed` | off | Show the browser during replay |
 | `--non-strict` | off | Allow unexpected requests through (debug only — weakens isolation guarantee). Fatal mismatches still produce `FAIL`; gaps (pending transactions, unsupported features, truncated files) produce `PARTIAL` (exit `1`, not `0`). |
+| `--seed-storage` | off | Opt-in: seed earliest per-origin Web Storage snapshots from `web_storage.jsonl` and `context_cookies` from `session.json` |
+| `--replay-sse` | off | Opt-in: synthesize correlated `sse.jsonl` responses keyed by `transaction_sequence` |
+| `--replay-dialogs` | off | Opt-in: replay recorded `dialogs.jsonl` alert/confirm/prompt actions matched by `(type, message)` FIFO |
 | `--log-level` | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 Exit codes:
@@ -126,17 +142,25 @@ ReplayResult: PASS  Fulfilled: 42  Pending: 0  Fatals: 0
 python export_har_cli.py captures/<session_folder> -o session.har [--no-bodies] [--max-body-bytes N]
 ```
 
-Exit codes: `0` success, `1` write/export error, `2` invalid or missing capture directory. Source capture directories are never mutated.
+Emits optional additive HAR 1.2 provenance fields when recorded: `serverIPAddress`, `connection`, `cache` (with `_fromDiskCache` / `_fromPrefetchCache`), `_protocol`, `_fromServiceWorker`, and `_tlsSecurityDetails`. HAR exit codes: `0` success, `1` write/export error, `2` invalid or missing capture directory. Source capture directories are never mutated.
+
+## Export Screencast to MP4 / WebM
+
+```bash
+python export_screencast_cli.py <capture_dir> -o <output.webm|output.mp4> [--page-id ID] [--fps N]
+```
+
+Encodes `screencast.jsonl` and `screencast/` frames via optional `ffmpeg` on `PATH` (default fallback `--fps`: `10.0` when `cdp_timestamp` deltas are absent). Screencast export exit codes: `0` success, `1` ffmpeg/write/unexpected error, `2` invalid/missing capture directory, unsupported extension, or empty screencast.
 
 ## What gets captured
 
 | Artifact | File(s) |
 |----------|---------|
-| Network transactions (with `tls_security_details`) | `manifest.jsonl`, `network_log.txt` |
-| Session metadata (`schema_version: 3`; replay supports `v1`/`v2`/`v3`) | `session.json` (`capabilities`, `runtime_metrics`, `pages`, `environment`) |
+| Network transactions (`tls_security_details`, `response_provenance` with compact `timing` and `redirect_hops`, hop-aware unredacted `extra_*`) | `manifest.jsonl`, `network_log.txt` |
+| Session metadata (`schema_version: 3`; replay supports `v1`/`v2`/`v3`) | `session.json` (`capabilities`, `runtime_metrics` incl. `dedup_hits` / `dedup_bytes_saved` across `resources/`, `request_bodies/`, kind-isolated `websocket/`, `indexeddb/`, `cache_storage_bodies/`, `screenshots/`, `screencast/`, `pages`, `environment`) |
 | Response bodies | `resources/` |
 | Request payload bodies | `request_bodies/` |
-| DOM snapshots (open + new closed shadow roots) | `dom.jsonl`, `dom/` |
+| DOM snapshots (open + new closed shadow roots; read-only `adoptedStyleSheets` / CSSOM rules) | `dom.jsonl`, `dom/` |
 | Navigation history (with `opener_page_id`) | `navigation.jsonl`, `navigation_log.txt` |
 | Interaction events (clicks, inputs, filechooser, clipboard) | `interaction.jsonl`, `interaction_log.txt` |
 | DOM mutations (idle/unload/pre-SPA flushed) | `mutations.jsonl` |
@@ -145,20 +169,21 @@ Exit codes: `0` success, `1` write/export error, `2` invalid or missing capture 
 | Console, `pageerror`, renderer `crash` (lazy) | `console.jsonl` |
 | Dialogs (`alert`/`confirm`/`prompt`/`beforeunload`, lazy) | `dialogs.jsonl` |
 | Web Storage snapshots & mutations (lazy) | `web_storage.jsonl` |
-| IndexedDB snapshots (lazy, bounded) | `indexeddb.jsonl`, `indexeddb/` |
-| Cache Storage metadata (lazy, bounded) | `cache_storage.jsonl` |
+| IndexedDB snapshots, `binary_artifact` (`*_bin_*.bin`), and live `mutation` (`event_id: "idbm-..."`) (lazy, bounded) | `indexeddb.jsonl`, `indexeddb/` |
+| Cache Storage metadata & non-opaque body entries (`kind: "body"` / `body_path`; skips opaque `no-cors`) (lazy, bounded) | `cache_storage.jsonl`, `cache_storage_bodies/` |
 | Live cookie diffs (lazy) | `cookies.jsonl` |
 | Server-Sent Events (lazy) | `sse.jsonl` |
-| Web/Service/Shared Workers (lazy) | `workers.jsonl` |
+| Web/Service/Shared Worker CDP capture (`worker_id`, `target_type`, `session_id`, `cdp_worker_router`, `lifecycle_only` fallback; excluded in `main_chrome_cdp`) (lazy) | `workers.jsonl` |
 | `postMessage` & `BroadcastChannel` (lazy) | `messaging.jsonl` |
 | WebRTC signaling & DataChannel (lazy) | `webrtc.jsonl` |
 | Viewport screenshots (lazy, opt-in) | `screenshots.jsonl`, `screenshots/` |
-| Navigation & Resource Timing waterfalls (lazy) | `timing.jsonl` |
+| Continuous CDP screencast frames (lazy, opt-in) | `screencast.jsonl`, `screencast/` |
+| Navigation & Resource Timing waterfalls + buffered Web Vitals (`paint`, `largest-contentful-paint`, `layout-shift`, `longtask`, `mark`, `measure`) (lazy) | `timing.jsonl` |
 
 ## Fidelity Limits & Capture Policy
 
 - **Shadow DOM:** Captures **open** shadow roots and newly attached **closed** shadow roots tracked via `WeakMap` inside the `attachShadow` hook (`capabilities.shadow_dom: "open_and_new_closed"`); pre-existing closed roots remain unavailable.
-- **Downloads:** Saved in `isolated` mode (`downloads/<dl_id><safe_ext>`); unsupported in `main_chrome` mode with `no_defaults=True`.
+- **Downloads:** Saved in `isolated` mode (`downloads/<dl_id><safe_ext>`) and in `main_chrome` mode via Phase 17 CDP download capture (`capabilities.downloads: "supported_cdp_behavior"` when active); `main_chrome_cdp` reports `unsupported_pure_cdp`, and when `no_defaults=True` and browser-level CDP download capture is unavailable, it falls back to `unsupported_main_chrome_no_defaults`.
 - **Full Unredacted Capture:** Records every tab, password, token, cookie, header, request/response body, and input value unredacted by design. Treat capture directories as sensitive.
 
 ## Agent usage pattern
@@ -178,10 +203,10 @@ passes it to `replay_cli.py` for offline verification.
 ## GUI (interactive use)
 
 ```bash
-python main.py
+python main.py [--no-open] [--port <N>] [--tk]
 ```
 
-Opens the Tkinter desktop GUI with live stats and start/stop recording controls. (Replay is CLI-only via `replay_cli.py`.)
+Defaults to the hardened zero-dependency local Web UI (Light Hybrid and VS Code Dark Modern themes, 51-field Settings including `enable_dedup`, and a live unredacted Request Inspector). Use `--no-open` to skip auto-opening the `--app=` window and `--port <N>` to bind an explicit loopback port (default `0`, auto). Pass `--tk` or set `BROWSER_RECORDER_UI=tk` to launch the legacy Tkinter GUI (`gui.py`); auto-port `OSError` startup failures also fall back to Tkinter. (Replay is CLI-only via `replay_cli.py`.)
 
 ## License
 

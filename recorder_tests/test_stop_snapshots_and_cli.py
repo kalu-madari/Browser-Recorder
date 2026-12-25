@@ -240,6 +240,23 @@ def test_docs_synced_to_schema_v3():
         assert "screenshots.jsonl" in text
         assert "--export-har" in text
         assert "open_and_new_closed" in text
+        for token in (
+            "export_screencast_cli.py",
+            "--screencast",
+            "--pure-cdp",
+            "--seed-storage",
+            "--replay-sse",
+            "--replay-dialogs",
+            "--no-indexeddb-mutations",
+            "--no-cache-storage-bodies",
+            "cache_storage_bodies/",
+            "screencast.jsonl",
+            "BROWSER_RECORDER_UI=tk",
+            "--tk",
+            "Web Vitals",
+            "response_provenance",
+        ):
+            assert token in text, f"{fname} missing v3/v4 token {token!r}"
 
 
 @pytest.mark.integration

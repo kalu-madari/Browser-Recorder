@@ -167,6 +167,9 @@ STORAGE_ARTIFACTS = (
     "websocket/",
     "downloads.jsonl",
     "downloads/",
+    "cache_storage_bodies/",
+    "screencast.jsonl",
+    "screencast/",
 )
 
 
