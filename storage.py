@@ -20,7 +20,9 @@ from resource_classifier import _sanitize_extension, determine_extension, saniti
 
 logger = logging.getLogger(__name__)
 
-_DEDUP_STREAM_SUBDIRS = frozenset({"screenshots", "screencast"})
+_DEDUP_STREAM_SUBDIRS = frozenset(
+    {"screenshots", "screencast", "indexeddb", "cache_storage_bodies"}
+)
 
 
 def _hash_file_chunked(filepath: str, *, chunk_size: int = 65536) -> Tuple[int, str]:
@@ -110,6 +112,7 @@ class StorageManager:
         self.runtime_metrics: Dict[str, Any] = {}
         self._dedup_resources: Dict[str, str] = {}
         self._dedup_request_bodies: Dict[str, str] = {}
+        self._dedup_websocket: Dict[str, str] = {}
         self._dedup_stream_artifacts: Dict[str, Dict[str, str]] = {}
         self.dedup_hits: int = 0
         self.dedup_bytes_saved: int = 0
@@ -1291,6 +1294,50 @@ class StorageManager:
         filename = f"{sequence:06d}{ext}"
         rel_path = f"websocket/{safe_ws_id}/{filename}"
         filepath = os.path.join(ws_dir, filename)
+        if self.cfg.enable_dedup:
+            digest = hashlib.sha256(payload).hexdigest()
+            kind_tag = "txt" if is_text else "bin"
+            dedup_key = f"{digest}:{kind_tag}"
+            with self.lock:
+                hit_rel = self._resolve_dedup_hit(
+                    self._dedup_websocket,
+                    dedup_key,
+                    len(payload),
+                    expected_prefix="websocket/",
+                )
+                if hit_rel is not None:
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=hit_rel,
+                            required=True,
+                            bytes_written=len(payload),
+                            sha256=digest,
+                        )
+                    )
+                try:
+                    os.makedirs(ws_dir, exist_ok=True)
+                    size, sha256 = _write_bytes_atomic_chunked(filepath, payload)
+                    self._dedup_websocket[dedup_key] = rel_path
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=rel_path,
+                            required=True,
+                            bytes_written=size,
+                            sha256=sha256,
+                        )
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to save WS frame {filename}: {e}")
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=False,
+                            path=rel_path,
+                            error=f"Failed to save WS frame {filename}: {e}",
+                            required=True,
+                        )
+                    )
         try:
             os.makedirs(ws_dir, exist_ok=True)
             size, sha256 = _write_bytes_atomic_chunked(filepath, payload)
