@@ -109,6 +109,7 @@ class StorageManager:
         self._open_handles: Dict[str, Any] = {}
         self.runtime_metrics: Dict[str, Any] = {}
         self._dedup_resources: Dict[str, str] = {}
+        self._dedup_request_bodies: Dict[str, str] = {}
         self._dedup_stream_artifacts: Dict[str, Dict[str, str]] = {}
         self.dedup_hits: int = 0
         self.dedup_bytes_saved: int = 0
@@ -406,10 +407,15 @@ class StorageManager:
         dedup_map: Dict[str, str],
         digest: str,
         logical_size: int,
+        *,
+        expected_prefix: Optional[str] = None,
     ) -> Optional[str]:
         """Validate a cached dedup target under self.lock; evict if missing/unsafe."""
         cached_rel = dedup_map.get(digest)
         if not cached_rel or not isinstance(cached_rel, str):
+            dedup_map.pop(digest, None)
+            return None
+        if expected_prefix and not cached_rel.startswith(expected_prefix):
             dedup_map.pop(digest, None)
             return None
         if (
@@ -468,7 +474,12 @@ class StorageManager:
         if self.cfg.enable_dedup:
             digest = hashlib.sha256(body).hexdigest()
             with self.lock:
-                hit_rel = self._resolve_dedup_hit(self._dedup_resources, digest, len(body))
+                hit_rel = self._resolve_dedup_hit(
+                    self._dedup_resources,
+                    digest,
+                    len(body),
+                    expected_prefix="resources/",
+                )
                 if hit_rel is not None:
                     return self._record_write_result(
                         StorageWriteResult(
@@ -536,6 +547,47 @@ class StorageManager:
         rel_path = self.predict_request_body_path(req_id)
         filename = os.path.basename(rel_path)
         filepath = os.path.join(self.request_bodies_dir, filename)
+        if self.cfg.enable_dedup:
+            digest = hashlib.sha256(body).hexdigest()
+            with self.lock:
+                hit_rel = self._resolve_dedup_hit(
+                    self._dedup_request_bodies,
+                    digest,
+                    len(body),
+                    expected_prefix="request_bodies/",
+                )
+                if hit_rel is not None:
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=hit_rel,
+                            required=True,
+                            bytes_written=len(body),
+                            sha256=digest,
+                        )
+                    )
+                try:
+                    size, sha256 = _write_bytes_atomic_chunked(filepath, body)
+                    self._dedup_request_bodies[digest] = rel_path
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=True,
+                            path=rel_path,
+                            required=True,
+                            bytes_written=size,
+                            sha256=sha256,
+                        )
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to save request body {filename}: {e}")
+                    return self._record_write_result(
+                        StorageWriteResult(
+                            ok=False,
+                            path=rel_path,
+                            error=f"Failed to save request body {filename}: {e}",
+                            required=True,
+                        )
+                    )
         try:
             size, sha256 = _write_bytes_atomic_chunked(filepath, body)
             with self.lock:
@@ -886,7 +938,12 @@ class StorageManager:
             digest = hashlib.sha256(raw_bytes).hexdigest()
             with self.lock:
                 dedup_map = self._dedup_stream_artifacts.setdefault(safe_subdir, {})
-                hit_rel = self._resolve_dedup_hit(dedup_map, digest, len(raw_bytes))
+                hit_rel = self._resolve_dedup_hit(
+                    dedup_map,
+                    digest,
+                    len(raw_bytes),
+                    expected_prefix=f"{safe_subdir}/",
+                )
                 if hit_rel is not None:
                     return self._record_write_result(
                         StorageWriteResult(

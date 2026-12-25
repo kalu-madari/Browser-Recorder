@@ -101,6 +101,8 @@ class PersistenceWorker:
         self._staged_resources: Dict[int, Tuple[Optional[ResourceRecord], str]] = {}
         # Shared under self._cond: predicted rel_path -> failure/skip status string
         self._req_body_path_status: Dict[str, str] = {}
+        # Shared under self._cond: predicted rel_path -> canonical deduplicated rel_path
+        self._req_body_resolved_paths: Dict[str, str] = {}
 
         # Metrics (guarded by self._cond)
         self.dropped_bodies: int = 0
@@ -337,6 +339,7 @@ class PersistenceWorker:
         with self._cond:
             self._staged_resources.clear()
             self._req_body_path_status.clear()
+            self._req_body_resolved_paths.clear()
             worker_error = self._worker_error
 
         self.storage.update_runtime_metrics(self.get_metrics())
@@ -454,10 +457,13 @@ class PersistenceWorker:
             if txn.post_data_file:
                 with self._cond:
                     req_status = self._req_body_path_status.pop(txn.post_data_file, None)
+                    resolved_path = self._req_body_resolved_paths.pop(txn.post_data_file, None)
                 if req_status in _FAILED_REQ_BODY_STATUSES:
                     txn.post_data_file = None
                     txn.post_data_truncated = True
                     txn.request_body_status = req_status
+                elif resolved_path is not None:
+                    txn.post_data_file = resolved_path
 
             self.storage.finalize_transaction(txn)
             return
@@ -476,6 +482,9 @@ class PersistenceWorker:
                     else BodyStatus.FAILED_WRITE.value
                 )
                 self.mark_req_body_status(rel_path, status)
+            elif res.path and res.path != rel_path:
+                with self._cond:
+                    self._req_body_resolved_paths[rel_path] = res.path
             return
 
         if kind == "dom_snapshot":

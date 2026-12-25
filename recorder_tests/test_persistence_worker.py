@@ -17,6 +17,7 @@ from models import (
     WebSocketState,
 )
 from persistence_worker import PersistenceWorker, WriteTask
+from replay.loader import RecordingLoader
 from storage import StorageManager, _write_bytes_atomic_chunked
 
 
@@ -602,3 +603,192 @@ def test_periodic_flush_and_self_deadlock_guard(
     assert worker.drain_and_stop(timeout=10.0) is True
     assert len(flush_calls) >= before + 2
     assert len(Path(storage.manifest_path).read_text(encoding="utf-8").splitlines()) == 264
+
+
+def test_request_body_dedup_rewrites_manifest_post_data_file(
+    isolated_capture_dir: str,
+) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(isolated_capture_dir, cfg=cfg)
+    worker = PersistenceWorker(storage, cfg=cfg)
+    worker.start()
+
+    raw_post = b'{"action":"submit","token":"abc123"}' * 4
+    post_sha = hashlib.sha256(raw_post).hexdigest()
+    pred_1 = storage.predict_request_body_path("pw-1")
+    pred_2 = storage.predict_request_body_path("pw-2")
+    assert pred_1 != pred_2
+
+    assert worker.submit(
+        WriteTask(
+            kind="request_body",
+            payload=("pw-1", raw_post, pred_1),
+            estimated_bytes=len(raw_post),
+            required=False,
+        )
+    ).accepted is True
+    txn1 = _make_txn(
+        seq=1,
+        body_status=BodyStatus.EMPTY.value,
+        post_data_file=pred_1,
+        post_data_sha256=post_sha,
+    )
+    assert worker.submit(
+        WriteTask(
+            kind="finalize_transaction",
+            payload=txn1,
+            estimated_bytes=256,
+            required=True,
+            seq=1,
+        )
+    ).accepted is True
+
+    assert worker.submit(
+        WriteTask(
+            kind="request_body",
+            payload=("pw-2", raw_post, pred_2),
+            estimated_bytes=len(raw_post),
+            required=False,
+        )
+    ).accepted is True
+    txn2 = _make_txn(
+        seq=2,
+        body_status=BodyStatus.EMPTY.value,
+        post_data_file=pred_2,
+        post_data_sha256=post_sha,
+    )
+    assert worker.submit(
+        WriteTask(
+            kind="finalize_transaction",
+            payload=txn2,
+            estimated_bytes=256,
+            required=True,
+            seq=2,
+        )
+    ).accepted is True
+
+    assert worker.drain_and_stop(timeout=5.0) is True
+    assert worker._req_body_resolved_paths == {}
+    assert storage.finalize().ok is True
+
+    req_files = sorted(p.name for p in Path(storage.request_bodies_dir).iterdir() if p.is_file())
+    assert len(req_files) == 1
+    assert req_files == [Path(pred_1).name]
+
+    manifest_rows = [
+        json.loads(line)
+        for line in Path(storage.manifest_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(manifest_rows) == 2
+    assert manifest_rows[0]["post_data_file"] == pred_1
+    assert manifest_rows[1]["post_data_file"] == pred_1
+    assert manifest_rows[0]["post_data_sha256"] == post_sha
+    assert manifest_rows[1]["post_data_sha256"] == post_sha
+
+    loader = RecordingLoader(storage.capture_dir)
+    loaded_txns = list(loader.iter_transactions())
+    assert len(loaded_txns) == 2
+    assert loader.load_request_body(loaded_txns[0]) == raw_post
+    assert loader.load_request_body(loaded_txns[1]) == raw_post
+
+    session = json.loads(Path(storage.session_path).read_text(encoding="utf-8"))
+    metrics = session["runtime_metrics"]
+    assert metrics["dedup_hits"] == 1
+    assert metrics["dedup_bytes_saved"] == len(raw_post)
+
+
+def test_request_body_dedup_failure_still_clears_post_data_file(
+    isolated_capture_dir: str,
+    monkeypatch,
+) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(isolated_capture_dir, cfg=cfg)
+    worker = PersistenceWorker(storage, cfg=cfg)
+    worker.start()
+
+    raw_post = b"dedup-fail-payload"
+    post_sha = hashlib.sha256(raw_post).hexdigest()
+    predicted_path = storage.predict_request_body_path("pw-fail")
+
+    def _failing_save_req_body(req_id: str, body: bytes) -> StorageWriteResult:
+        return storage.record_write_failure(
+            f"simulated disk error for {req_id}",
+            path=predicted_path,
+            required=True,
+        )
+
+    monkeypatch.setattr(storage, "save_request_body", _failing_save_req_body)
+
+    assert worker.submit(
+        WriteTask(
+            kind="request_body",
+            payload=("pw-fail", raw_post, predicted_path),
+            estimated_bytes=len(raw_post),
+            required=False,
+        )
+    ).accepted is True
+    txn = _make_txn(
+        seq=1,
+        body_status=BodyStatus.EMPTY.value,
+        post_data_file=predicted_path,
+        post_data_sha256=post_sha,
+    )
+    assert worker.submit(
+        WriteTask(
+            kind="finalize_transaction",
+            payload=txn,
+            estimated_bytes=256,
+            required=True,
+            seq=1,
+        )
+    ).accepted is True
+
+    # Flush before restoring save_request_body and lowering max_request_body_size
+    assert worker.flush(timeout=5.0) is True
+    assert worker._req_body_resolved_paths == {}
+
+    # Also test oversize (required=False) with enable_dedup=True clears post_data_file
+    cfg.max_request_body_size = 4
+    oversize_path = storage.predict_request_body_path("pw-big")
+    monkeypatch.undo()
+    assert worker.submit(
+        WriteTask(
+            kind="request_body",
+            payload=("pw-big", b"12345678", oversize_path),
+            estimated_bytes=8,
+            required=False,
+        )
+    ).accepted is True
+    txn2 = _make_txn(
+        seq=2,
+        body_status=BodyStatus.EMPTY.value,
+        post_data_file=oversize_path,
+        post_data_sha256=hashlib.sha256(b"12345678").hexdigest(),
+    )
+    assert worker.submit(
+        WriteTask(
+            kind="finalize_transaction",
+            payload=txn2,
+            estimated_bytes=256,
+            required=True,
+            seq=2,
+        )
+    ).accepted is True
+
+    assert worker.drain_and_stop(timeout=5.0) is True
+    assert worker._req_body_resolved_paths == {}
+    assert storage.has_required_write_failure is True
+
+    lines = [
+        json.loads(line)
+        for line in Path(storage.manifest_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 2
+    assert lines[0]["post_data_file"] is None
+    assert lines[0]["post_data_truncated"] is True
+    assert lines[0]["request_body_status"] == BodyStatus.FAILED_WRITE.value
+    assert lines[1]["post_data_file"] is None
+    assert lines[1]["post_data_truncated"] is True
+    assert lines[1]["request_body_status"] == BodyStatus.SKIPPED_TOO_LARGE.value
