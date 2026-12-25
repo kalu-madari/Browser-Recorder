@@ -234,3 +234,27 @@ def test_run_web_ui_survives_child_handoff_exit_zero(monkeypatch) -> None:
     assert not t.is_alive()
     assert result_holder == [0]
     assert launched_profiles == []
+
+
+@pytest.mark.unit
+def test_launch_app_window_passes_do_not_de_elevate_only_when_win_admin(monkeypatch) -> None:
+    captured: list[list[str]] = []
+
+    def _fake_popen(argv, **_kwargs):
+        captured.append(list(argv))
+        return _ImmediateExitProc(0)
+
+    monkeypatch.setattr(launcher_mod, "resolve_ui_executable", lambda: "/bin/chrome")
+    monkeypatch.setattr(launcher_mod, "_is_windows_admin", lambda: True)
+    res_admin = launcher_mod.launch_app_window("http://127.0.0.1:1234/#token=x", popen_fn=_fake_popen)
+    try:
+        assert "--do-not-de-elevate" in captured[-1]
+    finally:
+        launcher_mod.cleanup_ui_profile(res_admin.profile_dir)
+
+    monkeypatch.setattr(launcher_mod, "_is_windows_admin", lambda: False)
+    res_user = launcher_mod.launch_app_window("http://127.0.0.1:1234/#token=x", popen_fn=_fake_popen)
+    try:
+        assert "--do-not-de-elevate" not in captured[-1]
+    finally:
+        launcher_mod.cleanup_ui_profile(res_user.profile_dir)

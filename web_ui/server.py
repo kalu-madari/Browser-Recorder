@@ -860,7 +860,16 @@ def run_web_ui(
     url = f"http://127.0.0.1:{bound_port}/#token={server.security.token}"
     try:
         if open_window:
+            print(
+                f"Browser Recorder Web UI running at http://127.0.0.1:{bound_port}/ (Ctrl+C to stop)",
+                flush=True,
+            )
             launch_result = launcher_mod.launch_app_window(url)
+            if launch_result.mode == "none":
+                print(
+                    "Could not open a browser window automatically; re-run with --tk for Tkinter UI.",
+                    flush=True,
+                )
         else:
             print(f"http://127.0.0.1:{bound_port}/", flush=True)
 

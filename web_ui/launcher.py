@@ -132,6 +132,18 @@ def cleanup_ui_profile(profile_dir: Optional[str]) -> None:
     shutil.rmtree(profile_dir, ignore_errors=True)
 
 
+def _is_windows_admin() -> bool:
+    """Return True when running with Administrator privileges on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
 def launch_app_window(
     url: str,
     *,
@@ -156,6 +168,14 @@ def launch_app_window(
             "--no-first-run",
             "--no-default-browser-check",
         ]
+        if _is_windows_admin():
+            # Chrome/Chromium silently attempts to de-elevate and exits 0 with no
+            # window when launched from an Administrator shell without this flag.
+            argv.append("--do-not-de-elevate")
+            logger.warning(
+                "Running elevated on Windows; passing --do-not-de-elevate to UI window "
+                "(run from a non-admin terminal to launch Chrome non-elevated)."
+            )
         kwargs: dict[str, Any] = {"shell": False}
         if sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
