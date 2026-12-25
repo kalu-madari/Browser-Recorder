@@ -5,16 +5,16 @@ milestone_name: Modern GUI & Full-Fidelity Capture
 current_phase: 22
 current_phase_name: CLI Parity, HAR Polish, Docs Sync & Regression Suite
 status: executing
-stopped_at: Completed 22-01-PLAN.md
-last_updated: "2026-12-25T16:39:05.284Z"
+stopped_at: Completed 22-02-PLAN.md
+last_updated: "2026-12-25T16:46:43.798Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 22 execution started
-state_head: 2a4898e8742f6a57a775d1fa680031e08fd1c570
+state_head: afe14e895d833bfcc386d48d200fab62f73e4162
 progress:
   total_phases: 5
   completed_phases: 4
   total_plans: 12
-  completed_plans: 10
+  completed_plans: 11
   percent: 80
 ---
 
@@ -30,7 +30,7 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 ## Current Position
 
 Phase: 22 (CLI Parity, HAR Polish, Docs Sync & Regression Suite) — EXECUTING
-Plan: 2 of 3
+Plan: 3 of 3
 Status: Ready to execute
 Last activity: 2026-12-25 — Phase 22 execution started
 
@@ -50,6 +50,7 @@ Progress: [████████░░] 80%
 | Phase 18 P01 | 2min | 3 tasks | 4 files |
 | Phase 18 P02 | 6min | 3 tasks | 4 files |
 | Phase 22 P01 | 5min | 2 tasks | 4 files |
+| Phase 22 P02 | 3min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -60,6 +61,7 @@ Progress: [████████░░] 80%
 - Full unredacted capture and display remain mandatory (including in the Web UI Request Inspector — no dot-masking of `Authorization` or tokens).
 - `gcode` / `gemini_code/` / `pyproject.toml` remain untouched.
 - [Phase 22]: Keep AppConfig at 51 fields (no enable_web_vitals); enable_timing_capture gates Web Vitals; startup_timeout=120s for --pure-cdp
+- [Phase 22]: Map snake_case response_provenance in har_exporter._build_entry(); emit cache._fromDiskCache/_fromPrefetchCache only when True; keep httpVersion/creator.version unchanged
 
 ### Pending Todos
 *(None)*
@@ -69,8 +71,8 @@ Progress: [████████░░] 80%
 
 ## Session Continuity
 
-Last session: 2026-12-25T16:38:44.895Z
-Stopped at: Completed 22-01-PLAN.md
+Last session: 2026-12-25T16:46:42.361Z
+Stopped at: Completed 22-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
