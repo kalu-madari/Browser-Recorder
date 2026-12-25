@@ -305,6 +305,8 @@ DOM_SERIALIZER_JS = """(() => {
         'script', 'style', 'xmp', 'iframe', 'noembed',
         'noframes', 'noscript', 'plaintext'
     ]);
+    const MAX_CSSOM_SHEET_BYTES = 512 * 1024;
+    const MAX_CSSOM_TOTAL_BYTES = 2 * 1024 * 1024;
 
     function escapeText(s) {
         return String(s)
@@ -321,6 +323,85 @@ DOM_SERIALIZER_JS = """(() => {
             .replace(/>/g, '&gt;');
     }
 
+    function escapeComment(s) {
+        let out = escapeAttr(String(s)).replace(/[\\r\\n]+/g, ' ');
+        while (out.indexOf('--') !== -1) {
+            out = out.replace(/--/g, '- -');
+        }
+        out = out.replace(/-+$/, '');
+        return out;
+    }
+
+    function escapeStyleText(css) {
+        return String(css).replace(/<\\/style/gi, '<\\\\/style');
+    }
+
+    function serializeSheetRules(sheet, state) {
+        if (!sheet) return { css: '', inaccessible: false, truncated: false };
+        if (state && state.remaining <= 0) {
+            state.truncated = true;
+            return { css: '', inaccessible: false, truncated: true };
+        }
+        let rules;
+        try {
+            rules = sheet.cssRules;
+        } catch (e) {
+            return { css: null, inaccessible: true, truncated: false };
+        }
+        if (!rules || rules.length === 0) {
+            return { css: '', inaccessible: false, truncated: false };
+        }
+        const remaining = state ? state.remaining : MAX_CSSOM_TOTAL_BYTES;
+        const limit = Math.min(MAX_CSSOM_SHEET_BYTES, remaining);
+        let out = '';
+        let truncated = false;
+        for (let i = 0; i < rules.length; i++) {
+            let text = '';
+            try {
+                text = rules[i].cssText + '\\n';
+            } catch (e) {
+                continue;
+            }
+            if (out.length + text.length > limit) {
+                truncated = true;
+                if (state) {
+                    state.truncated = true;
+                    state.remaining = (limit === remaining) ? 0 : Math.max(0, state.remaining - out.length);
+                }
+                break;
+            }
+            out += text;
+        }
+        if (!truncated && state) {
+            state.remaining = Math.max(0, state.remaining - out.length);
+        }
+        return { css: escapeStyleText(out), inaccessible: false, truncated: truncated };
+    }
+
+    function serializeAdoptedSheets(sheets, state) {
+        if (!sheets || !sheets.length) return '';
+        let html = '';
+        for (let i = 0; i < sheets.length; i++) {
+            if (state && state.remaining <= 0) {
+                state.truncated = true;
+                html += '<!-- recorder:cssom-truncated -->';
+                break;
+            }
+            const res = serializeSheetRules(sheets[i], state);
+            if (res.inaccessible) {
+                html += '<!-- recorder:cssom-inaccessible -->';
+                continue;
+            }
+            if (res.css) {
+                html += '<style data-recorder-adopted="true">' + res.css + '</style>';
+            }
+            if (res.truncated) {
+                html += '<!-- recorder:cssom-truncated -->';
+            }
+        }
+        return html;
+    }
+
     function serializeDoctype() {
         const dt = document.doctype;
         if (!dt || !dt.name) return '';
@@ -334,7 +415,7 @@ DOM_SERIALIZER_JS = """(() => {
         return out + '>';
     }
 
-    function serializeNode(node, inRawText) {
+    function serializeNode(node, inRawText, state) {
         if (!node) return '';
         if (node.nodeType === Node.TEXT_NODE) {
             const val = node.nodeValue === null ? '' : String(node.nodeValue);
@@ -372,7 +453,82 @@ DOM_SERIALIZER_JS = """(() => {
         }
         html += '>';
 
-        if (VOID_ELEMENTS.has(tag)) return html;
+        if (VOID_ELEMENTS.has(tag)) {
+            if (tag === 'link') {
+                const rel = String(node.getAttribute ? (node.getAttribute('rel') || '') : '').toLowerCase();
+                if (rel.split(/\\s+/).includes('stylesheet')) {
+                    let sheetObj = null;
+                    try { sheetObj = node.sheet; } catch (e) {}
+                    if (sheetObj) {
+                        try {
+                            void sheetObj.cssRules;
+                        } catch (e) {
+                            const href = String(node.getAttribute('href') || '');
+                            html += '<!-- recorder:cssom-inaccessible href="' + escapeComment(href) + '" -->';
+                        }
+                    }
+                }
+            }
+            return html;
+        }
+
+        if (tag === 'style') {
+            let staticText = '';
+            for (const child of node.childNodes) {
+                staticText += serializeNode(child, true, state);
+            }
+            let sheetObj = null;
+            try { sheetObj = node.sheet; } catch (e) {}
+            if (!staticText.trim()) {
+                if (sheetObj) {
+                    const prevRemaining = state ? state.remaining : 0;
+                    const res = serializeSheetRules(sheetObj, state);
+                    if (!res.inaccessible && (res.css || res.truncated)) {
+                        if (res.css) {
+                            html = html.slice(0, -1) + ' data-recorder-cssom="true">' + res.css + '</style>';
+                        } else {
+                            html += '</style>';
+                        }
+                        if (res.truncated) {
+                            html += '<!-- recorder:cssom-truncated -->';
+                        }
+                        return html;
+                    }
+                    if (state && res.inaccessible) {
+                        state.remaining = prevRemaining;
+                    }
+                }
+                html += staticText + '</style>';
+                return html;
+            }
+            html += staticText + '</style>';
+            if (sheetObj) {
+                const prevRemaining = state ? state.remaining : 0;
+                const res = serializeSheetRules(sheetObj, state);
+                if (!res.inaccessible) {
+                    const normStatic = staticText.replace(/\\s+/g, '');
+                    const normLive = res.css ? res.css.replace(/\\s+/g, '') : '';
+                    if (res.css && normLive !== normStatic) {
+                        html += '<style data-recorder-cssom="true">' + res.css + '</style>';
+                        if (res.truncated) {
+                            html += '<!-- recorder:cssom-truncated -->';
+                        }
+                    } else if (res.truncated) {
+                        html += '<!-- recorder:cssom-truncated -->';
+                    } else if (state) {
+                        state.remaining = prevRemaining;
+                    }
+                }
+            }
+            return html;
+        }
+
+        if (tag === 'html' && !document.head && state && !state.headAdoptedEmitted) {
+            state.headAdoptedEmitted = true;
+            try {
+                html += serializeAdoptedSheets(document.adoptedStyleSheets, state);
+            } catch (e) {}
+        }
 
         // Open shadow roots and newly attached closed shadow roots tracked via WeakMap.
         const sr = node.shadowRoot || (window.__recorder_getShadowRoot ? window.__recorder_getShadowRoot(node) : null);
@@ -380,22 +536,32 @@ DOM_SERIALIZER_JS = """(() => {
             const mode = node.shadowRoot ? 'open' : 'closed';
             html += '<template shadowrootmode="' + mode + '">';
             for (const child of sr.childNodes) {
-                html += serializeNode(child, false);
+                html += serializeNode(child, false, state);
             }
+            try {
+                html += serializeAdoptedSheets(sr.adoptedStyleSheets, state);
+            } catch (e) {}
             html += '</template>';
         }
 
         if (tag === 'template' && node.content) {
             for (const child of node.content.childNodes) {
-                html += serializeNode(child, false);
+                html += serializeNode(child, false, state);
             }
         } else if (tag === 'textarea') {
             html += escapeText(String(node.value));
         } else {
             const childInRawText = RAW_TEXT_ELEMENTS.has(tag);
             for (const child of node.childNodes) {
-                html += serializeNode(child, childInRawText);
+                html += serializeNode(child, childInRawText, state);
             }
+        }
+
+        if (tag === 'head' && state && !state.headAdoptedEmitted) {
+            state.headAdoptedEmitted = true;
+            try {
+                html += serializeAdoptedSheets(document.adoptedStyleSheets, state);
+            } catch (e) {}
         }
 
         html += '</' + tag + '>';
@@ -404,7 +570,12 @@ DOM_SERIALIZER_JS = """(() => {
 
     function serializeDOM() {
         if (!document.documentElement) return '';
-        return serializeDoctype() + serializeNode(document.documentElement, false);
+        const state = {
+            remaining: MAX_CSSOM_TOTAL_BYTES,
+            truncated: false,
+            headAdoptedEmitted: false
+        };
+        return serializeDoctype() + serializeNode(document.documentElement, false, state);
     }
 
     try {
