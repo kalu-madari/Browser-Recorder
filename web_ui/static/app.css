@@ -412,7 +412,7 @@ body {
 .split-pane {
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: minmax(0, 58fr) minmax(0, 42fr);
+  grid-template-columns: minmax(0, 60fr) minmax(0, 40fr);
   gap: 10px;
   min-height: 0;
   overflow: hidden;
@@ -510,14 +510,14 @@ body {
   z-index: 2;
 }
 
-.col-seq { width: 42px; }
-.col-method { width: 64px; }
-.col-status { width: 58px; }
+.col-seq { width: 38px; }
+.col-method { width: 58px; }
+.col-status { width: 54px; }
 .col-url { width: auto; }
-.col-type { width: 72px; }
-.col-size { width: 68px; }
-.col-time { width: 68px; }
-.col-flags { width: 92px; }
+.col-type { width: 64px; }
+.col-size { width: 62px; }
+.col-time { width: 60px; }
+.col-flags { width: 72px; }
 
 .net-table tbody tr {
   border-bottom: 1px solid var(--border);
@@ -664,6 +664,7 @@ body {
 }
 
 .section-block {
+  flex: 0 0 auto;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
