@@ -4,18 +4,18 @@ milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
 current_phase: 22
 current_phase_name: CLI Parity, HAR Polish, Docs Sync & Regression Suite
-status: executing
-stopped_at: Completed 22-02-PLAN.md
-last_updated: "2026-12-25T16:46:43.798Z"
+status: complete
+stopped_at: Completed 22-03-PLAN.md
+last_updated: "2026-12-25T16:58:00.000Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 22 execution started
-state_head: afe14e895d833bfcc386d48d200fab62f73e4162
+last_activity_desc: Phase 22 completed
+state_head: e935f1699856b7144b4b4252c720e7e2fab1025c
 progress:
   total_phases: 5
-  completed_phases: 4
+  completed_phases: 5
   total_plans: 12
-  completed_plans: 11
-  percent: 80
+  completed_plans: 12
+  percent: 100
 ---
 
 # Project State
@@ -29,12 +29,12 @@ See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 ## Current Position
 
-Phase: 22 (CLI Parity, HAR Polish, Docs Sync & Regression Suite) — EXECUTING
+Phase: 22 (CLI Parity, HAR Polish, Docs Sync & Regression Suite) — COMPLETE
 Plan: 3 of 3
-Status: Ready to execute
-Last activity: 2026-12-25 — Phase 22 execution started
+Status: Phase 22 complete
+Last activity: 2026-12-25 — Phase 22 completed
 
-Progress: [████████░░] 80%
+Progress: [██████████] 100%
 
 ## Performance Metrics
 
@@ -51,6 +51,7 @@ Progress: [████████░░] 80%
 | Phase 18 P02 | 6min | 3 tasks | 4 files |
 | Phase 22 P01 | 5min | 2 tasks | 4 files |
 | Phase 22 P02 | 3min | 2 tasks | 2 files |
+| Phase 22 P03 | ~10min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -62,6 +63,7 @@ Progress: [████████░░] 80%
 - `gcode` / `gemini_code/` / `pyproject.toml` remain untouched.
 - [Phase 22]: Keep AppConfig at 51 fields (no enable_web_vitals); enable_timing_capture gates Web Vitals; startup_timeout=120s for --pure-cdp
 - [Phase 22]: Map snake_case response_provenance in har_exporter._build_entry(); emit cache._fromDiskCache/_fromPrefetchCache only when True; keep httpVersion/creator.version unchanged
+- [Phase 22]: Tightened bare bodies/ regex to allow cache_storage_bodies/; kept inline HAR/Screencast export exit labels; aligned test_websocket_lifecycle_live.py with Phase 18 DED-05 dedup (Option B)
 
 ### Pending Todos
 *(None)*
@@ -71,8 +73,8 @@ Progress: [████████░░] 80%
 
 ## Session Continuity
 
-Last session: 2026-12-25T16:46:42.361Z
-Stopped at: Completed 22-02-PLAN.md
+Last session: 2026-12-25T16:58:00.000Z
+Stopped at: Completed 22-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

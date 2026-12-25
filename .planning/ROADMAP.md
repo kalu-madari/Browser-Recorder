@@ -43,7 +43,7 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
 - [x] **Phase 19: Worker & Service Worker CDP Capture** - Isolate non-flattened dedicated/Service/Shared Worker CDP `Network` and `Runtime` capture in `worker_cdp.py` with zero `pending_cdp` leakage and `main_chrome_cdp` exclusion. (completed 2026-12-25)
 - [x] **Phase 20: Browser-Layer Capture Upgrades** - Add bounded `Cache Storage` bodies, `IndexedDB` binary reads and live mutations, read-only `adoptedStyleSheets`/CSSOM serialization, and buffered Web Vitals probes. (completed 2026-12-25)
 - [x] **Phase 21: `SessionController` & Hardened Local Web UI** - Extract `SessionController` + metadata-only ring buffer and launch a hardened zero-dep Light Hybrid / VS Code Dark Modern local Web UI (default in `main.py`, `--tk` preserved). (completed 2026-12-25)
-- [ ] **Phase 22: CLI Parity, HAR Polish, Docs Sync & Regression Suite** - Expose v4.0 flags in `record_cli.py`, refresh `config.py` docstring, sync `README.md`/`SKILL.md`, map optional HAR provenance, and verify all contract tests green on Windows.
+- [x] **Phase 22: CLI Parity, HAR Polish, Docs Sync & Regression Suite** - Expose v4.0 flags in `record_cli.py`, refresh `config.py` docstring, sync `README.md`/`SKILL.md`, map optional HAR provenance, and verify all contract tests green on Windows. (completed 2026-12-25)
 
 ## Phase Details
 
@@ -114,10 +114,10 @@ Full archive: [v2.0-ROADMAP.md](milestones/v2.0-ROADMAP.md) | [v2.0-REQUIREMENTS
   1. `record_cli.py` exposes v4.0 toggles/caps (worker CDP capture, Cache Storage bodies, IndexedDB binary/mutations, Web Vitals), and `config.py`'s docstring removes stale claims (such as claiming HAR export and screenshot capture are unimplemented).
   2. `README.md` and `SKILL.md` reflect v3.0 + v4.0 flags, `export_screencast_cli.py`, new manifests/fields, and Web UI / `--tk` launch commands while preserving LF line endings and all `test_phase5_repo_gates.py` tokens.
   3. `har_exporter.py` maps optional additive provenance fields (`serverIPAddress`, `connection`, `cache`, `_protocol` / `_fromServiceWorker`) backward-compatibly, and the full test suite (`pytest -c pytest-recorder.ini -q`, including `test_config_honesty.py`, `test_deduplication.py`, `test_phase5_repo_gates.py`, and `test_pure_cdp_mode.py`) passes on Windows with unrelated `gcode` / `gemini_code/` files untouched.
-**Plans**: 2/3 plans executed
+**Plans**: 3/3 plans complete
 - [x] 22-01-PLAN.md
 - [x] 22-02-PLAN.md
-- [ ] 22-03-PLAN.md
+- [x] 22-03-PLAN.md
 
 ## Progress
 
@@ -130,4 +130,4 @@ Phases execute in numeric order: 18 → 19 → 20 → 21 → 22 (Phases 19 and 2
 | 19. Worker & Service Worker CDP Capture | v4.0 | 2/2 | Complete    | 2026-12-25 |
 | 20. Browser-Layer Capture Upgrades | v4.0 | 2/2 | Complete    | 2026-12-25 |
 | 21. `SessionController` & Hardened Local Web UI | v4.0 | 3/3 | Complete    | 2026-12-25 |
-| 22. CLI Parity, HAR Polish, Docs Sync & Regression Suite | v4.0 | 2/3 | In Progress | - |
+| 22. CLI Parity, HAR Polish, Docs Sync & Regression Suite | v4.0 | 3/3 | Complete    | 2026-12-25 |

@@ -26,13 +26,13 @@
     {
       "number": "22",
       "name": "CLI Parity, HAR Polish, Docs Sync & Regression Suite",
-      "status": "in_progress"
+      "status": "complete"
     }
   ],
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 5 of 5 · 80% · executing"
+    "reason": "Phase 5 of 5 · 100% · complete"
   },
-  "updated_at": "2026-12-25T16:46:36.223Z"
+  "updated_at": "2026-12-25T16:58:00.000Z"
 }
