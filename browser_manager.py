@@ -19,6 +19,7 @@ from resource_classifier import _sanitize_extension, determine_extension, saniti
 from config import AppConfig, config, chrome_user_data_dir, find_chrome_executable
 from storage_probes import (
     CACHE_STORAGE_SNAPSHOT_JS,
+    INDEXEDDB_HOOK_JS,
     INDEXEDDB_SNAPSHOT_JS,
     WEB_STORAGE_HOOK_JS,
     WEB_STORAGE_SNAPSHOT_JS,
@@ -482,6 +483,8 @@ class BrowserManager(threading.Thread):
         self._idb_counter = 0
         self._idb_bytes_written = 0
         self._idb_storage_ref = None
+        self._idb_mutation_counter = 0
+        self._idb_mutation_truncated_logged = False
         self._last_cookie_state: Dict[tuple, dict] = {}
         self._cookie_storage_ref = None
         self._cookie_event_counter = 0
@@ -663,6 +666,8 @@ class BrowserManager(threading.Thread):
         if storage is not self._idb_storage_ref:
             self._idb_storage_ref = storage
             self._idb_bytes_written = 0
+            self._idb_mutation_counter = 0
+            self._idb_mutation_truncated_logged = False
         if storage is not self._cache_storage_storage_ref:
             self._cache_storage_storage_ref = storage
             self._cache_storage_bytes_written = 0
@@ -1167,6 +1172,14 @@ class BrowserManager(threading.Thread):
                 if getattr(self.cfg, "enable_web_storage_capture", True):
                     self.context.expose_binding("record_web_storage", self._on_web_storage_event)
                     self.context.add_init_script(WEB_STORAGE_HOOK_JS)
+
+                if (
+                    self.browser_mode != "main_chrome_cdp"
+                    and getattr(self.cfg, "enable_indexeddb_capture", True)
+                    and getattr(self.cfg, "enable_indexeddb_mutations", True)
+                ):
+                    self.context.expose_binding("record_indexeddb_mutation", self._on_indexeddb_mutation)
+                    self.context.add_init_script(INDEXEDDB_HOOK_JS)
 
                 if getattr(self.cfg, "enable_messaging_capture", True):
                     self.context.expose_binding("record_messaging", self._on_messaging_event)
@@ -2417,6 +2430,49 @@ class BrowserManager(threading.Thread):
             "truncated": bool(snap.get("truncated", False)),
         }
         self._submit_stream_event("web_storage", "web_storage.jsonl", record, required=False)
+
+    def _on_indexeddb_mutation(self, source, payload) -> None:
+        if not self.running or not self.recorder.can_admit_new():
+            return
+        if self.browser_mode == "main_chrome_cdp":
+            return
+        if not getattr(self.cfg, "enable_indexeddb_capture", True):
+            return
+        if not getattr(self.cfg, "enable_indexeddb_mutations", True):
+            return
+        if not isinstance(payload, dict):
+            return
+        storage = getattr(self.recorder, "storage", None)
+        if storage is not None:
+            self._sync_storage_session_refs(storage)
+        page = source.get("page") if isinstance(source, dict) else None
+        page_id = getattr(page, "_page_id", "unknown") if page is not None else "unknown"
+        import datetime
+        ts = datetime.datetime.now().isoformat()
+        emit_record = None
+        with self.recorder.lock:
+            max_mut = int(getattr(self.cfg, "max_idb_mutations", 1000))
+            if self._idb_mutation_counter >= max_mut:
+                if not self._idb_mutation_truncated_logged:
+                    self._idb_mutation_truncated_logged = True
+                    emit_record = {
+                        "kind": "mutation",
+                        "page_id": page_id,
+                        "origin": payload.get("origin", ""),
+                        "timestamp": ts,
+                        "truncated": True,
+                        "truncation_reason": "max_idb_mutations",
+                    }
+            else:
+                self._idb_mutation_counter += 1
+                self._idb_counter += 1
+                emit_record = dict(payload)
+                emit_record["kind"] = "mutation"
+                emit_record["event_id"] = f"idbm-{self._idb_mutation_counter:06d}"
+                emit_record["page_id"] = page_id
+                emit_record["timestamp"] = ts
+        if emit_record is not None:
+            self._submit_stream_event("indexeddb", "indexeddb.jsonl", emit_record, required=False)
 
     def _capture_indexeddb(self, page, page_id: str, reason: str) -> None:
         if not getattr(self.cfg, "enable_indexeddb_capture", True):

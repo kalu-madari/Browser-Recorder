@@ -205,8 +205,10 @@ def test_live_indexeddb_and_cache_storage_capture(tmp_path):
 
     idb_rows = _read_jsonl(Path(storage.capture_dir) / "indexeddb.jsonl")
     assert idb_rows, "Expected indexeddb.jsonl rows"
-    assert idb_rows[0]["artifact_path"] is not None
-    artifact = Path(storage.capture_dir) / Path(*idb_rows[0]["artifact_path"].split("/"))
+    idb_snaps = [r for r in idb_rows if r.get("kind") not in ("mutation", "binary_artifact")]
+    assert idb_snaps, "Expected at least one indexeddb snapshot row"
+    assert idb_snaps[0]["artifact_path"] is not None
+    artifact = Path(storage.capture_dir) / Path(*idb_snaps[0]["artifact_path"].split("/"))
     assert artifact.is_file()
     idb_data = json.loads(artifact.read_text(encoding="utf-8"))
     db = next(d for d in idb_data["databases"] if d["name"] == "app_db")
@@ -886,3 +888,207 @@ def test_live_indexeddb_binary_export_and_ghost_db_guard(tmp_path):
         txt = str(cr.get("text", ""))
         assert "TransactionInactiveError" not in txt
         assert "RangeError" not in txt
+
+
+@pytest.mark.unit
+def test_indexeddb_mutation_hook_cap_and_guards_unit(tmp_path):
+    """CAP-03 unit: payload validation, config/mode guards, server-side kind enforcement, single truncation marker."""
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "c"),
+        enable_indexeddb_capture=True,
+        enable_indexeddb_mutations=True,
+        max_idb_mutations=3,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    bm = bm_mod.BrowserManager(recorder, queue.Queue(maxsize=8), cfg=cfg)
+    bm.running = True
+
+    class _FakePageObj:
+        _page_id = "page-007"
+
+    src = {"page": _FakePageObj()}
+
+    # Non-dict payloads must be rejected silently
+    for bad in (None, "str", 123, ["a"]):
+        bm._on_indexeddb_mutation(src, bad)
+
+    # Send 6 valid mutations (cap is 3); include spoofed kind on first
+    for i in range(6):
+        bm._on_indexeddb_mutation(
+            src,
+            {
+                "kind": "spoofed_snapshot" if i == 0 else "mutation",
+                "operation": "put",
+                "origin": "http://127.0.0.1",
+                "database": "app",
+                "store": "kv",
+                "key": f"k{i}",
+                "value": {"secret": f"pw-{i}"},
+                "truncated": False,
+            },
+        )
+
+    recorder.seal_and_flush()
+    storage.finalize()
+
+    rows = _read_jsonl(Path(storage.capture_dir) / "indexeddb.jsonl")
+    assert len(rows) == 4  # 3 mutations + exactly 1 truncation marker
+    for r in rows[:3]:
+        assert r["kind"] == "mutation"
+        assert r["page_id"] == "page-007"
+        assert r["truncated"] is False
+    assert rows[0]["value"] == {"secret": "pw-0"}
+    assert rows[3]["kind"] == "mutation"
+    assert rows[3]["truncated"] is True
+    assert rows[3]["truncation_reason"] == "max_idb_mutations"
+
+    # Session reset clears mutation counter and truncation flag
+    storage2 = StorageManager(str(tmp_path / "c2"), cfg=cfg)
+    bm._sync_storage_session_refs(storage2)
+    assert bm._idb_mutation_counter == 0
+    assert bm._idb_mutation_truncated_logged is False
+
+    # Guards: enable_indexeddb_capture=False, enable_indexeddb_mutations=False, main_chrome_cdp
+    for label, override_kwargs, mode in [
+        ("cap_off", {"enable_indexeddb_capture": False, "enable_indexeddb_mutations": True}, "isolated"),
+        ("mut_off", {"enable_indexeddb_capture": True, "enable_indexeddb_mutations": False}, "isolated"),
+        ("pure_cdp", {"enable_indexeddb_capture": True, "enable_indexeddb_mutations": True}, "main_chrome_cdp"),
+    ]:
+        g_cfg = AppConfig(output_dir=str(tmp_path / f"g_{label}"), **override_kwargs)
+        g_st = StorageManager(g_cfg.output_dir, cfg=g_cfg)
+        g_rec = NetworkRecorder(g_st, None, cfg=g_cfg)
+        g_rec.start_recording()
+        g_bm = bm_mod.BrowserManager(g_rec, queue.Queue(maxsize=8), browser_mode=mode, cfg=g_cfg)
+        g_bm.running = True
+        g_bm._on_indexeddb_mutation(src, {"operation": "add", "database": "d", "store": "s", "key": 1, "value": 2})
+        g_rec.seal_and_flush()
+        g_st.finalize()
+        assert _read_jsonl(Path(g_st.capture_dir) / "indexeddb.jsonl") == [], f"Guard failed for {label}"
+
+
+@pytest.mark.integration
+def test_live_indexeddb_mutation_capture_and_pure_cdp_exclusion(tmp_path):
+    """CAP-03 live Chromium: all 6 IDB ops captured unredacted, exceptions propagate, pure-CDP excluded."""
+    server, port = _start_server()
+    cfg = AppConfig(
+        output_dir=str(tmp_path / "captures"),
+        headless=True,
+        browser_mode="isolated",
+        extension_path="",
+        user_data_dir=str(tmp_path / "_ud"),
+        enable_dom_snapshots=False,
+        enable_interactions=False,
+        enable_web_storage_capture=False,
+        enable_indexeddb_capture=True,
+        enable_indexeddb_mutations=True,
+        enable_cache_storage_capture=False,
+        enable_live_cookies=False,
+        max_idb_mutations=100,
+    )
+    storage = StorageManager(cfg.output_dir, cfg=cfg)
+    recorder = NetworkRecorder(storage, None, cfg=cfg)
+    recorder.start_recording()
+    ctrl_q: queue.Queue = queue.Queue(maxsize=64)
+    bm = bm_mod.BrowserManager(
+        recorder,
+        ctrl_q,
+        start_url=f"http://127.0.0.1:{port}/",
+        browser_mode="isolated",
+        cfg=cfg,
+    )
+
+    try:
+        bm.start()
+        assert _wait_ready(ctrl_q), "Browser did not reach READY state"
+        time.sleep(1.0)
+
+        bm._enqueue_command(
+            {
+                "action": "evaluate",
+                "js": """(async () => {
+                    window.__hookExceptionPropagated = false;
+                    window.__dupAddFailed = false;
+                    await new Promise((resolve, reject) => {
+                        const req = indexedDB.open('mut_db', 1);
+                        req.onupgradeneeded = (ev) => {
+                            const db = ev.target.result;
+                            db.createObjectStore('mstore', { keyPath: 'id' });
+                            try {
+                                // Duplicate store name throws ConstraintError synchronously
+                                db.createObjectStore('mstore', { keyPath: 'id' });
+                            } catch (e) {
+                                window.__hookExceptionPropagated = (e && e.name === 'ConstraintError');
+                            }
+                            db.createObjectStore('temp_store', { keyPath: 'id' });
+                            db.deleteObjectStore('temp_store');
+                        };
+                        req.onsuccess = (ev) => {
+                            const db = ev.target.result;
+                            const tx = db.transaction('mstore', 'readwrite');
+                            const st = tx.objectStore('mstore');
+                            st.add({ id: 'u1', password: 's3cr3t-value!' });
+                            const dupReq = st.add({ id: 'u1', password: 'dup' });
+                            dupReq.onerror = (errEv) => {
+                                errEv.preventDefault();
+                                window.__dupAddFailed = true;
+                            };
+                            st.put({ id: 'u1', password: 'updated-s3cr3t!' });
+                            st.delete('u1');
+                            st.clear();
+                            tx.oncomplete = () => { db.close(); resolve(); };
+                            tx.onerror = () => resolve();
+                        };
+                        req.onerror = () => reject(req.error);
+                    });
+                    if (!window.__hookExceptionPropagated) {
+                        throw new Error('Expected ConstraintError to propagate from createObjectStore');
+                    }
+                    if (!window.__dupAddFailed) {
+                        throw new Error('Expected duplicate add ConstraintError');
+                    }
+                    // Marker in console so we confirm JS completed cleanly without swallowed exceptions
+                    console.log('CAP03_OK:' + window.__hookExceptionPropagated + ':' + window.__dupAddFailed);
+                })()""",
+            },
+            critical=True,
+        )
+        time.sleep(1.2)
+
+        result = finalize_capture_session(
+            recorder, bm, storage, stop_browser=True, drain_timeout=5.0, join_timeout=15.0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert result.ok is True, f"Finalize failed: {result.storage_errors}"
+
+    rows = _read_jsonl(Path(storage.capture_dir) / "indexeddb.jsonl")
+    mut_rows = [r for r in rows if r.get("kind") == "mutation"]
+    ops = {r.get("operation") for r in mut_rows}
+    for expected_op in ("createObjectStore", "deleteObjectStore", "add", "put", "delete", "clear"):
+        assert expected_op in ops, f"Missing IDB mutation op {expected_op!r} in {ops}"
+
+    add_rows = [r for r in mut_rows if r.get("operation") == "add" and r.get("database") == "mut_db"]
+    assert any(
+        isinstance(r.get("value"), dict) and r["value"].get("password") == "s3cr3t-value!"
+        for r in add_rows
+    ), "Expected unredacted password in add mutation"
+
+    put_rows = [r for r in mut_rows if r.get("operation") == "put" and r.get("database") == "mut_db"]
+    assert any(
+        isinstance(r.get("value"), dict) and r["value"].get("password") == "updated-s3cr3t!"
+        for r in put_rows
+    ), "Expected unredacted password in put mutation"
+
+    # Confirm JS marker showing exceptions propagated untouched
+    console_rows = _read_jsonl(Path(storage.capture_dir) / "console.jsonl")
+    assert any("CAP03_OK:true:true" in str(r.get("text", "")) for r in console_rows)
+
+    # Pure-CDP mode exclusion check: _run_pure_cdp must never reference INDEXEDDB_HOOK_JS or record_indexeddb_mutation
+    import inspect
+    pure_cdp_src = inspect.getsource(bm_mod.BrowserManager._run_pure_cdp)
+    assert "INDEXEDDB_HOOK_JS" not in pure_cdp_src
+    assert "record_indexeddb_mutation" not in pure_cdp_src
