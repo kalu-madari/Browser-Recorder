@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser Recorder</title>
+  <script src="/static/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/theme.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" aria-label="Browser Recorder">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">Browser Recorder</span>
+        </div>
+        <label class="sr-only" for="mode-select">Browser Mode</label>
+        <select id="mode-select" class="pill-select" title="Browser launch mode">
+          <option value="main_chrome">Main Chrome</option>
+          <option value="isolated">Isolated</option>
+          <option value="main_chrome_cdp">Main Chrome (Pure CDP)</option>
+        </select>
+        <button id="folder-pill" type="button" class="pill-btn folder-pill" title="Open capture folder">
+          <span class="folder-icon" aria-hidden="true">&#128193;</span>
+          <span id="folder-pill-label" class="folder-label">captures</span>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <div class="theme-toggle" role="group" aria-label="Color theme">
+          <button id="theme-light-btn" type="button" class="theme-btn" data-theme-choice="light" title="Light Hybrid theme" aria-pressed="true">Sun</button>
+          <button id="theme-dark-btn" type="button" class="theme-btn" data-theme-choice="dark" title="VS Code Dark Modern theme" aria-pressed="false">Moon</button>
+        </div>
+        <button id="btn-launch" type="button" class="btn btn-secondary">Launch</button>
+        <button id="btn-new" type="button" class="btn btn-secondary">New</button>
+        <button id="btn-record" type="button" class="btn btn-primary">
+          <span id="record-dot" class="record-dot" aria-hidden="true"></span>
+          <span id="record-label">Start</span>
+          <span id="record-timer" class="record-timer" hidden>00:00</span>
+        </button>
+        <button id="btn-export-har" type="button" class="btn btn-secondary">Export HAR</button>
+      </div>
+    </header>
+
+    <section id="onboarding-banner" class="onboarding-banner" hidden role="status" aria-live="polite">
+      <div class="onboarding-body">
+        <strong id="onboarding-title" class="onboarding-title">Chrome Remote Debugging Required</strong>
+        <span id="onboarding-text" class="onboarding-text">Open chrome://inspect/#remote-debugging in Chrome and enable remote debugging, then click Allow on the prompt.</span>
+      </div>
+      <div class="onboarding-actions">
+        <button id="btn-copy-inspect" type="button" class="btn btn-secondary btn-sm">Copy URL</button>
+        <button id="btn-cancel-onboarding" type="button" class="btn btn-secondary btn-sm">Cancel</button>
+      </div>
+    </section>
+
+    <div id="status-toast" class="status-toast" hidden role="status" aria-live="polite"></div>
+
+    <div class="workspace">
+      <nav class="rail" aria-label="Primary navigation">
+        <div class="rail-group">
+          <button type="button" class="rail-btn is-active" data-view="network">
+            <span class="rail-label">Network</span>
+            <span id="rail-badge-network" class="rail-badge">0</span>
+          </button>
+          <button type="button" class="rail-btn" data-view="streams">
+            <span class="rail-label">Streams</span>
+            <span id="rail-badge-streams" class="rail-badge">0</span>
+          </button>
+          <button type="button" class="rail-btn" data-view="storage">
+            <span class="rail-label">Storage</span>
+            <span id="rail-badge-storage" class="rail-badge">0</span>
+          </button>
+          <button type="button" class="rail-btn" data-view="console">
+            <span class="rail-label">Console</span>
+            <span id="rail-badge-console" class="rail-badge">0</span>
+          </button>
+          <button type="button" class="rail-btn" data-view="media">
+            <span class="rail-label">Media</span>
+            <span id="rail-badge-media" class="rail-badge">0</span>
+          </button>
+        </div>
+        <div class="rail-group rail-bottom">
+          <button type="button" class="rail-btn" data-view="settings">
+            <span class="rail-label">Settings</span>
+          </button>
+          <button id="btn-quit" type="button" class="rail-btn rail-quit">
+            <span class="rail-label">Quit</span>
+          </button>
+        </div>
+      </nav>
+
+      <main class="main-area">
+        <section class="kpi-strip" aria-label="Session metrics">
+          <button type="button" class="kpi-chip" data-kpi="requests">
+            <span class="kpi-label">Requests</span>
+            <span id="kpi-requests" class="kpi-value">0</span>
+          </button>
+          <button type="button" class="kpi-chip" id="kpi-chip-failed" data-kpi="failed">
+            <span class="kpi-label">Failed</span>
+            <span id="kpi-failed" class="kpi-value">0</span>
+          </button>
+          <button type="button" class="kpi-chip" data-kpi="ws_sse">
+            <span class="kpi-label">WS/SSE</span>
+            <span id="kpi-ws-sse" class="kpi-value">0</span>
+          </button>
+          <button type="button" class="kpi-chip" data-kpi="console">
+            <span class="kpi-label">Console</span>
+            <span id="kpi-console" class="kpi-value">0</span>
+          </button>
+          <button type="button" class="kpi-chip" data-kpi="storage">
+            <span class="kpi-label">Storage</span>
+            <span id="kpi-storage" class="kpi-value">0</span>
+          </button>
+          <button type="button" class="kpi-chip kpi-dedup" id="kpi-chip-dedup" data-kpi="dedup">
+            <span class="kpi-label">Dedup Saved</span>
+            <span id="kpi-dedup" class="kpi-value">0 B</span>
+          </button>
+        </section>
+
+        <section id="view-network" class="view-panel view-network">
+          <div class="split-pane">
+            <div class="card table-card">
+              <div class="table-toolbar">
+                <input id="net-search" type="search" class="search-input" placeholder="Filter URL, method, status, MIME, error..." aria-label="Filter network requests">
+                <div class="filter-chips" role="group" aria-label="Request type filter">
+                  <button type="button" class="chip is-active" data-net-filter="all">All</button>
+                  <button type="button" class="chip" data-net-filter="fetch">Fetch</button>
+                  <button type="button" class="chip" data-net-filter="doc">Doc</button>
+                  <button type="button" class="chip" data-net-filter="ws">WS/SSE</button>
+                  <button type="button" class="chip" data-net-filter="errors">Errors</button>
+                </div>
+                <span id="net-eviction-badge" class="eviction-badge" hidden></span>
+              </div>
+              <div class="table-scroll">
+                <table class="net-table" aria-label="Captured HTTP transactions">
+                  <thead>
+                    <tr>
+                      <th class="col-seq">#</th>
+                      <th class="col-method">Method</th>
+                      <th class="col-status">Status</th>
+                      <th class="col-url">URL</th>
+                      <th class="col-type">Type</th>
+                      <th class="col-size">Size</th>
+                      <th class="col-time">Time</th>
+                      <th class="col-flags">Flags</th>
+                    </tr>
+                  </thead>
+                  <tbody id="net-tbody"></tbody>
+                </table>
+                <div id="net-empty" class="empty-state">No captured requests yet. Launch Chrome and click Start to record.</div>
+              </div>
+            </div>
+
+            <aside class="card inspector-card" aria-label="Request Inspector">
+              <div id="inspector-root" class="inspector-root"></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="view-streams" class="view-panel" hidden></section>
+        <section id="view-storage" class="view-panel" hidden></section>
+        <section id="view-console" class="view-panel" hidden></section>
+        <section id="view-media" class="view-panel" hidden></section>
+        <section id="view-settings" class="view-panel" hidden></section>
+
+        <footer class="app-footer">
+          <span class="footer-warning">Full unredacted capture active — passwords, Authorization headers, cookies, tokens, and bodies are displayed and saved verbatim.</span>
+          <span id="footer-state" class="footer-state">IDLE</span>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <div id="auth-error-overlay" class="auth-overlay" hidden role="alertdialog" aria-modal="true">
+    <div class="auth-card">
+      <h1>Session Authentication Required</h1>
+      <p id="auth-error-text">Open this UI using the authenticated launch URL provided by Browser Recorder.</p>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

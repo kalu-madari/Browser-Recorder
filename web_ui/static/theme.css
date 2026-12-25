@@ -1,0 +1,110 @@
+/* Dual theme tokens: Light Hybrid (default) & VS Code Dark Modern */
+
+:root,
+[data-theme="light"] {
+  --bg-app: #F5F7FB;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #F8F9FC;
+  --bg-hover: #F1F4FA;
+  --bg-selected: #EEF0FF;
+  --border: #E3E6EE;
+  --border-strong: #CBD2E1;
+
+  --text-primary: #181B23;
+  --text-secondary: #5F6676;
+  --text-muted: #6B7280;
+
+  --accent: #4F5BF5;
+  --accent-hover: #3F4CE0;
+  --accent-soft: #EEF0FF;
+  --accent-text: #FFFFFF;
+
+  --danger: #DC2626;
+  --danger-hover: #B91C1C;
+  --danger-soft: #FEE2E2;
+  --danger-border: #FCA5A5;
+
+  --success: #15803D;
+  --success-soft: #DCFCE7;
+  --success-border: #86EFAC;
+
+  --warning: #B45309;
+  --warning-soft: #FEF3C7;
+  --warning-border: #FCD34D;
+
+  --purple: #6D28D9;
+  --purple-soft: #EDE9FE;
+
+  --info: #0369A1;
+  --info-soft: #E0F2FE;
+
+  --json-key: #3730A3;
+  --json-string: #15803D;
+  --json-number: #B45309;
+  --json-bool: #6D28D9;
+  --json-null: #6B7280;
+
+  --wf-dns: #0EA5E9;
+  --wf-tcp: #F59E0B;
+  --wf-tls: #7C3AED;
+  --wf-ttfb: #16A34A;
+  --wf-download: #4F5BF5;
+
+  --shadow-sm: 0 1px 2px rgba(24, 27, 35, 0.05);
+  --shadow-md: 0 4px 12px rgba(24, 27, 35, 0.08);
+  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+}
+
+[data-theme="dark"] {
+  --bg-app: #181818;
+  --bg-surface: #1F1F1F;
+  --bg-elevated: #252526;
+  --bg-hover: #2A2D2E;
+  --bg-selected: #094771;
+  --border: #2D2D30;
+  --border-strong: #3E3E42;
+
+  --text-primary: #E4E4E7;
+  --text-secondary: #B4B4BC;
+  --text-muted: #90909A;
+
+  --accent: #0078D4;
+  --accent-hover: #1A88DC;
+  --accent-soft: #094771;
+  --accent-text: #FFFFFF;
+
+  --danger: #F87171;
+  --danger-hover: #DC2626;
+  --danger-soft: rgba(220, 38, 38, 0.18);
+  --danger-border: rgba(248, 113, 113, 0.45);
+
+  --success: #4ADE80;
+  --success-soft: rgba(34, 197, 94, 0.16);
+  --success-border: rgba(74, 222, 128, 0.42);
+
+  --warning: #FBBF24;
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --warning-border: rgba(251, 191, 36, 0.42);
+
+  --purple: #C084FC;
+  --purple-soft: rgba(168, 85, 247, 0.18);
+
+  --info: #38BDF8;
+  --info-soft: rgba(56, 189, 248, 0.16);
+
+  --json-key: #9CDCFE;
+  --json-string: #CE9178;
+  --json-number: #B5CEA8;
+  --json-bool: #569CD6;
+  --json-null: #90909A;
+
+  --wf-dns: #38BDF8;
+  --wf-tcp: #F59E0B;
+  --wf-tls: #A855F7;
+  --wf-ttfb: #22C55E;
+  --wf-download: #0078D4;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
