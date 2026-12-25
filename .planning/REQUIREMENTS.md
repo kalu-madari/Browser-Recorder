@@ -25,9 +25,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ### Worker & Service Worker CDP Capture (`WRK`)
 
-- [ ] **WRK-01**: Add `worker_cdp.py` using page-level `Target.setAutoAttach(flatten=False)` (dedicated Workers) and a dedicated browser-level CDP session using `Target.setDiscoverTargets` + `Target.attachToTarget(flatten=False)` (Service/Shared Workers), routing child commands via `Target.sendMessageToTarget` / `Target.receivedMessageFromTarget` without touching `BrowserManager._browser_cdp_session` or leaking into `NetworkRecorder.pending_cdp`.
-- [ ] **WRK-02**: Enable `Network.enable` and `Runtime.enable` on attached worker sessions (strictly gated off `main_chrome_cdp` pure-CDP mode) to record worker `fetch`/XHR requests, responses, console logs, and exceptions into bounded `workers.jsonl` records with explicit `worker_id`/`target_type`/`session_id` provenance and graceful `lifecycle_only` fallback if CDP rejects non-flat attach.
-- [ ] **WRK-03**: Verify dedicated Worker + Service Worker capture, Stop/teardown cleanup, and zero `pending_cdp` leakage against real isolated headless Chromium.
+- [x] **WRK-01**: Add `worker_cdp.py` using page-level `Target.setAutoAttach(flatten=False)` (dedicated Workers) and a dedicated browser-level CDP session using `Target.setDiscoverTargets` + `Target.attachToTarget(flatten=False)` (Service/Shared Workers), routing child commands via `Target.sendMessageToTarget` / `Target.receivedMessageFromTarget` without touching `BrowserManager._browser_cdp_session` or leaking into `NetworkRecorder.pending_cdp`.
+- [x] **WRK-02**: Enable `Network.enable` and `Runtime.enable` on attached worker sessions (strictly gated off `main_chrome_cdp` pure-CDP mode) to record worker `fetch`/XHR requests, responses, console logs, and exceptions into bounded `workers.jsonl` records with explicit `worker_id`/`target_type`/`session_id` provenance and graceful `lifecycle_only` fallback if CDP rejects non-flat attach.
+- [x] **WRK-03**: Verify dedicated Worker + Service Worker capture, Stop/teardown cleanup, and zero `pending_cdp` leakage against real isolated headless Chromium.
 
 ### Browser-Layer Capture Upgrades (`CAP`)
 
@@ -81,9 +81,9 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 | NET-01 | Phase 18 | Complete |
 | NET-02 | Phase 18 | Complete |
 | NET-03 | Phase 18 | Complete |
-| WRK-01 | Phase 19 | Pending |
-| WRK-02 | Phase 19 | Pending |
-| WRK-03 | Phase 19 | Pending |
+| WRK-01 | Phase 19 | Complete |
+| WRK-02 | Phase 19 | Complete |
+| WRK-03 | Phase 19 | Complete |
 | CAP-01 | Phase 20 | Pending |
 | CAP-02 | Phase 20 | Pending |
 | CAP-03 | Phase 20 | Pending |

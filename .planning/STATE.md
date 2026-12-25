@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: Modern GUI & Full-Fidelity Capture
-current_phase: 19
-current_phase_name: Worker & Service Worker CDP Capture
-status: executing
-stopped_at: Phase 18 complete, ready to plan Phase 19
-last_updated: "2026-12-25T12:34:25.459Z"
+current_phase: 20
+current_phase_name: Browser-Layer Capture Upgrades
+status: planning
+stopped_at: Phase 19 complete, ready to plan Phase 20
+last_updated: "2026-12-25T12:54:59.873Z"
 last_activity: 2026-12-25
-last_activity_desc: Phase 18 complete, transitioned to Phase 19
-state_head: 03edf5fae94299414473da354fd1960c4349279e
+last_activity_desc: Phase 19 complete, transitioned to Phase 20
+state_head: 4109fe85a80a5f99deebf98f6ac680d1020541a4
 progress:
   total_phases: 5
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 4
-  completed_plans: 2
-  percent: 20
+  completed_plans: 4
+  percent: 40
 ---
 
 # Project State
@@ -25,16 +25,16 @@ progress:
 See: [.planning/PROJECT.md](PROJECT.md) (updated 2026-12-25)
 
 **Core value:** Recording and replay must be **truthful and strictly bounded** — records exist only inside the chosen Start/Stop interval with accurate correlation and failure reporting, disk/memory/path boundaries are enforced, and replay `PASS` (exit 0) means the capture was actually isolated and completely replayed with zero false passes.
-**Current focus:** Phase 18 — Data Layer — Extended Dedup, `extraInfo`/Provenance & TLS Fix
+**Current focus:** Phase 19 — Worker & Service Worker CDP Capture
 
 ## Current Position
 
-Phase: 19 (Worker & Service Worker CDP Capture) — READY TO EXECUTE
+Phase: 20 — Browser-Layer Capture Upgrades
 Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-25 — Phase 18 complete, transitioned to Phase 19
+Status: Ready to plan
+Last activity: 2026-12-25 — Phase 19 complete, transitioned to Phase 20
 
-Progress: [██░░░░░░░░] 20%
+Progress: [████░░░░░░] 40%
 
 ## Performance Metrics
 
@@ -68,7 +68,7 @@ Progress: [██░░░░░░░░] 20%
 ## Session Continuity
 
 Last session: 2026-12-25T12:10:00.697Z
-Stopped at: Phase 18 complete, ready to plan Phase 19
+Stopped at: Phase 19 complete, ready to plan Phase 20
 Resume file: None
 
 ## Operator Next Steps
