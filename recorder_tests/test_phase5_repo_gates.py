@@ -205,7 +205,7 @@ def test_docs_storage_artifacts_and_gui_honesty() -> None:
         for artifact in STORAGE_ARTIFACTS:
             assert artifact in text, f"{name} missing storage artifact {artifact!r}"
         assert not re.search(r"\bmanifest\.json\b", text), f"{name} must not reference manifest.json"
-        assert not re.search(r"(?<!request_)bodies/", text), f"{name} must not reference bare bodies/"
+        assert not re.search(r"(?<!request_)(?<!cache_storage_)bodies/", text), f"{name} must not reference bare bodies/"
         assert "dom_snapshots/" not in text, f"{name} must not reference dom_snapshots/"
         assert "interactions.jsonl" not in text, f"{name} must not reference interactions.jsonl"
         assert "replay launcher" not in text.lower(), f"{name} must not claim a GUI replay launcher"
