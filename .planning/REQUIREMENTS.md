@@ -73,40 +73,39 @@ All 25 requirements across 6 categories (`DED`, `NET`, `WRK`, `CAP`, `WUI`, `CLI
 
 ## Traceability
 
-*(Filled by roadmapper.)*
-
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| DED-04 | Pending | Pending |
-| DED-05 | Pending | Pending |
-| DED-06 | Pending | Pending |
-| NET-01 | Pending | Pending |
-| NET-02 | Pending | Pending |
-| NET-03 | Pending | Pending |
-| WRK-01 | Pending | Pending |
-| WRK-02 | Pending | Pending |
-| WRK-03 | Pending | Pending |
-| CAP-01 | Pending | Pending |
-| CAP-02 | Pending | Pending |
-| CAP-03 | Pending | Pending |
-| CAP-04 | Pending | Pending |
-| CAP-05 | Pending | Pending |
-| WUI-01 | Pending | Pending |
-| WUI-02 | Pending | Pending |
-| WUI-03 | Pending | Pending |
-| WUI-04 | Pending | Pending |
-| WUI-05 | Pending | Pending |
-| WUI-06 | Pending | Pending |
-| WUI-07 | Pending | Pending |
-| WUI-08 | Pending | Pending |
-| CLI-04 | Pending | Pending |
-| DOC-06 | Pending | Pending |
-| DOC-07 | Pending | Pending |
+| DED-04 | Phase 18 | Pending |
+| DED-05 | Phase 18 | Pending |
+| DED-06 | Phase 18 | Pending |
+| NET-01 | Phase 18 | Pending |
+| NET-02 | Phase 18 | Pending |
+| NET-03 | Phase 18 | Pending |
+| WRK-01 | Phase 19 | Pending |
+| WRK-02 | Phase 19 | Pending |
+| WRK-03 | Phase 19 | Pending |
+| CAP-01 | Phase 20 | Pending |
+| CAP-02 | Phase 20 | Pending |
+| CAP-03 | Phase 20 | Pending |
+| CAP-04 | Phase 20 | Pending |
+| CAP-05 | Phase 20 | Pending |
+| WUI-01 | Phase 21 | Pending |
+| WUI-02 | Phase 21 | Pending |
+| WUI-03 | Phase 21 | Pending |
+| WUI-04 | Phase 21 | Pending |
+| WUI-05 | Phase 21 | Pending |
+| WUI-06 | Phase 21 | Pending |
+| WUI-07 | Phase 21 | Pending |
+| WUI-08 | Phase 21 | Pending |
+| CLI-04 | Phase 22 | Pending |
+| DOC-06 | Phase 22 | Pending |
+| DOC-07 | Phase 22 | Pending |
 
 **Coverage:**
 - v4.0 requirements: 25 total
-- Mapped to phases: 0 (pending roadmap)
-- Unmapped: 25
+- Mapped to phases: 25
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-25*
+*Traceability updated: 2026-12-25 after v4.0 roadmap creation*
