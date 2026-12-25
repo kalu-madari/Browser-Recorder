@@ -12,7 +12,7 @@ import pytest
 import config as config_mod
 from config import AppConfig
 from har_exporter import build_har_dict, export_capture_to_har
-from models import TransactionState
+from models import TransactionState, WebSocketFrame, WebSocketState
 from persistence_worker import PersistenceWorker, WriteTask
 from replay.loader import RecordingLoader
 import storage as storage_mod
@@ -256,25 +256,30 @@ def test_stream_artifact_dedup_scoped_and_manifest_schema_preserved(tmp_path: Pa
         assert hit.bytes_written == len(frame)
         assert hit.sha256 == frame_sha
 
-        # Unscoped subdirs/methods are never deduplicated (D-05)
+        # Extended stores deduplicate within isolated scopes (Phase 18 DED-04/05/06)
         idb1 = storage.save_stream_artifact("indexeddb", "000001.json", frame)
         idb2 = storage.save_stream_artifact("indexeddb", "000002.json", frame)
-        assert idb1.ok and idb2.ok and idb1.path != idb2.path
+        assert idb1.ok and idb2.ok and idb1.path == idb2.path == "indexeddb/000001.json"
+
+        cs1 = storage.save_stream_artifact("cache_storage_bodies", "000001.bin", frame)
+        cs2 = storage.save_stream_artifact("cache_storage_bodies", "000002.bin", frame)
+        assert cs1.ok and cs2.ok and cs1.path == cs2.path == "cache_storage_bodies/000001.bin"
+        assert cs1.path != idb1.path
 
         req1 = storage.save_request_body("req-1", frame)
         req2 = storage.save_request_body("req-2", frame)
-        assert req1.ok and req2.ok and req1.path != req2.path
+        assert req1.ok and req2.ok and req1.path == req2.path
 
         ws1 = storage.save_websocket_frame("ws-1", 1, frame, False)
         ws2 = storage.save_websocket_frame("ws-1", 2, frame, False)
-        assert ws1.ok and ws2.ok and ws1.path != ws2.path
+        assert ws1.ok and ws2.ok and ws1.path == ws2.path
 
         assert os.listdir(Path(storage.capture_dir) / "screenshots") == ["000001.jpg"]
         assert os.listdir(Path(storage.capture_dir) / "screencast") == ["000001.jpg"]
-        assert sorted(os.listdir(Path(storage.capture_dir) / "indexeddb")) == [
-            "000001.json",
-            "000002.json",
-        ]
+        assert os.listdir(Path(storage.capture_dir) / "indexeddb") == ["000001.json"]
+        assert os.listdir(Path(storage.capture_dir) / "cache_storage_bodies") == ["000001.bin"]
+        assert os.listdir(Path(storage.capture_dir) / "request_bodies") == [Path(req1.path).name]
+        assert os.listdir(Path(storage.capture_dir) / "websocket" / "ws-1") == ["000001.bin"]
 
         # Manifest rows must not contain a 'deduplicated' boolean field (D-08)
         for manifest_name in ("screenshots.jsonl", "screencast.jsonl"):
@@ -291,8 +296,9 @@ def test_stream_artifact_dedup_scoped_and_manifest_schema_preserved(tmp_path: Pa
 
         storage.write_session_info()
         metrics = json.loads(Path(storage.session_path).read_text(encoding="utf-8"))["runtime_metrics"]
-        assert metrics["dedup_hits"] == 3  # 2 screenshot hits + 1 screencast hit
-        assert metrics["dedup_bytes_saved"] == len(frame) * 3
+        # 2 screenshot hits + 1 screencast + 1 indexeddb + 1 cache_storage_bodies + 1 req + 1 ws
+        assert metrics["dedup_hits"] == 7
+        assert metrics["dedup_bytes_saved"] == len(frame) * 7
     finally:
         storage.close_handles()
 
@@ -454,3 +460,285 @@ def test_replay_loader_and_har_exporter_read_deduplicated_capture_without_mutati
 
     # Source capture directory must be completely untouched by loader & HAR export
     assert _snapshot_tree(cap_dir) == before
+
+
+@pytest.mark.unit
+def test_websocket_dedup_global_and_kind_isolated(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    try:
+        payload = b'{"ping":1}'
+        digest = hashlib.sha256(payload).hexdigest()
+
+        t1 = storage.save_websocket_frame("ws-1", 1, payload, True)
+        b1 = storage.save_websocket_frame("ws-1", 2, payload, False)
+        assert t1.ok and t1.path == "websocket/ws-1/000001.txt"
+        assert b1.ok and b1.path == "websocket/ws-1/000002.bin"
+        assert t1.path != b1.path
+
+        with mock.patch.object(
+            storage_mod,
+            "_write_bytes_atomic_chunked",
+            wraps=storage_mod._write_bytes_atomic_chunked,
+        ) as spy_write:
+            t2 = storage.save_websocket_frame("ws-2", 1, payload, True)
+            b2 = storage.save_websocket_frame("ws-2", 2, payload, False)
+            assert spy_write.call_count == 0
+
+        assert t2.ok and t2.path == t1.path
+        assert t2.bytes_written == len(payload) and t2.sha256 == digest
+        assert b2.ok and b2.path == b1.path
+        assert b2.bytes_written == len(payload) and b2.sha256 == digest
+        assert not (Path(storage.websocket_dir) / "ws-2").exists()
+
+        storage.write_session_info()
+        metrics = json.loads(Path(storage.session_path).read_text(encoding="utf-8"))["runtime_metrics"]
+        assert metrics["dedup_hits"] == 2
+        assert metrics["dedup_bytes_saved"] == len(payload) * 2
+    finally:
+        storage.close_handles()
+
+
+@pytest.mark.unit
+def test_websocket_worker_roundtrip_and_metrics(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    worker = PersistenceWorker(storage, cfg=cfg)
+    worker.start()
+    try:
+        storage.record_page_metadata("page-1", initial_url="https://example.test/")
+        payload = b"heartbeat-frame-bytes"
+        ws1 = WebSocketState(
+            id="ws-1",
+            page_id="page-1",
+            url="wss://example.test/sock",
+            created_time="2026-12-25T10:00:00",
+        )
+        ws2 = WebSocketState(
+            id="ws-2",
+            page_id="page-1",
+            url="wss://example.test/sock",
+            created_time="2026-12-25T10:00:05",
+        )
+        f1 = WebSocketFrame(
+            sequence=1,
+            websocket_id="ws-1",
+            timestamp="2026-12-25T10:00:01",
+            direction="received",
+            payload_type="binary",
+            payload_size=len(payload),
+        )
+        f2 = WebSocketFrame(
+            sequence=1,
+            websocket_id="ws-2",
+            timestamp="2026-12-25T10:00:06",
+            direction="received",
+            payload_type="binary",
+            payload_size=len(payload),
+        )
+
+        assert worker.submit(WriteTask("ws_state", ws1, 128, required=True)).accepted
+        assert worker.submit(WriteTask("ws_frame", (ws1, f1, payload, False), len(payload), required=False)).accepted
+        assert worker.submit(WriteTask("ws_state", ws2, 128, required=True)).accepted
+        assert worker.submit(WriteTask("ws_frame", (ws2, f2, payload, False), len(payload), required=False)).accepted
+
+        assert worker.drain_and_stop(timeout=5.0)
+        assert storage.finalize().ok
+        cap_dir = Path(storage.capture_dir)
+    finally:
+        storage.close_handles()
+
+    ws_rows = [
+        json.loads(line)
+        for line in (cap_dir / "websocket.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    frame_rows = [r for r in ws_rows if r.get("event") == "frame" or "payload_file" in r]
+    assert len(frame_rows) == 2
+    assert frame_rows[0]["payload_file"] == frame_rows[1]["payload_file"] == "websocket/ws-1/000001.bin"
+    assert frame_rows[0]["payload_size"] == frame_rows[1]["payload_size"] == len(payload)
+    assert all("deduplicated" not in r for r in frame_rows)
+
+    loader = RecordingLoader(str(cap_dir))
+    resolved = loader.resolve_path(frame_rows[1]["payload_file"])
+    assert Path(resolved).read_bytes() == payload
+
+    metrics = json.loads((cap_dir / "session.json").read_text(encoding="utf-8"))["runtime_metrics"]
+    assert metrics["dedup_hits"] == 1
+    assert metrics["dedup_bytes_saved"] == len(payload)
+
+
+@pytest.mark.unit
+def test_zero_byte_extended_stores_dedup(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    try:
+        idb1 = storage.save_stream_artifact("indexeddb", "000001.json", b"")
+        idb2 = storage.save_stream_artifact("indexeddb", "000002.json", b"")
+        assert idb1.ok and idb2.ok and idb1.path == idb2.path
+
+        cs1 = storage.save_stream_artifact("cache_storage_bodies", "000001.bin", b"")
+        cs2 = storage.save_stream_artifact("cache_storage_bodies", "000002.bin", b"")
+        assert cs1.ok and cs2.ok and cs1.path == cs2.path and cs1.path != idb1.path
+
+        req1 = storage.save_request_body("req-z1", b"")
+        req2 = storage.save_request_body("req-z2", b"")
+        assert req1.ok and req2.ok and req1.path == req2.path
+
+        wt1 = storage.save_websocket_frame("ws-z1", 1, b"", True)
+        wt2 = storage.save_websocket_frame("ws-z2", 1, b"", True)
+        wb1 = storage.save_websocket_frame("ws-z1", 2, b"", False)
+        wb2 = storage.save_websocket_frame("ws-z2", 2, b"", False)
+        assert wt1.ok and wt2.ok and wt1.path == wt2.path
+        assert wb1.ok and wb2.ok and wb1.path == wb2.path
+        assert wt1.path != wb1.path
+
+        storage.write_session_info()
+        metrics = json.loads(Path(storage.session_path).read_text(encoding="utf-8"))["runtime_metrics"]
+        assert metrics["dedup_hits"] == 5
+        assert metrics["dedup_bytes_saved"] == 0
+    finally:
+        storage.close_handles()
+
+
+@pytest.mark.unit
+def test_oversize_cap_enforced_before_hashing(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True, max_request_body_size=8, max_ws_frame_size=8)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    try:
+        oversize = b"0123456789ABCDEF"
+        with mock.patch.object(storage_mod.hashlib, "sha256") as spy_sha256:
+            req_res = storage.save_request_body("req-big", oversize)
+            ws_res = storage.save_websocket_frame("ws-big", 1, oversize, False)
+            assert spy_sha256.call_count == 0
+
+        assert not req_res.ok and not req_res.required
+        assert not ws_res.ok and not ws_res.required
+    finally:
+        storage.close_handles()
+
+
+@pytest.mark.unit
+def test_resolve_dedup_hit_rejects_wrong_prefix_and_symlink(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    try:
+        body = b"prefix-isolation-payload"
+        digest = hashlib.sha256(body).hexdigest()
+
+        # Seed a real file inside resources/
+        res = storage.save_resource(1, body, ".bin")
+        assert res.ok and res.path == "resources/000001.bin"
+
+        # Cross-subdir poisoned entries must be evicted and return None
+        with storage.lock:
+            storage._dedup_request_bodies[digest] = res.path
+            hit_req = storage._resolve_dedup_hit(
+                storage._dedup_request_bodies,
+                digest,
+                len(body),
+                expected_prefix="request_bodies/",
+            )
+            assert hit_req is None
+            assert digest not in storage._dedup_request_bodies
+
+            storage._dedup_websocket[f"{digest}:bin"] = res.path
+            hit_ws = storage._resolve_dedup_hit(
+                storage._dedup_websocket,
+                f"{digest}:bin",
+                len(body),
+                expected_prefix="websocket/",
+            )
+            assert hit_ws is None
+            assert f"{digest}:bin" not in storage._dedup_websocket
+
+            idb_map = storage._dedup_stream_artifacts.setdefault("indexeddb", {})
+            idb_map[digest] = res.path
+            hit_idb = storage._resolve_dedup_hit(
+                idb_map,
+                digest,
+                len(body),
+                expected_prefix="indexeddb/",
+            )
+            assert hit_idb is None
+            assert digest not in idb_map
+
+            # Traversal strings rejected
+            storage._dedup_request_bodies[digest] = "request_bodies/../resources/000001.bin"
+            assert (
+                storage._resolve_dedup_hit(
+                    storage._dedup_request_bodies,
+                    digest,
+                    len(body),
+                    expected_prefix="request_bodies/",
+                )
+                is None
+            )
+
+        # Symlink target inside request_bodies/ must be rejected and evicted
+        outside_file = tmp_path / "outside_req.bin"
+        outside_file.write_bytes(body)
+        symlink_rel = "request_bodies/symlink_req.bin"
+        symlink_abs = Path(storage.capture_dir) / symlink_rel
+        try:
+            os.symlink(str(outside_file), str(symlink_abs))
+        except (OSError, NotImplementedError):
+            pytest.skip("OS does not allow creating symlinks in this environment")
+        else:
+            with storage.lock:
+                storage._dedup_request_bodies[digest] = symlink_rel
+                assert (
+                    storage._resolve_dedup_hit(
+                        storage._dedup_request_bodies,
+                        digest,
+                        len(body),
+                        expected_prefix="request_bodies/",
+                    )
+                    is None
+                )
+                assert digest not in storage._dedup_request_bodies
+    finally:
+        storage.close_handles()
+
+
+@pytest.mark.unit
+def test_request_body_dedup_manifest_and_loader_roundtrip(tmp_path: Path) -> None:
+    cfg = AppConfig(enable_dedup=True)
+    storage = StorageManager(str(tmp_path), cfg=cfg)
+    worker = PersistenceWorker(storage, cfg=cfg)
+    worker.start()
+    try:
+        storage.record_page_metadata("page-1", initial_url="https://example.test/")
+        body = b'{"user":"alice","event":"save"}'
+        sha = hashlib.sha256(body).hexdigest()
+        p1 = storage.predict_request_body_path("req-1")
+        p2 = storage.predict_request_body_path("req-2")
+
+        t1 = _make_txn(1, "https://example.test/api/1", "application/json")
+        t1.method = "POST"
+        t1.post_data_file = p1
+        t1.post_data_sha256 = sha
+
+        t2 = _make_txn(2, "https://example.test/api/2", "application/json")
+        t2.method = "POST"
+        t2.post_data_file = p2
+        t2.post_data_sha256 = sha
+
+        assert worker.submit(WriteTask("request_body", ("req-1", body, p1), len(body))).accepted
+        assert worker.submit(WriteTask("finalize_transaction", t1, 0, seq=1)).accepted
+        assert worker.submit(WriteTask("request_body", ("req-2", body, p2), len(body))).accepted
+        assert worker.submit(WriteTask("finalize_transaction", t2, 0, seq=2)).accepted
+
+        assert worker.drain_and_stop(timeout=5.0)
+        assert storage.finalize().ok
+        cap_dir = Path(storage.capture_dir)
+    finally:
+        storage.close_handles()
+
+    assert os.listdir(cap_dir / "request_bodies") == [Path(p1).name]
+    loader = RecordingLoader(str(cap_dir))
+    txns = list(loader.iter_transactions())
+    assert len(txns) == 2
+    assert txns[0]["post_data_file"] == txns[1]["post_data_file"] == p1
+    assert loader.load_request_body(txns[0]) == body
+    assert loader.load_request_body(txns[1]) == body
